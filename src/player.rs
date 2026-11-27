@@ -1,0 +1,1645 @@
+use crate::{
+    audio::{Audio, AudioEvent, WarmPlayer},
+    catalog::{AlbumDetails, ArtistProfile, Track},
+    downloads::Downloads,
+    engine::{AudioEngine, EngineEvent, PreparedAudio, ensure_com_mta},
+    net::NetClient,
+    stream::{ActiveStream, Request, Resolver, Stream},
+};
+use anyhow::{Context, Result, bail};
+use async_channel::Sender as UiSender;
+use serde_json::json;
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use url::Url;
+use windows::{
+    Media::Playback::MediaPlaybackState,
+    Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+};
+
+pub enum Message {
+    Play(Track),
+    Resume(Track, f64),
+    Download(Track),
+    WarmTrack(Track),
+    WarmSearch(Vec<String>),
+    PrimeOutput,
+    Preload(Option<Track>),
+    Toggle,
+    Seek(f64),
+    SeekTo(f64),
+    Volume(f64),
+    Sample,
+    Resolved(u64, Result<Stream>),
+    Preloaded(u64, Track, Result<Stream>),
+    Audio(u64, AudioEvent),
+    Engine(u64, EngineEvent),
+    Quit,
+}
+
+#[derive(Clone, Debug)]
+pub struct State {
+    pub track: Option<Track>,
+    pub status: String,
+    pub position: f64,
+    pub duration: f64,
+    pub playing: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            track: None,
+            status: "Ready".into(),
+            position: 0.,
+            duration: 0.,
+            playing: false,
+        }
+    }
+}
+
+pub enum Event {
+    Player(State),
+    PlaybackFailed(String),
+    Download(Track, Result<()>),
+    Ended,
+    Search(u64, Result<Vec<Track>>),
+    Artist(u64, Result<ArtistProfile>),
+    Album(u64, Result<AlbumDetails>),
+    Bench(String),
+}
+
+#[derive(Clone, Copy)]
+enum Timeout {
+    Opening,
+    Paused,
+}
+
+enum Dispose {
+    Audio(Audio),
+    Flush(Sender<()>),
+}
+
+enum Backend {
+    None,
+    Engine,
+    Media(Audio),
+}
+
+struct Standby {
+    track: Track,
+    generation: u64,
+    audio: Audio,
+    opened: bool,
+    duration: f64,
+    format: &'static str,
+    alternate: Option<Url>,
+    bridge_token: Option<u64>,
+    cached_stream: bool,
+}
+
+const MAX_PREPARED_TRACKS: usize = 6;
+const PREPARED_LEAD_SECS: f64 = 0.25;
+
+struct PreparedCache {
+    entries: Mutex<VecDeque<PreparedAudio>>,
+}
+
+impl PreparedCache {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.track_id == id && p.is_usable())
+    }
+
+    fn put(&self, item: PreparedAudio) {
+        let mut g = self.entries.lock().unwrap();
+        g.retain(|p| p.track_id != item.track_id);
+        g.push_back(item);
+        while g.len() > MAX_PREPARED_TRACKS {
+            g.pop_front();
+        }
+    }
+
+    fn take(&self, id: &str) -> Option<PreparedAudio> {
+        let mut g = self.entries.lock().unwrap();
+        let pos = g.iter().position(|p| p.track_id == id)?;
+        g.remove(pos).filter(PreparedAudio::is_usable)
+    }
+
+    fn prepare(&self, id: &str, stream: &Stream, engine: Option<&AudioEngine>) {
+        if let (Some(active), Some(engine)) = (&stream.active, engine)
+            && !self.contains(id)
+        {
+            // Speculative decoding uses its own decoder so the active track always
+            // gets first access to the prewarmed one.
+            if let Ok(prepared) = PreparedAudio::from_mp4(
+                id.to_owned(),
+                Arc::clone(active),
+                None,
+                engine.mix_format(),
+                stream.title.clone(),
+                stream.artist.clone(),
+                stream.duration,
+                0.0,
+                PREPARED_LEAD_SECS,
+                true,
+            ) {
+                self.put(prepared);
+            }
+        }
+    }
+}
+
+struct Player {
+    volume: f64,
+    engine: Option<Arc<AudioEngine>>,
+    backend: Backend,
+    active_token: Option<u64>,
+    active_stream: Option<Arc<ActiveStream>>,
+    active_from_cache: bool,
+    retried_uncached: bool,
+    opened: bool,
+    autoplay: bool,
+    advanced: Option<(Instant, f64)>,
+    want_playing: bool,
+    generation: u64,
+    gen_counter: u64,
+    warm_player: Option<WarmPlayer>,
+    standby: Option<Standby>,
+    resume_prepared: Option<(String, f64, PreparedAudio)>,
+    prepared_cache: Arc<PreparedCache>,
+    preload_target: Option<Track>,
+    preload_in_flight_id: Option<String>,
+    preload_seq: u64,
+    warm_seq: Arc<AtomicU64>,
+    resolve: Sender<(u64, Request)>,
+    preload_tx: Sender<(u64, Track)>,
+    warm_tx: Sender<String>,
+    search_warm_tx: UiSender<Vec<String>>,
+    download_tx: Sender<Track>,
+    downloads: Option<Downloads>,
+    disposal: Sender<Dispose>,
+    resolver: Resolver,
+    tx: Sender<Message>,
+    ui: UiSender<Event>,
+    state: State,
+    alternate: Option<Url>,
+    deadline: Option<(Instant, Timeout)>,
+    fixture: Option<Url>,
+    benchmark: bool,
+}
+
+impl Player {
+    fn next_gen(&mut self) -> u64 {
+        self.gen_counter += 1;
+        self.gen_counter
+    }
+
+    fn audio_is_open(&self) -> bool {
+        !matches!(self.backend, Backend::None)
+    }
+
+    fn publish(&self) {
+        if self.benchmark {
+            println!(
+                "{}",
+                json!({"event":"state","id":self.state.track.as_ref().map(|t| &t.id),
+                "status":self.state.status,"position":self.state.position,"duration":self.state.duration,
+                "playing":self.state.playing,"audioOpen":self.audio_is_open()})
+            );
+        }
+        let _ = self.ui.send_blocking(Event::Player(self.state.clone()));
+    }
+
+    fn status(&mut self, status: &str, timeout: Option<Timeout>) {
+        self.state.playing = status == "Playing";
+        self.state.status = status.into();
+        self.deadline = timeout.map(|why| {
+            let secs = match why {
+                Timeout::Opening => 35,
+                Timeout::Paused => 30,
+            };
+            (Instant::now() + Duration::from_secs(secs), why)
+        });
+        self.publish();
+    }
+
+    fn release_active(&mut self, async_dispose: bool) {
+        // Ignore callbacks still in flight from the old source, including EOF.
+        self.generation = self.next_gen();
+        if let Some(tok) = self.active_token.take() {
+            self.resolver.release_token(tok);
+        }
+        if let Some(active) = self.active_stream.take() {
+            active.release_session();
+        }
+        match std::mem::replace(&mut self.backend, Backend::None) {
+            Backend::None => {}
+            Backend::Engine => {
+                if let Some(engine) = &self.engine {
+                    engine.stop_and_clear();
+                }
+            }
+            Backend::Media(audio) => {
+                if async_dispose {
+                    let _ = audio.player.SetVolume(0.0);
+                    let _ = audio.player.Pause();
+                    let _ = self.disposal.send(Dispose::Audio(audio));
+                } else {
+                    drop(audio);
+                }
+            }
+        }
+        self.opened = false;
+        self.autoplay = false;
+        self.advanced = None;
+        self.alternate = None;
+        self.active_from_cache = false;
+    }
+
+    fn release_standby(&mut self, async_dispose: bool) {
+        if let Some(sb) = self.standby.take() {
+            if let Some(tok) = sb.bridge_token {
+                self.resolver.release_token(tok);
+            }
+            if async_dispose {
+                let _ = sb.audio.player.SetVolume(0.0);
+                let _ = self.disposal.send(Dispose::Audio(sb.audio));
+            } else {
+                drop(sb.audio);
+            }
+        }
+    }
+
+    fn flush_disposal(&self) {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if self.disposal.send(Dispose::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(3));
+        }
+    }
+
+    fn idle(&mut self, status: &str) {
+        self.release_active(true);
+        self.want_playing = false;
+        self.status(status, None);
+    }
+
+    fn open_media_fallback(
+        &mut self,
+        url: &Url,
+        format: &str,
+        token: Option<u64>,
+        from_cache: bool,
+    ) -> Result<()> {
+        if self.benchmark {
+            println!("{}", json!({"event":"source","format":format}));
+        }
+        let autoplay = self.state.position == 0.;
+        self.autoplay = autoplay;
+        self.active_token = token;
+        self.active_from_cache = from_cache;
+        self.backend = Backend::Media(Audio::open(
+            self.warm_player.take(),
+            url,
+            self.generation,
+            &self.tx,
+            autoplay,
+            self.volume,
+        )?);
+        Ok(())
+    }
+
+    fn adopt_prepared(&mut self, mut track: Track, prep: PreparedAudio) -> Result<()> {
+        if track.title == track.id
+            && let Some(t) = &prep.title
+        {
+            track.title = t.clone();
+        }
+        if track.artist.is_empty()
+            && let Some(a) = &prep.artist
+        {
+            track.artist = a.clone();
+        }
+        let duration = if prep.duration > 0. {
+            prep.duration
+        } else if track.duration > 0 {
+            track.duration as f64
+        } else {
+            0.
+        };
+        let format = prep.format;
+        let from_cache = prep.from_cache;
+        let start_secs = prep.start_secs;
+
+        self.release_active(true);
+        self.state = State {
+            track: Some(track),
+            position: start_secs,
+            duration,
+            ..Default::default()
+        };
+        self.active_from_cache = from_cache;
+        self.want_playing = true;
+        if let crate::engine::TrackDecoder::Mp4 { stream, .. } = &prep.decoder {
+            stream.acquire_session();
+            self.active_stream = Some(Arc::clone(stream));
+        }
+        if self.benchmark {
+            println!(
+                "{}",
+                json!({"event":"source","format":format,"prepared":true})
+            );
+        }
+        if let Some(engine) = &self.engine {
+            self.backend = Backend::Engine;
+            self.opened = true;
+            engine.start_prepared(prep, self.generation, self.volume, true);
+        } else {
+            bail!("AudioEngine unavailable");
+        }
+        self.maybe_start_preload();
+        Ok(())
+    }
+
+    fn load(&mut self) -> Result<()> {
+        self.release_active(true);
+        self.want_playing = true;
+        let id = self
+            .state
+            .track
+            .as_ref()
+            .context("Choose a track")?
+            .id
+            .clone();
+
+        if let Some(path) = self
+            .downloads
+            .as_ref()
+            .and_then(|downloads| downloads.path(&id))
+        {
+            self.status("Loading offline audio", Some(Timeout::Opening));
+            if let Some(engine) = self.engine.clone() {
+                let active = self.resolver.open_local_aac(&path)?;
+                active.acquire_session();
+                self.active_stream = Some(Arc::clone(&active));
+                self.backend = Backend::Engine;
+                if self.benchmark {
+                    println!("{}", json!({"event":"source","format":"offline AAC"}));
+                }
+                engine.start_cold_mp4(
+                    active,
+                    self.generation,
+                    self.volume,
+                    self.state.position,
+                    None,
+                );
+            } else {
+                let uri = Url::from_file_path(&path)
+                    .ok()
+                    .context("Invalid offline file path")?;
+                self.open_media_fallback(&uri, "offline AAC", None, false)?;
+            }
+            return Ok(());
+        }
+
+        if id == "fixture" {
+            let url = self
+                .fixture
+                .clone()
+                .context("Benchmark fixture unavailable")?;
+            if let Some(engine) = self.engine.clone()
+                && let Ok(path) = url.to_file_path()
+            {
+                if self.benchmark {
+                    println!("{}", json!({"event":"source","format":"local audio"}));
+                }
+                self.status("Loading", Some(Timeout::Opening));
+                self.backend = Backend::Engine;
+                engine.start_cold_wav(path, self.generation, self.volume, self.state.position);
+                return Ok(());
+            }
+            self.status("Loading", Some(Timeout::Opening));
+            self.open_media_fallback(&url, "local audio", None, false)?;
+            return Ok(());
+        }
+
+        if let Some(engine) = &self.engine {
+            engine.wake();
+        }
+        self.status("Loading", Some(Timeout::Opening));
+        self.resolve.send((self.generation, Request::Track(id)))?;
+        if self.engine.is_none() && self.warm_player.is_none() {
+            self.warm_player = WarmPlayer::new().ok();
+        }
+        Ok(())
+    }
+
+    fn maybe_start_preload(&mut self) {
+        let Some(target) = self.preload_target.clone() else {
+            return;
+        };
+        if target.id == "fixture"
+            || self
+                .downloads
+                .as_ref()
+                .is_some_and(|downloads| downloads.path(&target.id).is_some())
+        {
+            return;
+        }
+        if self.prepared_cache.contains(&target.id) {
+            return;
+        }
+        if self
+            .standby
+            .as_ref()
+            .is_some_and(|s| s.track.id == target.id)
+        {
+            return;
+        }
+        if self.preload_in_flight_id.as_deref() == Some(target.id.as_str()) {
+            return;
+        }
+        self.preload_seq += 1;
+        self.preload_in_flight_id = Some(target.id.clone());
+        self.warm_seq.store(self.preload_seq, Ordering::Release);
+        let _ = self.preload_tx.send((self.preload_seq, target));
+    }
+
+    fn read_clock(&mut self) {
+        if !self.opened {
+            return;
+        }
+        match &self.backend {
+            Backend::Engine => {
+                if let Some(engine) = &self.engine {
+                    self.state.position = engine.position();
+                }
+            }
+            Backend::Media(audio) => {
+                if let Ok(p) = audio.position() {
+                    self.state.position = p;
+                }
+                if let Some(d) = audio.duration().ok().filter(|d| *d > 0.) {
+                    self.state.duration = d;
+                }
+            }
+            Backend::None => {}
+        }
+    }
+
+    fn failure(&mut self, reason: &str) {
+        if self.active_from_cache
+            && !self.retried_uncached
+            && self.want_playing
+            && let Some(id) = self.state.track.as_ref().map(|t| t.id.clone())
+            && id != "fixture"
+        {
+            self.retried_uncached = true;
+            self.resolver.invalidate(&id);
+            self.release_active(true);
+            self.status("Loading", Some(Timeout::Opening));
+            if self
+                .resolve
+                .send((self.generation, Request::Track(id)))
+                .is_ok()
+            {
+                return;
+            }
+        }
+        if let Some(master) = self.alternate.take().filter(|_| self.want_playing) {
+            self.read_clock();
+            self.release_active(true);
+            self.status("Loading audio playlist", Some(Timeout::Opening));
+            if self
+                .resolve
+                .send((self.generation, Request::AudioPlaylist(master)))
+                .is_ok()
+            {
+                return;
+            }
+        }
+        let title = self
+            .state
+            .track
+            .as_ref()
+            .map_or("track", |track| track.title.as_str());
+        let _ = self.ui.send_blocking(Event::PlaybackFailed(format!(
+            "Could not play {title}: {reason}"
+        )));
+        self.idle(reason);
+    }
+
+    fn sync_playback_state(&mut self) -> Result<()> {
+        let Backend::Media(audio) = &self.backend else {
+            return Ok(());
+        };
+        if !self.opened {
+            return Ok(());
+        }
+        let state = audio.session.PlaybackState()?;
+        match state {
+            MediaPlaybackState::Playing => {
+                self.read_clock();
+                if self.state.status != "Playing" {
+                    self.advanced = Some((Instant::now(), self.state.position));
+                    self.want_playing = true;
+                    self.status("Playing", None);
+                }
+                self.maybe_start_preload();
+            }
+            MediaPlaybackState::Paused if !self.want_playing || self.state.playing => {
+                self.read_clock();
+                self.want_playing = false;
+                if self.state.status != "Paused" {
+                    self.status("Paused", Some(Timeout::Paused));
+                }
+            }
+            MediaPlaybackState::Buffering => {
+                self.read_clock();
+                if self.state.status != "Buffering" {
+                    self.status("Buffering", Some(Timeout::Opening));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn audio_event(&mut self, event: AudioEvent) -> Result<()> {
+        let Backend::Media(audio) = &self.backend else {
+            return Ok(());
+        };
+        match event {
+            AudioEvent::Opened => {
+                self.opened = true;
+                if let Some(d) = audio.duration().ok().filter(|d| *d > 0.) {
+                    self.state.duration = d;
+                }
+                if self.state.position > 0. {
+                    audio.seek(self.state.position.min(self.state.duration))?;
+                    audio.player.Play()?;
+                } else {
+                    if !self.autoplay && self.want_playing {
+                        audio.player.Play()?;
+                    }
+                    self.sync_playback_state()?;
+                }
+                self.maybe_start_preload();
+            }
+            AudioEvent::StateChanged if self.opened => {
+                self.sync_playback_state()?;
+            }
+            AudioEvent::Seeked => {
+                self.read_clock();
+                self.advanced = Some((Instant::now(), self.state.position));
+                if self.benchmark {
+                    println!(
+                        "{}",
+                        json!({"event":"seeked","position":self.state.position})
+                    );
+                }
+                self.publish();
+            }
+            AudioEvent::Ended => {
+                let reached = self
+                    .advanced
+                    .map(|(at, p)| p + at.elapsed().as_secs_f64())
+                    .unwrap_or(self.state.position);
+                if self.state.duration > 0. && reached + 2. < self.state.duration {
+                    self.state.position = reached.min(self.state.duration);
+                    self.opened = false;
+                    bail!("Audio stream ended early");
+                }
+                self.state.position = self.state.duration;
+                self.idle("Ended");
+                let _ = self.ui.send_blocking(Event::Ended);
+            }
+            AudioEvent::Failed(reason) => bail!("{reason}"),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn engine_event(&mut self, event: EngineEvent) -> Result<()> {
+        if !matches!(self.backend, Backend::Engine) {
+            return Ok(());
+        }
+        match event {
+            EngineEvent::Opened { duration } => {
+                self.opened = true;
+                if let Some(d) = duration.filter(|d| *d > 0.) {
+                    self.state.duration = d;
+                }
+                if let Some(engine) = &self.engine {
+                    engine.replenish_warm_aac();
+                }
+                self.maybe_start_preload();
+            }
+            EngineEvent::Playing => {
+                self.opened = true;
+                self.read_clock();
+                if self.state.status != "Playing" {
+                    self.advanced = Some((Instant::now(), self.state.position));
+                    self.want_playing = true;
+                    self.status("Playing", None);
+                }
+                self.maybe_start_preload();
+            }
+            EngineEvent::Buffering => {
+                self.read_clock();
+                if self.state.status != "Buffering" {
+                    self.status("Buffering", Some(Timeout::Opening));
+                }
+            }
+            EngineEvent::Seeked(actual) => {
+                self.state.position = actual;
+                self.advanced = Some((Instant::now(), actual));
+                if self.benchmark {
+                    println!(
+                        "{}",
+                        json!({"event":"seeked","position":self.state.position})
+                    );
+                }
+                self.publish();
+            }
+            EngineEvent::Ended => {
+                self.state.position = self.state.duration;
+                self.idle("Ended");
+                let _ = self.ui.send_blocking(Event::Ended);
+            }
+            EngineEvent::Failed(reason) => {
+                if reason.contains("fallback player")
+                    && let Some(active) = self.active_stream.clone()
+                {
+                    let (tok, local) = self.resolver.register_fallback(&active)?;
+                    let from_cache = self.active_from_cache;
+                    if let Some(engine) = &self.engine {
+                        engine.stop_and_clear();
+                    }
+                    self.backend = Backend::None;
+                    self.opened = false;
+                    self.open_media_fallback(&local, "audio/mp4 (AAC)", Some(tok), from_cache)?;
+                    return Ok(());
+                }
+                bail!("{reason}");
+            }
+        }
+        Ok(())
+    }
+
+    fn standby_event(&mut self, event: AudioEvent) {
+        let Some(sb) = self.standby.as_mut() else {
+            return;
+        };
+        match event {
+            AudioEvent::Opened => {
+                sb.opened = true;
+                if let Ok(d) = sb.audio.duration()
+                    && d > 0.
+                {
+                    sb.duration = d;
+                }
+            }
+            AudioEvent::Failed(_) => {
+                self.release_standby(true);
+            }
+            _ => {}
+        }
+    }
+
+    fn prepare_resume_slice(&mut self) {
+        let Some(engine) = &self.engine else { return };
+        let Some(track) = self.state.track.as_ref() else {
+            return;
+        };
+        let pos = self.state.position;
+        if pos <= 0. {
+            return;
+        }
+        let id = track.id.clone();
+        let mix = engine.mix_format();
+        if id == "fixture" {
+            if let Some(url) = &self.fixture
+                && let Ok(path) = url.to_file_path()
+                && let Ok(prep) = PreparedAudio::from_wav(id.clone(), &path, mix, pos, 1.0)
+            {
+                self.resume_prepared = Some((id, pos, prep));
+            }
+        } else if let Some(active) = &self.active_stream {
+            let warm_aac = engine.take_warm_aac();
+            if let Ok(prep) = PreparedAudio::from_mp4(
+                id.clone(),
+                Arc::clone(active),
+                warm_aac,
+                mix,
+                Some(track.title.clone()),
+                Some(track.artist.clone()),
+                (self.state.duration > 0.).then_some(self.state.duration),
+                pos,
+                1.0,
+                true,
+            ) {
+                self.resume_prepared = Some((id, pos, prep));
+            }
+            engine.replenish_warm_aac();
+        }
+    }
+
+    fn handle(&mut self, msg: Message) -> Result<()> {
+        match msg {
+            Message::Play(mut track) => {
+                self.retried_uncached = false;
+                self.resume_prepared = None;
+
+                if self
+                    .downloads
+                    .as_ref()
+                    .is_some_and(|downloads| downloads.path(&track.id).is_some())
+                {
+                    self.state = State {
+                        track: Some(track),
+                        ..Default::default()
+                    };
+                    return self.load();
+                }
+
+                if self.engine.is_some()
+                    && let Some(prep) = self.prepared_cache.take(&track.id)
+                {
+                    self.adopt_prepared(track, prep)?;
+                    return Ok(());
+                }
+
+                if self
+                    .standby
+                    .as_ref()
+                    .is_some_and(|s| s.track.id == track.id)
+                {
+                    let sb = self.standby.take().unwrap();
+                    if track.title == track.id && sb.track.title != sb.track.id {
+                        track.title = sb.track.title;
+                    }
+                    if track.artist.is_empty() && !sb.track.artist.is_empty() {
+                        track.artist = sb.track.artist;
+                    }
+                    let duration = if sb.duration > 0. {
+                        sb.duration
+                    } else if track.duration > 0 {
+                        track.duration as f64
+                    } else {
+                        0.
+                    };
+                    self.release_active(true);
+                    self.state = State {
+                        track: Some(track),
+                        duration,
+                        ..Default::default()
+                    };
+                    self.generation = sb.generation;
+                    self.opened = sb.opened;
+                    self.autoplay = false;
+                    self.backend = Backend::Media(sb.audio);
+                    self.active_token = sb.bridge_token;
+                    self.alternate = sb.alternate;
+                    self.active_from_cache = sb.cached_stream;
+                    self.want_playing = true;
+                    if self.benchmark {
+                        println!("{}", json!({"event":"source","format":sb.format}));
+                    }
+                    if let Backend::Media(audio) = &self.backend {
+                        audio.player.SetVolume(self.volume)?;
+                        if self.opened {
+                            audio.player.Play()?;
+                            self.sync_playback_state()?;
+                            if !self.state.playing && self.state.status != "Buffering" {
+                                self.status("Loading", Some(Timeout::Opening));
+                            }
+                        } else {
+                            self.status("Loading", Some(Timeout::Opening));
+                        }
+                    }
+                    self.maybe_start_preload();
+                } else {
+                    self.state = State {
+                        track: Some(track),
+                        ..Default::default()
+                    };
+                    self.load()?;
+                }
+            }
+            Message::Download(track) => {
+                if let Err(error) = self.download_tx.send(track) {
+                    let _ = self.ui.send_blocking(Event::Download(
+                        error.0,
+                        Err(anyhow::anyhow!("Download worker unavailable")),
+                    ));
+                }
+            }
+            Message::Resume(track, position) => {
+                self.retried_uncached = false;
+                self.resume_prepared = None;
+                self.state = State {
+                    track: Some(track),
+                    position,
+                    ..Default::default()
+                };
+                self.load()?;
+            }
+            Message::WarmTrack(track) => {
+                if track.id != "fixture"
+                    && !self.prepared_cache.contains(&track.id)
+                    && !self
+                        .downloads
+                        .as_ref()
+                        .is_some_and(|downloads| downloads.path(&track.id).is_some())
+                {
+                    let _ = self.warm_tx.send(track.id);
+                }
+            }
+            Message::WarmSearch(ids) => {
+                let _ = self.search_warm_tx.force_send(ids);
+            }
+            Message::PrimeOutput if !self.want_playing && !self.audio_is_open() => {
+                if let Some(engine) = &self.engine {
+                    engine.wake();
+                }
+            }
+            Message::Preload(next) => {
+                let same =
+                    self.preload_target.as_ref().map(|t| &t.id) == next.as_ref().map(|t| &t.id);
+                if !same {
+                    self.preload_target = next;
+                    self.preload_in_flight_id = None;
+                    if self.standby.as_ref().is_some_and(|s| {
+                        self.preload_target
+                            .as_ref()
+                            .is_none_or(|t| t.id != s.track.id)
+                    }) {
+                        self.release_standby(true);
+                    }
+                    self.preload_seq += 1;
+                    self.warm_seq.store(self.preload_seq, Ordering::Release);
+                    self.maybe_start_preload();
+                }
+            }
+            Message::Resolved(g, result) if g == self.generation => {
+                let stream = match result {
+                    Ok(s) => s,
+                    Err(e) => return Err(e),
+                };
+                if self.engine.is_some()
+                    && self.state.position == 0.0
+                    && let Some(track) = self.state.track.clone()
+                    && let Some(prep) = self.prepared_cache.take(&track.id)
+                {
+                    if let Some(tok) = stream.token {
+                        self.resolver.release_token(tok);
+                    }
+                    self.adopt_prepared(track, prep)?;
+                    return Ok(());
+                }
+                if let Some(t) = self.state.track.as_mut() {
+                    if let Some(title) = stream.title.filter(|_| t.title == t.id) {
+                        t.title = title;
+                    }
+                    if let Some(artist) = stream.artist.filter(|_| t.artist.is_empty()) {
+                        t.artist = artist;
+                    }
+                }
+                if let Some(d) = stream.duration {
+                    self.state.duration = d;
+                }
+                self.alternate = stream.alternate;
+                self.active_from_cache = stream.from_cache;
+
+                if let Some(active) = stream.active.clone()
+                    && let Some(engine) = self.engine.clone()
+                {
+                    active.acquire_session();
+                    self.active_stream = Some(Arc::clone(&active));
+                    if self.benchmark {
+                        println!(
+                            "{}",
+                            json!({"event":"source","format":stream.format,
+                            "cached":stream.from_cache,"resolveTiming":stream.timing})
+                        );
+                    }
+                    self.backend = Backend::Engine;
+                    engine.start_cold_mp4(
+                        active,
+                        self.generation,
+                        self.volume,
+                        self.state.position,
+                        stream.duration,
+                    );
+                } else {
+                    let url = match stream.url {
+                        Some(u) => u,
+                        None => {
+                            let active = stream.active.context("Missing playback stream")?;
+                            let (tok, local) = self.resolver.register_fallback(&active)?;
+                            self.open_media_fallback(
+                                &local,
+                                stream.format,
+                                Some(tok),
+                                stream.from_cache,
+                            )?;
+                            return Ok(());
+                        }
+                    };
+                    if let Err(e) = self.open_media_fallback(
+                        &url,
+                        stream.format,
+                        stream.token,
+                        stream.from_cache,
+                    ) {
+                        if let Some(tok) = stream.token {
+                            self.resolver.release_token(tok);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            Message::Resolved(_, Ok(stream)) => {
+                if let Some(tok) = stream.token {
+                    self.resolver.release_token(tok);
+                }
+            }
+            Message::Preloaded(seq, mut track, result) => {
+                let still_wanted = seq == self.preload_seq
+                    && self
+                        .preload_target
+                        .as_ref()
+                        .is_some_and(|t| t.id == track.id);
+                if still_wanted {
+                    self.preload_in_flight_id = None;
+                }
+                match result {
+                    Ok(stream) if still_wanted => {
+                        let Some(url) = stream.url else { return Ok(()) };
+                        self.release_standby(true);
+                        if let Some(title) = stream.title.filter(|_| track.title == track.id) {
+                            track.title = title;
+                        }
+                        if let Some(artist) = stream.artist.filter(|_| track.artist.is_empty()) {
+                            track.artist = artist;
+                        }
+                        let sgen = self.next_gen();
+                        match Audio::open(None, &url, sgen, &self.tx, false, self.volume) {
+                            Ok(audio) => {
+                                self.standby = Some(Standby {
+                                    track,
+                                    generation: sgen,
+                                    audio,
+                                    opened: false,
+                                    duration: stream.duration.unwrap_or(0.),
+                                    format: stream.format,
+                                    alternate: stream.alternate,
+                                    bridge_token: stream.token,
+                                    cached_stream: stream.from_cache,
+                                });
+                            }
+                            Err(_) => {
+                                if let Some(tok) = stream.token {
+                                    self.resolver.release_token(tok);
+                                }
+                            }
+                        }
+                    }
+                    Ok(stream) => {
+                        if let Some(tok) = stream.token {
+                            self.resolver.release_token(tok);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            Message::Toggle if self.state.track.is_some() => {
+                if self.opened {
+                    match &self.backend {
+                        Backend::Engine => {
+                            if let Some(engine) = &self.engine {
+                                self.want_playing = !self.want_playing;
+                                if self.want_playing {
+                                    engine.resume();
+                                    self.advanced = Some((Instant::now(), self.state.position));
+                                    self.status("Playing", None);
+                                } else {
+                                    engine.pause();
+                                    self.read_clock();
+                                    self.status("Paused", Some(Timeout::Paused));
+                                }
+                            }
+                        }
+                        Backend::Media(audio) => {
+                            self.want_playing = !self.want_playing;
+                            if self.want_playing {
+                                audio.player.Play()?;
+                                self.status("Loading", Some(Timeout::Opening));
+                            } else {
+                                audio.player.Pause()?;
+                                self.read_clock();
+                                self.status("Paused", Some(Timeout::Paused));
+                            }
+                        }
+                        Backend::None => {}
+                    }
+                } else if self.want_playing {
+                    self.idle("Paused");
+                } else {
+                    if self.state.status == "Ended" {
+                        self.state.position = 0.;
+                    }
+                    if let Some((rid, rpos, prep)) = &self.resume_prepared
+                        && prep.is_usable()
+                        && self.state.track.as_ref().is_some_and(|t| &t.id == rid)
+                        && (self.state.position - *rpos).abs() < 0.05
+                    {
+                        let (_, _, prep) = self.resume_prepared.take().unwrap();
+                        let track = self.state.track.clone().unwrap();
+                        self.adopt_prepared(track, prep)?;
+                    } else {
+                        self.resume_prepared = None;
+                        self.load()?;
+                    }
+                }
+            }
+            Message::Volume(volume) if volume.is_finite() => {
+                self.volume = volume.clamp(0., 1.);
+                match &self.backend {
+                    Backend::Engine => {
+                        if let Some(engine) = &self.engine {
+                            engine.set_volume(self.volume);
+                        }
+                    }
+                    Backend::Media(audio) => {
+                        audio.player.SetVolume(self.volume)?;
+                    }
+                    Backend::None => {}
+                }
+            }
+            Message::Seek(delta) | Message::SeekTo(delta)
+                if self.state.track.is_some() && delta.is_finite() =>
+            {
+                self.read_clock();
+                let p = if matches!(msg, Message::SeekTo(_)) {
+                    delta
+                } else {
+                    self.state.position + delta
+                }
+                .clamp(0., self.state.duration);
+                if self.opened {
+                    match &self.backend {
+                        Backend::Engine => {
+                            if let Some(engine) = &self.engine {
+                                engine.seek(p);
+                            }
+                        }
+                        Backend::Media(audio) => {
+                            audio.seek(p)?;
+                        }
+                        Backend::None => {}
+                    }
+                } else {
+                    self.state.position = p;
+                    self.publish();
+                }
+            }
+            Message::Sample if self.benchmark => {
+                self.read_clock();
+                match &self.backend {
+                    Backend::Engine => {
+                        println!(
+                            "{}",
+                            json!({"event":"sample","position":self.state.position,
+                            "duration":self.state.duration,"playing":self.state.playing})
+                        );
+                    }
+                    Backend::Media(audio) => {
+                        println!(
+                            "{}",
+                            json!({"event":"sample","position":audio.position()?,
+                            "duration":audio.duration()?,"playing":audio.session.PlaybackState()? == MediaPlaybackState::Playing})
+                        );
+                    }
+                    Backend::None => {}
+                }
+            }
+            Message::Engine(g, event) if g == self.generation => self.engine_event(event)?,
+            Message::Audio(g, event) if g == self.generation => self.audio_event(event)?,
+            Message::Audio(g, event)
+                if self.standby.as_ref().is_some_and(|s| s.generation == g) =>
+            {
+                self.standby_event(event);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn run(mut self, rx: Receiver<Message>) {
+        loop {
+            let msg = match self.deadline {
+                Some((at, why)) => {
+                    match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                        Ok(msg) => msg,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            match why {
+                                Timeout::Opening => self.failure("Audio playback timed out"),
+                                Timeout::Paused => {
+                                    self.read_clock();
+                                    self.prepare_resume_slice();
+                                    self.release_standby(true);
+                                    self.release_active(true);
+                                    if let Some(engine) = &self.engine {
+                                        engine.sleep();
+                                    }
+                                    self.flush_disposal();
+                                    self.want_playing = false;
+                                    self.status("Player asleep", None);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+                None => match rx.recv() {
+                    Ok(msg) => msg,
+                    Err(_) => break,
+                },
+            };
+            if matches!(msg, Message::Quit) {
+                break;
+            }
+            if let Err(e) = self.handle(msg) {
+                self.failure(&format!("{e:#}"));
+            }
+        }
+        self.warm_player = None;
+        self.resume_prepared = None;
+        self.release_standby(false);
+        self.release_active(false);
+        self.flush_disposal();
+    }
+}
+
+pub fn start(
+    ui: UiSender<Event>,
+    benchmark: bool,
+    fixture: Option<Url>,
+    net: NetClient,
+    data_dir: Option<PathBuf>,
+) -> (Sender<Message>, thread::JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel();
+    let (resolve, jobs) = mpsc::channel::<(u64, Request)>();
+    let (preload_tx, preload_jobs) = mpsc::channel::<(u64, Track)>();
+    let (warm_tx, warm_jobs) = mpsc::channel::<String>();
+    let (search_warm_tx, search_warm_jobs) = async_channel::bounded::<Vec<String>>(1);
+    let (download_tx, download_jobs) = mpsc::channel::<Track>();
+    let (disposal_tx, disposal_rx) = mpsc::channel::<Dispose>();
+    let warm_seq = Arc::new(AtomicU64::new(0));
+    let prepared_cache = Arc::new(PreparedCache::new());
+
+    let downloads = data_dir.as_deref().map(Downloads::new);
+    let resolver = Resolver::new_with(net, data_dir);
+    let download_resolver = resolver.clone();
+    let download_store = downloads.clone();
+    let download_events = ui.clone();
+    thread::spawn(move || {
+        while let Ok(track) = download_jobs.recv() {
+            let result = download_store
+                .as_ref()
+                .context("Downloads are unavailable")
+                .and_then(|store| store.save(&track, &download_resolver));
+            if download_events
+                .send_blocking(Event::Download(track, result))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    // Initialize WASAPI + Media Foundation on an MTA thread so the caller's UI thread stays STA.
+    let tx_eng = tx.clone();
+    let engine = thread::spawn(move || {
+        ensure_com_mta();
+        AudioEngine::start(tx_eng).ok().map(Arc::new)
+    })
+    .join()
+    .ok()
+    .flatten();
+
+    // Dedicated MTA thread to close discarded MediaPlayers without stalling playback switches.
+    let disposal_handle = thread::spawn(move || {
+        let init = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        while let Ok(item) = disposal_rx.recv() {
+            match item {
+                Dispose::Audio(audio) => drop(audio),
+                Dispose::Flush(ack) => {
+                    let _ = ack.send(());
+                }
+            }
+        }
+        if init.is_ok() {
+            unsafe { RoUninitialize() };
+        }
+    });
+
+    // Let a new selection start resolving while a superseded request is still on the network.
+    let active_jobs = Arc::new(Mutex::new(jobs));
+    for _ in 0..2 {
+        let reply = tx.clone();
+        let resolver = resolver.clone();
+        let jobs = active_jobs.clone();
+        thread::spawn(move || {
+            loop {
+                let (generation, request) = {
+                    let jobs = jobs.lock().unwrap();
+                    let Ok(mut job) = jobs.recv() else { break };
+                    while let Ok(next) = jobs.try_recv() {
+                        job = next;
+                    }
+                    job
+                };
+                if reply
+                    .send(Message::Resolved(generation, resolver.resolve(request)))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    // Hover work coalesces separately so it cannot discard or delay a queued preload.
+    let warm_resolver = resolver.clone();
+    let warm_prepared = prepared_cache.clone();
+    let warm_engine = engine.clone();
+    thread::spawn(move || {
+        ensure_com_mta();
+        warm_resolver.warm_up();
+        while let Ok(mut id) = warm_jobs.recv() {
+            while let Ok(next_id) = warm_jobs.try_recv() {
+                id = next_id;
+            }
+            if !warm_prepared.contains(&id)
+                && let Ok(stream) = warm_resolver.warm_track(&id)
+            {
+                warm_prepared.prepare(&id, &stream, warm_engine.as_deref());
+            }
+        }
+    });
+
+    let search_resolver = resolver.clone();
+    let search_prepared = prepared_cache.clone();
+    let search_engine = engine.clone();
+    thread::spawn(move || {
+        ensure_com_mta();
+        while let Ok(ids) = search_warm_jobs.recv_blocking() {
+            for id in ids {
+                // An edit replaces the pending batch, including when the field is cleared.
+                if search_warm_jobs.is_closed() || !search_warm_jobs.is_empty() {
+                    break;
+                }
+                if !search_prepared.contains(&id)
+                    && let Ok(stream) = search_resolver.warm_track(&id)
+                {
+                    search_prepared.prepare(&id, &stream, search_engine.as_deref());
+                }
+            }
+        }
+    });
+
+    let preload_reply = tx.clone();
+    let preload_resolver = resolver.clone();
+    let preload_seq = warm_seq.clone();
+    let preload_prepared = prepared_cache.clone();
+    let preload_engine = engine.clone();
+    thread::spawn(move || {
+        ensure_com_mta();
+        while let Ok((seq, track)) = preload_jobs.recv() {
+            if preload_seq.load(Ordering::Acquire) != seq {
+                continue;
+            }
+            let result = preload_resolver.warm_track(&track.id);
+            if preload_seq.load(Ordering::Acquire) == seq
+                && let Ok(stream) = &result
+            {
+                preload_prepared.prepare(&track.id, stream, preload_engine.as_deref());
+            }
+            if preload_reply
+                .send(Message::Preloaded(seq, track, result))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let player = Player {
+        volume: 1.,
+        engine,
+        backend: Backend::None,
+        active_token: None,
+        active_stream: None,
+        active_from_cache: false,
+        retried_uncached: false,
+        opened: false,
+        autoplay: false,
+        advanced: None,
+        want_playing: false,
+        generation: 0,
+        gen_counter: 0,
+        warm_player: None,
+        standby: None,
+        resume_prepared: None,
+        prepared_cache,
+        preload_target: None,
+        preload_in_flight_id: None,
+        preload_seq: 0,
+        warm_seq,
+        resolve,
+        preload_tx,
+        warm_tx,
+        search_warm_tx,
+        download_tx,
+        downloads,
+        disposal: disposal_tx,
+        resolver,
+        tx: tx.clone(),
+        ui,
+        state: State::default(),
+        alternate: None,
+        deadline: None,
+        fixture,
+        benchmark,
+    };
+
+    let worker = thread::spawn(
+        move || match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
+            Ok(()) => {
+                player.run(rx);
+                drop(disposal_handle.join());
+                unsafe { RoUninitialize() };
+            }
+            Err(err) => {
+                let mut player = player;
+                player.idle(&format!("Could not initialize Windows audio: {err}"));
+                drop(player);
+                let _ = disposal_handle.join();
+            }
+        },
+    );
+    (tx, worker)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_test_wav(path: &std::path::Path, seconds: u32) {
+        let rate: u32 = 16000;
+        let samples: u32 = rate * seconds;
+        let mut bytes = Vec::with_capacity(44 + (samples * 2) as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + samples * 2).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&rate.to_le_bytes());
+        bytes.extend_from_slice(&(rate * 2).to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&(samples * 2).to_le_bytes());
+        bytes.resize(44 + (samples * 2) as usize, 0);
+        std::fs::write(path, &bytes).unwrap();
+    }
+
+    #[test]
+    fn player_fixture_play_seek_pause_and_resume() {
+        let wav_path = std::env::temp_dir().join("sona_unit_fixture.wav");
+        write_test_wav(&wav_path, 10);
+        let fixture_url = Url::from_file_path(&wav_path).unwrap();
+
+        let (ui_tx, ui_rx) = async_channel::unbounded();
+        let net = NetClient::new(crate::stream::USER_AGENT).unwrap();
+        let (tx, worker) = start(ui_tx, false, Some(fixture_url), net, None);
+
+        let wait_until = |pred: &dyn Fn(&State) -> bool| {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(5) {
+                while let Ok(ev) = ui_rx.try_recv() {
+                    if let Event::Player(st) = ev
+                        && pred(&st)
+                    {
+                        return st;
+                    }
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            panic!("timed out waiting for player state");
+        };
+
+        tx.send(Message::Play(Track {
+            id: "fixture".into(),
+            title: "Fixture".into(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let st = wait_until(&|s| s.playing);
+        assert!((st.duration - 10.0).abs() < 0.5);
+
+        tx.send(Message::SeekTo(4.0)).unwrap();
+        let st = wait_until(&|s| s.position >= 3.5);
+        assert!(st.position >= 3.5);
+
+        tx.send(Message::Toggle).unwrap();
+        let st = wait_until(&|s| s.status == "Paused");
+        assert!(!st.playing);
+
+        tx.send(Message::Toggle).unwrap();
+        let st = wait_until(&|s| s.playing);
+        assert!(st.playing);
+
+        let _ = tx.send(Message::Quit);
+        let _ = worker.join();
+        let _ = std::fs::remove_file(&wav_path);
+    }
+
+    #[test]
+    fn player_adopts_preloaded_prepared_and_standby_on_track_switch() {
+        let wav_a = std::env::temp_dir().join("sona_standby_a.wav");
+        let wav_b = std::env::temp_dir().join("sona_standby_b.wav");
+        write_test_wav(&wav_a, 6);
+        write_test_wav(&wav_b, 8);
+        let url_a = Url::from_file_path(&wav_a).unwrap();
+        let url_b = Url::from_file_path(&wav_b).unwrap();
+
+        let (ui_tx, ui_rx) = async_channel::unbounded();
+        let (tx, rx) = mpsc::channel();
+        let (resolve, _jobs) = mpsc::channel::<(u64, Request)>();
+        let (preload_tx, preload_jobs) = mpsc::channel();
+        let (warm_tx, _warm_jobs) = mpsc::channel();
+        let (search_warm_tx, _search_warm_jobs) = async_channel::bounded(1);
+        let (disposal_tx, disposal_rx) = mpsc::channel::<Dispose>();
+        let prepared_cache = Arc::new(PreparedCache::new());
+        let engine = AudioEngine::start(tx.clone()).ok().map(Arc::new);
+        let disposal_handle = thread::spawn(move || {
+            let init = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+            while let Ok(item) = disposal_rx.recv() {
+                match item {
+                    Dispose::Audio(audio) => drop(audio),
+                    Dispose::Flush(ack) => {
+                        let _ = ack.send(());
+                    }
+                }
+            }
+            if init.is_ok() {
+                unsafe { RoUninitialize() };
+            }
+        });
+        let player = Player {
+            volume: 1.,
+            engine: engine.clone(),
+            backend: Backend::None,
+            active_token: None,
+            active_stream: None,
+            active_from_cache: false,
+            retried_uncached: false,
+            opened: false,
+            autoplay: false,
+            advanced: None,
+            want_playing: false,
+            generation: 0,
+            gen_counter: 0,
+            warm_player: None,
+            standby: None,
+            resume_prepared: None,
+            prepared_cache: Arc::clone(&prepared_cache),
+            preload_target: None,
+            preload_in_flight_id: None,
+            preload_seq: 0,
+            warm_seq: Arc::new(AtomicU64::new(0)),
+            resolve,
+            preload_tx,
+            warm_tx,
+            search_warm_tx,
+            download_tx: mpsc::channel().0,
+            downloads: None,
+            disposal: disposal_tx,
+            resolver: Resolver::new(),
+            tx: tx.clone(),
+            ui: ui_tx,
+            state: State::default(),
+            alternate: None,
+            deadline: None,
+            fixture: Some(url_a),
+            benchmark: false,
+        };
+        let worker = thread::spawn(move || {
+            unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.unwrap();
+            player.run(rx);
+            let _ = disposal_handle.join();
+            unsafe { RoUninitialize() };
+        });
+
+        let wait_until = |pred: &dyn Fn(&State) -> bool| {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(5) {
+                while let Ok(ev) = ui_rx.try_recv() {
+                    if let Event::Player(st) = ev
+                        && pred(&st)
+                    {
+                        return st;
+                    }
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            panic!("timed out waiting for player state");
+        };
+
+        tx.send(Message::Play(Track {
+            id: "fixture".into(),
+            title: "Track A".into(),
+            ..Default::default()
+        }))
+        .unwrap();
+        wait_until(&|s| s.playing);
+
+        let track_b = Track {
+            id: "standby_b".into(),
+            title: "standby_b".into(),
+            ..Default::default()
+        };
+        tx.send(Message::Preload(Some(track_b.clone()))).unwrap();
+        let (seq, target) = preload_jobs.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(target.id, "standby_b");
+
+        if let Some(eng) = &engine {
+            let mut prep =
+                PreparedAudio::from_wav("standby_b".into(), &wav_b, eng.mix_format(), 0.0, 1.5)
+                    .unwrap();
+            prep.title = Some("Track B Real Title".into());
+            prep.artist = Some("Artist B".into());
+            prepared_cache.put(prep);
+        } else {
+            tx.send(Message::Preloaded(
+                seq,
+                track_b.clone(),
+                Ok(Stream {
+                    active: None,
+                    url: Some(url_b),
+                    format: "local wav",
+                    alternate: None,
+                    title: Some("Track B Real Title".into()),
+                    artist: Some("Artist B".into()),
+                    duration: Some(8.0),
+                    token: None,
+                    from_cache: false,
+                    timing: None,
+                }),
+            ))
+            .unwrap();
+            thread::sleep(Duration::from_millis(200));
+        }
+
+        let switch_t0 = Instant::now();
+        tx.send(Message::Play(track_b)).unwrap();
+        let st =
+            wait_until(&|s| s.playing && s.track.as_ref().is_some_and(|t| t.id == "standby_b"));
+        let switch_elapsed = switch_t0.elapsed();
+        assert_eq!(st.track.as_ref().unwrap().title, "Track B Real Title");
+        assert_eq!(st.track.as_ref().unwrap().artist, "Artist B");
+        assert!(
+            switch_elapsed < Duration::from_millis(80),
+            "standby switch took {switch_elapsed:?}"
+        );
+
+        let _ = tx.send(Message::Quit);
+        let _ = worker.join();
+        let _ = std::fs::remove_file(&wav_a);
+        let _ = std::fs::remove_file(&wav_b);
+    }
+}
