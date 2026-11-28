@@ -8,6 +8,14 @@ use std::{
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct DailySnapshot {
+    pub day: u64,
+    pub mixes: [crate::mixes::Mix; 3],
+    pub stations: [Vec<Track>; 3],
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Library {
     pub liked: Vec<Track>,
     pub playlists: Vec<Playlist>,
@@ -15,6 +23,129 @@ pub struct Library {
     pub recent: Vec<Track>,
     pub resume: Option<ResumePoint>,
     pub followed_artists: Vec<FollowedArtist>,
+    pub sidebar: SidebarPreferences,
+    pub lyrics: crate::lyrics::Preferences,
+    pub discord: crate::discord::Preferences,
+    pub taste: crate::mixes::Taste,
+    pub daily: DailySnapshot,
+    pub playback: PlaybackPreferences,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShuffleMode {
+    #[default]
+    Off,
+    On,
+    Endless,
+}
+
+impl ShuffleMode {
+    pub fn is_active(self) -> bool {
+        self != Self::Off
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::On,
+            Self::On => Self::Endless,
+            Self::Endless => Self::Off,
+        }
+    }
+}
+
+fn deserialize_shuffle_mode<'de, D>(deserializer: D) -> std::result::Result<ShuffleMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Bool(bool),
+        Mode(ShuffleMode),
+    }
+    Ok(match Raw::deserialize(deserializer)? {
+        Raw::Bool(false) => ShuffleMode::Off,
+        Raw::Bool(true) => ShuffleMode::On,
+        Raw::Mode(mode) => mode,
+    })
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Repeat {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaybackPreferences {
+    pub volume: f64,
+    pub audible_volume: f64,
+    #[serde(deserialize_with = "deserialize_shuffle_mode")]
+    pub shuffle: ShuffleMode,
+    pub repeat: Repeat,
+}
+
+impl Default for PlaybackPreferences {
+    fn default() -> Self {
+        Self {
+            volume: 1.,
+            audible_volume: 1.,
+            shuffle: ShuffleMode::Off,
+            repeat: Repeat::Off,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SidebarItem {
+    Home,
+    Search,
+    Queue,
+    Liked,
+    Playlists,
+    Albums,
+    Artists,
+    Radio,
+    Mixes,
+    Downloads,
+    Recent,
+    NightDrive,
+    Playlist(u64),
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SidebarPreferences {
+    #[serde(alias = "hidden")]
+    pub collapsed: bool,
+    pub width: Option<f32>,
+    pub order: Vec<SidebarItem>,
+    pub hidden_items: Vec<SidebarItem>,
+}
+
+impl Library {
+    pub fn sidebar_items(&self) -> Vec<SidebarItem> {
+        use SidebarItem::*;
+        let mut available = vec![
+            Home, Search, Queue, Liked, Playlists, Albums, Artists, Radio, Mixes, Downloads, Recent,
+        ];
+        if self.night_drive_saved {
+            available.push(NightDrive);
+        }
+        available.extend(self.playlists.iter().map(|playlist| Playlist(playlist.id)));
+        let mut seen = std::collections::HashSet::new();
+        self.sidebar
+            .order
+            .iter()
+            .copied()
+            .filter(|item| available.contains(item))
+            .chain(available.iter().copied())
+            .filter(|item| seen.insert(*item))
+            .collect()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -60,43 +191,39 @@ impl Collection {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Library::default()),
             Err(e) => return Err(e.into()),
         };
-        // Earlier versions stored Saved tracks as a bare JSON array.
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Stored {
-            Current(Library),
-            Legacy(Vec<Track>),
+        let first = bytes
+            .iter()
+            .copied()
+            .find(|byte| !byte.is_ascii_whitespace());
+        if first != Some(b'[') {
+            return serde_json::from_slice(&bytes).context("Could not read the Sona library");
         }
-        Ok(
-            match serde_json::from_slice(&bytes).context("Could not read the Sona library")? {
-                Stored::Current(library) => library,
-                Stored::Legacy(mut tracks) => {
-                    for track in &mut tracks {
-                        let parts: Vec<_> = track.artist.split(" • ").collect();
-                        if parts.len() >= 3 {
-                            track.album = parts[1].to_owned();
-                            track.duration = parts
-                                .last()
-                                .and_then(|s| s.split_once(':'))
-                                .and_then(|(m, s)| {
-                                    Some(
-                                        m.parse::<u32>()
-                                            .ok()?
-                                            .checked_mul(60)?
-                                            .checked_add(s.parse().ok()?)?,
-                                    )
-                                })
-                                .unwrap_or(0);
-                            track.artist = parts[0].to_owned();
-                        }
-                    }
-                    Library {
-                        liked: tracks,
-                        ..Default::default()
-                    }
-                }
-            },
-        )
+
+        // Earlier versions stored Saved tracks as a bare JSON array.
+        let mut tracks: Vec<Track> =
+            serde_json::from_slice(&bytes).context("Could not read the Sona library")?;
+        for track in &mut tracks {
+            let mut parts = track.artist.split(" • ");
+            if let (Some(artist), Some(album), Some(length)) =
+                (parts.next(), parts.next(), parts.last())
+            {
+                track.album = album.to_owned();
+                track.duration = length
+                    .split_once(':')
+                    .and_then(|(m, s)| {
+                        m.parse::<u32>()
+                            .ok()?
+                            .checked_mul(60)?
+                            .checked_add(s.parse().ok()?)
+                    })
+                    .unwrap_or(0);
+                track.artist = artist.to_owned();
+            }
+        }
+        Ok(Library {
+            liked: tracks,
+            ..Default::default()
+        })
     }
 
     pub fn edit<T>(&mut self, change: impl FnOnce(&mut Library) -> Result<T>) -> Result<T> {
@@ -143,5 +270,24 @@ impl Library {
             favorite: false,
         });
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playback_preferences_deserialize_legacy_bool_and_endless() {
+        let off: PlaybackPreferences = serde_json::from_str(r#"{"shuffle":false}"#).unwrap();
+        assert_eq!(off.shuffle, ShuffleMode::Off);
+        let on: PlaybackPreferences = serde_json::from_str(r#"{"shuffle":true}"#).unwrap();
+        assert_eq!(on.shuffle, ShuffleMode::On);
+        let endless: PlaybackPreferences =
+            serde_json::from_str(r#"{"shuffle":"Endless"}"#).unwrap();
+        assert_eq!(endless.shuffle, ShuffleMode::Endless);
+        assert_eq!(ShuffleMode::Off.next(), ShuffleMode::On);
+        assert_eq!(ShuffleMode::On.next(), ShuffleMode::Endless);
+        assert_eq!(ShuffleMode::Endless.next(), ShuffleMode::Off);
     }
 }

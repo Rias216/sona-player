@@ -2,23 +2,24 @@ use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use flate2::read::GzDecoder;
 use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
-use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
+use http_body_util::{BodyExt, Full};
 use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::{
     ClientConfig, RootCertStore, client::ClientSessionMemoryCache, pki_types::ServerName,
 };
-use std::{
+use use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::{self, Read},
     net::SocketAddr,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
 use tokio::{
     net::{TcpStream, lookup_host},
     runtime::{Builder as RtBuilder, Handle},
+    sync::mpsc as async_mpsc,
     time::timeout,
 };
 use tokio_rustls::TlsConnector;
@@ -29,6 +30,7 @@ const IDLE_H1_TTL: Duration = Duration::from_secs(75);
 const MAX_IDLE_H1_PER_HOST: usize = 4;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const REQ_TIMEOUT: Duration = Duration::from_secs(12);
+const STREAM_QUEUE_FRAMES: usize = 8;
 
 #[derive(Clone)]
 struct HostKey {
@@ -43,15 +45,7 @@ impl HostKey {
     }
 }
 
-type ReqBody = BoxBody<Bytes, std::convert::Infallible>;
-
-fn make_body(bytes: Bytes) -> ReqBody {
-    if bytes.is_empty() {
-        Empty::new().boxed()
-    } else {
-        Full::new(bytes).boxed()
-    }
-}
+type ReqBody = Full<Bytes>;
 
 enum Conn {
     H2(http2::SendRequest<ReqBody>),
@@ -63,8 +57,7 @@ struct NetInner {
     tls: TlsConnector,
     dns: Mutex<HashMap<String, (Instant, Vec<SocketAddr>)>>,
     h2: Mutex<HashMap<String, http2::SendRequest<ReqBody>>>,
-    youtube_connecting: tokio::sync::Mutex<()>,
-    music_connecting: tokio::sync::Mutex<()>,
+    connecting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     h1: Mutex<HashMap<String, VecDeque<(http1::SendRequest<ReqBody>, Instant)>>>,
     warmed_clusters: Mutex<HashSet<String>>,
     warmed_hosts: Mutex<HashSet<String>>,
@@ -73,27 +66,29 @@ struct NetInner {
 #[derive(Clone)]
 pub struct NetClient {
     inner: Arc<NetInner>,
-    user_agent: String,
+    user_agent: Arc<str>,
 }
+
+static SHARED_NET: OnceLock<NetClient> = OnceLock::new();
 
 pub struct StreamResponse {
     pub status: u16,
     pub content_range: Option<String>,
     pub content_length: Option<u64>,
-    pub reader: Box<dyn Read + Send + Sync>,
+    pub reader: ChannelReader,
 }
 
-struct ChannelReader {
-    rx: Mutex<mpsc::Receiver<Result<Bytes>>>,
+pub struct ChannelReader {
+    rx: async_mpsc::Receiver<Result<Bytes>>,
     cur: Bytes,
     pos: usize,
     eof: bool,
 }
 
 impl ChannelReader {
-    fn new(rx: mpsc::Receiver<Result<Bytes>>) -> Self {
+    fn new(rx: async_mpsc::Receiver<Result<Bytes>>) -> Self {
         Self {
-            rx: Mutex::new(rx),
+            rx,
             cur: Bytes::new(),
             pos: 0,
             eof: false,
@@ -107,9 +102,9 @@ impl Read for ChannelReader {
             return Ok(0);
         }
         while self.pos >= self.cur.len() {
-            let msg = self.rx.lock().unwrap().recv();
+            let msg = self.rx.blocking_recv();
             match msg {
-                Ok(Ok(chunk)) => {
+                Some(Ok(chunk)) => {
                     if chunk.is_empty() {
                         continue;
                     }
@@ -117,11 +112,11 @@ impl Read for ChannelReader {
                     self.pos = 0;
                     break;
                 }
-                Ok(Err(e)) => {
+                Some(Err(e)) => {
                     self.eof = true;
                     return Err(io::Error::new(io::ErrorKind::Other, e.to_string()));
                 }
-                Err(_) => {
+                None => {
                     self.eof = true;
                     return Ok(0);
                 }
@@ -163,14 +158,25 @@ impl NetClient {
                 tls: TlsConnector::from(Arc::new(cfg)),
                 dns: Mutex::new(HashMap::new()),
                 h2: Mutex::new(HashMap::new()),
-                youtube_connecting: tokio::sync::Mutex::new(()),
-                music_connecting: tokio::sync::Mutex::new(()),
+                connecting: Mutex::new(HashMap::new()),
                 h1: Mutex::new(HashMap::new()),
                 warmed_clusters: Mutex::new(HashSet::new()),
                 warmed_hosts: Mutex::new(HashSet::new()),
             }),
-            user_agent: user_agent.to_owned(),
+            user_agent: user_agent.into(),
         })
+    }
+
+    pub fn init_shared(client: &Self) {
+        let _ = SHARED_NET.set(client.clone());
+    }
+
+    pub fn shared() -> Result<Self> {
+        if let Some(client) = SHARED_NET.get() {
+            return Ok(client.clone());
+        }
+        let client = Self::new(crate::stream::USER_AGENT)?;
+        Ok(SHARED_NET.get_or_init(|| client).clone())
     }
 
     fn run_sync<F, T>(&self, fut: F) -> Result<T>
@@ -231,9 +237,9 @@ impl NetClient {
             return Ok(());
         }
         let url = Url::parse(&format!("https://{host}/generate_204"))?;
-        let conn = Self::get_or_connect(inner, &key, false).await?;
+        let conn = Self::get_or_connect(inner, &key, true).await?;
         let is_h2 = matches!(conn, Conn::H2(_));
-        let req = Self::build_req(Method::GET, &url, &key, is_h2, ua, &[], Bytes::new())?;
+        let req = Self::build_req(Method::GET, &url, &key, is_h2, ua, &HeaderMap::new(), Bytes::new())?;
         match conn {
             Conn::H2(mut s) => {
                 s.ready().await?;
@@ -291,9 +297,9 @@ impl NetClient {
     }
 
     async fn race_addrs(addrs: &[SocketAddr]) -> Result<TcpStream> {
-        let v6: Vec<SocketAddr> = addrs.iter().copied().filter(|a| a.is_ipv6()).collect();
-        let v4: Vec<SocketAddr> = addrs.iter().copied().filter(|a| a.is_ipv4()).collect();
-        let stream = match (v6.first().copied(), v4.first().copied()) {
+        let v6 = addrs.iter().copied().find(SocketAddr::is_ipv6);
+        let v4 = addrs.iter().copied().find(SocketAddr::is_ipv4);
+        let stream = match (v6, v4) {
             (Some(a6), Some(a4)) => {
                 let (tx, mut rx) = tokio::sync::mpsc::channel(2);
                 let tx6 = tx.clone();
@@ -403,11 +409,14 @@ impl NetClient {
         }
 
         if prefer_h2_lock {
-            let _g = if key.host == "music.youtube.com" {
-                inner.music_connecting.lock().await
-            } else {
-                inner.youtube_connecting.lock().await
+            let lock = {
+                let mut map = inner.connecting.lock().unwrap();
+                Arc::clone(
+                    map.entry(pk.clone())
+                        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+                )
             };
+            let _g = lock.lock().await;
             let h2_cand = { inner.h2.lock().unwrap().get(&pk).cloned() };
             if let Some(mut s) = h2_cand
                 && !s.is_closed()
@@ -451,13 +460,23 @@ impl NetClient {
         Ok(HostKey { host, port, tls })
     }
 
+    fn build_headers(headers: &[(&str, &str)]) -> Result<HeaderMap> {
+        let mut map = HeaderMap::with_capacity(headers.len());
+        for (k, v) in headers {
+            let name = http::header::HeaderName::from_bytes(k.as_bytes())?;
+            let val = HeaderValue::from_str(v)?;
+            map.insert(name, val);
+        }
+        Ok(map)
+    }
+
     fn build_req(
         method: Method,
         url: &Url,
         key: &HostKey,
         is_h2: bool,
         ua: &str,
-        extra_headers: &[(String, String)],
+        extra_headers: &HeaderMap,
         body: Bytes,
     ) -> Result<Request<ReqBody>> {
         let uri: Uri = if is_h2 {
@@ -477,31 +496,33 @@ impl NetClient {
         if !is_h2 {
             b = b.header("host", key.host.as_str());
         }
-        b = b.header("user-agent", ua);
-        for (k, v) in extra_headers {
-            b = b.header(k.as_str(), v.as_str());
+        if !extra_headers.contains_key(http::header::USER_AGENT) {
+            b = b.header(http::header::USER_AGENT, ua);
         }
-        Ok(b.body(make_body(body))?)
+        for (k, v) in extra_headers {
+            b = b.header(k, v);
+        }
+        Ok(b.body(Full::new(body))?)
     }
 
     fn request_buffered(
         &self,
         method: Method,
         url_str: &str,
-        headers: &[(String, String)],
+        headers: HeaderMap,
         body: Bytes,
+        max_bytes: usize,
+        timeout_dur: Duration,
     ) -> Result<(HeaderMap<HeaderValue>, Bytes)> {
         let mut current_url = Url::parse(url_str)?;
         let ua = self.user_agent.clone();
-        let hdrs = headers.to_vec();
         let inner = Arc::clone(&self.inner);
 
         let (status, resp_headers, raw) = self.run_sync(async move {
-            timeout(REQ_TIMEOUT, async {
+            timeout(timeout_dur, async {
                 for _hop in 0..=5 {
                     let key = Self::host_key(&current_url)?;
-                    let prefer_h2 =
-                        key.host == "www.youtube.com" || key.host == "music.youtube.com";
+                    let prefer_h2 = key.tls;
                     let mut out = None;
                     for attempt in 0..2 {
                         let conn = Self::get_or_connect(&inner, &key, prefer_h2).await?;
@@ -512,7 +533,7 @@ impl NetClient {
                             &key,
                             is_h2,
                             &ua,
-                            &hdrs,
+                            &headers,
                             body.clone(),
                         )?;
                         let res = match conn {
@@ -538,13 +559,27 @@ impl NetClient {
                             }
                         };
                         let (resp, h1_opt) = res;
-                        let status = resp.status();
-                        let resp_hdrs = resp.headers().clone();
-                        let bytes = resp.into_body().collect().await?.to_bytes();
+                        let (parts, mut resp_body) = resp.into_parts();
+                        let bytes = if max_bytes == usize::MAX {
+                            resp_body.collect().await?.to_bytes()
+                        } else {
+                            let mut buf = Vec::new();
+                            while let Some(frame) = resp_body.frame().await {
+                                let frame = frame?;
+                                if let Ok(data) = frame.into_data() {
+                                    let take = data.len().min(max_bytes.saturating_sub(buf.len()));
+                                    buf.extend_from_slice(&data[..take]);
+                                    if buf.len() >= max_bytes {
+                                        break;
+                                    }
+                                }
+                            }
+                            Bytes::from(buf)
+                        };
                         if let Some(s) = h1_opt {
                             Self::return_h1(&inner, &key, s);
                         }
-                        out = Some((status, resp_hdrs, bytes));
+                        out = Some((parts.status, parts.headers, bytes));
                         break;
                     }
                     let (status, resp_hdrs, bytes) = out.context("Request retries exhausted")?;
@@ -574,34 +609,72 @@ impl NetClient {
         &self,
         url_str: &str,
         headers: &[(&str, &str)],
-        body: &[u8],
-    ) -> Result<Vec<u8>> {
-        let mut hdrs: Vec<(String, String)> = Vec::with_capacity(headers.len() + 2);
-        hdrs.push(("content-type".into(), "application/json".into()));
-        hdrs.push(("accept-encoding".into(), "gzip".into()));
-        for (k, v) in headers {
-            hdrs.push(((*k).to_owned(), (*v).to_owned()));
-        }
-        let (resp_headers, raw) =
-            self.request_buffered(Method::POST, url_str, &hdrs, Bytes::copy_from_slice(body))?;
-        decode_content(&resp_headers, &raw)
+        body: Vec<u8>,
+    ) -> Result<Bytes> {
+        let mut hdrs = Self::build_headers(headers)?;
+        hdrs.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        hdrs.insert(
+            http::header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip"),
+        );
+        let (resp_headers, raw) = self.request_buffered(
+            Method::POST,
+            url_str,
+            hdrs,
+            body.into(),
+            usize::MAX,
+            REQ_TIMEOUT,
+        )?;
+        decode_content(&resp_headers, raw)
     }
 
     pub fn get_text(&self, url_str: &str) -> Result<String> {
-        let hdrs = vec![("accept-encoding".to_owned(), "gzip".to_owned())];
-        let (resp_headers, raw) =
-            self.request_buffered(Method::GET, url_str, &hdrs, Bytes::new())?;
-        let decoded = decode_content(&resp_headers, &raw)?;
+        let mut hdrs = HeaderMap::with_capacity(1);
+        hdrs.insert(
+            http::header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip"),
+        );
+        let (resp_headers, raw) = self.request_buffered(
+            Method::GET,
+            url_str,
+            hdrs,
+            Bytes::new(),
+            usize::MAX,
+            REQ_TIMEOUT,
+        )?;
+        let decoded = decode_content_vec(&resp_headers, raw)?;
         Ok(String::from_utf8(decoded)?)
+    }
+
+    pub fn get_bytes(
+        &self,
+        url_str: &str,
+        headers: &[(&str, &str)],
+        max_bytes: usize,
+        timeout_dur: Duration,
+    ) -> Result<Vec<u8>> {
+        let mut hdrs = Self::build_headers(headers)?;
+        hdrs.entry(http::header::ACCEPT_ENCODING)
+            .or_insert_with(|| HeaderValue::from_static("gzip"));
+        let (resp_headers, raw) =
+            self.request_buffered(Method::GET, url_str, hdrs, Bytes::new(), max_bytes, timeout_dur)?;
+        decode_content_vec(&resp_headers, raw)
     }
 
     pub fn get_stream(&self, url_str: &str, range: Option<(u64, u64)>) -> Result<StreamResponse> {
         let mut current_url = Url::parse(url_str)?;
         let ua = self.user_agent.clone();
         let inner = Arc::clone(&self.inner);
-        let range_hdr = range
-            .map(|(s, e)| vec![("range".to_owned(), format!("bytes={s}-{e}"))])
-            .unwrap_or_default();
+        let mut range_hdr = HeaderMap::new();
+        if let Some((s, e)) = range {
+            range_hdr.insert(
+                http::header::RANGE,
+                HeaderValue::from_str(&format!("bytes={s}-{e}"))?,
+            );
+        }
 
         let (status, resp_headers, rx) = self.run_sync(async move {
             timeout(REQ_TIMEOUT, async {
@@ -609,7 +682,7 @@ impl NetClient {
                     let key = Self::host_key(&current_url)?;
                     let mut opened = None;
                     for attempt in 0..2 {
-                        let conn = Self::get_or_connect(&inner, &key, false).await?;
+                        let conn = Self::get_or_connect(&inner, &key, key.tls).await?;
                         let is_h2 = matches!(conn, Conn::H2(_));
                         let req = Self::build_req(
                             Method::GET,
@@ -646,41 +719,40 @@ impl NetClient {
                         break;
                     }
                     let (resp, h1_opt) = opened.context("Stream retries exhausted")?;
-                    let status = resp.status();
-                    let hdrs = resp.headers().clone();
+                    let (parts, mut body) = resp.into_parts();
+                    let status = parts.status;
+                    let hdrs = parts.headers;
                     if status.is_redirection()
                         && let Some(loc) = hdrs.get("location").and_then(|v| v.to_str().ok())
                         && let Ok(next_url) = current_url.join(loc)
                     {
-                        let _ = resp.into_body().collect().await;
+                        let _ = body.collect().await;
                         if let Some(s) = h1_opt {
                             Self::return_h1(&inner, &key, s);
                         }
                         current_url = next_url;
                         continue;
                     }
-                    let (tx, rx) = mpsc::channel::<Result<Bytes>>();
+                    let (tx, rx) = async_mpsc::channel(STREAM_QUEUE_FRAMES);
                     let inner_bg = Arc::clone(&inner);
-                    let key_bg = HostKey {
-                        host: key.host.clone(),
-                        port: key.port,
-                        tls: key.tls,
-                    };
                     inner.rt.spawn(async move {
-                        let mut body = resp.into_body();
                         let mut completed = false;
                         loop {
-                            match timeout(REQ_TIMEOUT, body.frame()).await {
+                            let frame = tokio::select! {
+                                _ = tx.closed() => break,
+                                frame = timeout(REQ_TIMEOUT, body.frame()) => frame,
+                            };
+                            match frame {
                                 Ok(Some(Ok(frame))) => {
                                     if let Ok(data) = frame.into_data()
                                         && !data.is_empty()
-                                        && tx.send(Ok(data)).is_err()
+                                        && tx.send(Ok(data)).await.is_err()
                                     {
                                         break;
                                     }
                                 }
                                 Ok(Some(Err(e))) => {
-                                    let _ = tx.send(Err(e.into()));
+                                    let _ = tx.send(Err(e.into())).await;
                                     break;
                                 }
                                 Ok(None) => {
@@ -688,13 +760,14 @@ impl NetClient {
                                     break;
                                 }
                                 Err(_) => {
-                                    let _ = tx.send(Err(anyhow::anyhow!("Stream read timeout")));
+                                    let _ =
+                                        tx.send(Err(anyhow::anyhow!("Stream read timeout"))).await;
                                     break;
                                 }
                             }
                         }
                         if completed && let Some(s) = h1_opt {
-                            Self::return_h1(&inner_bg, &key_bg, s);
+                            Self::return_h1(&inner_bg, &key, s);
                         }
                     });
                     return Ok::<_, anyhow::Error>((status, hdrs, rx));
@@ -721,23 +794,35 @@ impl NetClient {
             status: status.as_u16(),
             content_range,
             content_length,
-            reader: Box::new(ChannelReader::new(rx)),
+            reader: ChannelReader::new(rx),
         })
     }
 }
 
-fn decode_content(headers: &HeaderMap<HeaderValue>, raw: &[u8]) -> Result<Vec<u8>> {
+fn decode_content_vec(headers: &HeaderMap<HeaderValue>, raw: Bytes) -> Result<Vec<u8>> {
     let is_gzip = headers
         .get("content-encoding")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
     if is_gzip {
-        let mut dec = GzDecoder::new(raw);
+        let mut dec = GzDecoder::new(raw.as_ref());
         let mut out = Vec::with_capacity(raw.len() * 3);
         dec.read_to_end(&mut out)?;
         Ok(out)
     } else {
-        Ok(raw.to_vec())
+        Ok(raw.into())
+    }
+}
+
+fn decode_content(headers: &HeaderMap<HeaderValue>, raw: Bytes) -> Result<Bytes> {
+    let is_gzip = headers
+        .get("content-encoding")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
+    if is_gzip {
+        Ok(decode_content_vec(headers, raw)?.into())
+    } else {
+        Ok(raw)
     }
 }
 
@@ -753,7 +838,7 @@ mod tests {
         let res = client.post_json(
             "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false&fields=responseContext(visitorData)",
             &[("X-YouTube-Client-Name", "101"), ("X-YouTube-Client-Version", "1.02")],
-            body,
+            body.to_vec(),
         );
         assert!(res.is_ok(), "post_json failed: {:?}", res.err());
         let page = client.get_text("https://music.youtube.com/?hl=en");

@@ -17,6 +17,10 @@
     "id": "khnokW3Mw24",
     "title": "Instant Crush (feat. Julian Casablancas)",
     "artist": "Daft Punk & Julian Casablancas",
+    "artist_credits": [
+      {"name": "Daft Punk", "browse_id": "UCRr1xG_2WIDs18a6cIiCxeA"},
+      {"name": "Julian Casablancas", "browse_id": "UCWhpbdGLnR8XtXLr0yl2nYA"}
+    ],
     "album": "Random Access Memories",
     "duration": 338
   },
@@ -24,6 +28,10 @@
     "id": "X2NmCohQcHw",
     "title": "A Real Hero",
     "artist": "College & Electric Youth",
+    "artist_credits": [
+      {"name": "College"},
+      {"name": "Electric Youth"}
+    ],
     "album": "A Real Hero EP",
     "duration": 268
   },

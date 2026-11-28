@@ -1,4 +1,4 @@
-use crate::net::{NetClient, StreamResponse};
+use crate::net::{ChannelReader, NetClient, StreamResponse};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use m3u8_rs::AlternativeMediaType;
 use serde::{Deserialize, Serialize};
@@ -171,13 +171,11 @@ struct Segment {
     data: Vec<u8>,
     done: bool,
     failed: bool,
-    last_access: u64,
 }
 
 struct StreamState {
     segments: Vec<Segment>,
     in_flight_prefetches: usize,
-    access_seq: u64,
     last_read_pos: u64,
 }
 
@@ -212,7 +210,6 @@ impl ActiveStream {
             data: initial_prefix,
             done: initial_done,
             failed: false,
-            last_access: 1,
         };
         let expires_at = Url::parse(&url).ok().as_ref().and_then(url_expire_unix);
         Arc::new(Self {
@@ -228,7 +225,6 @@ impl ActiveStream {
             state: Mutex::new(StreamState {
                 segments: vec![seg0],
                 in_flight_prefetches: 0,
-                access_seq: 1,
                 last_read_pos: 0,
             }),
             cvar: Condvar::new(),
@@ -410,7 +406,7 @@ impl ActiveStream {
 
     fn drain_initial_reader(
         self: &Arc<Self>,
-        mut reader: Box<dyn Read + Send + Sync>,
+        mut reader: ChannelReader,
         seg_end: u64,
         mut already: u64,
     ) {
@@ -469,11 +465,20 @@ impl ActiveStream {
         }
     }
 
-    fn maybe_spawn_segment(self: &Arc<Self>, guard: &mut StreamState, pos: u64, is_prefetch: bool) -> bool {
+    fn maybe_spawn_segment(
+        self: &Arc<Self>,
+        guard: &mut StreamState,
+        pos: u64,
+        is_prefetch: bool,
+    ) -> bool {
         if pos >= self.total {
             return false;
         }
-        if guard.segments.iter().any(|s| pos >= s.start && pos <= s.expected_end && !s.failed) {
+        if guard
+            .segments
+            .iter()
+            .any(|s| pos >= s.start && pos <= s.expected_end && !s.failed)
+        {
             return false;
         }
         let mut seg_end = (pos + CHUNK_SIZE as u64 - 1).min(self.total.saturating_sub(1));
@@ -485,15 +490,12 @@ impl ActiveStream {
         if seg_end < pos {
             return false;
         }
-        guard.access_seq += 1;
-        let seq = guard.access_seq;
         guard.segments.push(Segment {
             start: pos,
             expected_end: seg_end,
             data: Vec::with_capacity((seg_end - pos + 1) as usize),
             done: false,
             failed: false,
-            last_access: seq,
         });
         if is_prefetch {
             guard.in_flight_prefetches += 1;
@@ -503,17 +505,32 @@ impl ActiveStream {
         true
     }
 
-    pub fn read_slice(self: &Arc<Self>, pos: u64, max_len: usize, conn_aborted: &AtomicBool) -> Result<Vec<u8>> {
+    /// Append available bytes at `pos` to a caller-owned buffer.
+    pub fn read_into(
+        self: &Arc<Self>,
+        pos: u64,
+        max_len: usize,
+        conn_aborted: &AtomicBool,
+        out: &mut Vec<u8>,
+    ) -> Result<usize> {
         if pos >= self.total || max_len == 0 {
-            return Ok(Vec::new());
+            return Ok(0);
         }
         if let Some(file) = &self.local_file {
-            ensure!(!conn_aborted.load(Ordering::Relaxed) && !self.aborted.load(Ordering::Relaxed), "Stream aborted");
+            ensure!(
+                !conn_aborted.load(Ordering::Relaxed) && !self.aborted.load(Ordering::Relaxed),
+                "Stream aborted"
+            );
             let mut file = file.lock().unwrap();
-            let mut bytes = vec![0; (self.total - pos).min(max_len as u64) as usize];
             file.seek(SeekFrom::Start(pos))?;
-            file.read_exact(&mut bytes)?;
-            return Ok(bytes);
+            let len = (self.total - pos).min(max_len as u64) as usize;
+            let start = out.len();
+            out.resize(start + len, 0);
+            if let Err(error) = file.read_exact(&mut out[start..]) {
+                out.truncate(start);
+                return Err(error.into());
+            }
+            return Ok(len);
         }
 
         // Fast path: check pinned tail buffer if reading near the end of the file.
@@ -528,12 +545,17 @@ impl ActiveStream {
                         let off = (pos - *start) as usize;
                         if off < data.len() {
                             let take = (data.len() - off).min(max_len);
-                            return Ok(data[off..off + take].to_vec());
+                            out.extend_from_slice(&data[off..off + take]);
+                            return Ok(take);
                         }
                         break;
                     }
                     TailState::Fetching(t_start) if pos >= *t_start => {
-                        let (g, _) = self.tail.1.wait_timeout(t_guard, Duration::from_millis(40)).unwrap();
+                        let (g, _) = self
+                            .tail
+                            .1
+                            .wait_timeout(t_guard, Duration::from_millis(40))
+                            .unwrap();
                         t_guard = g;
                     }
                     _ => break,
@@ -547,8 +569,6 @@ impl ActiveStream {
             if conn_aborted.load(Ordering::Relaxed) || self.aborted.load(Ordering::Relaxed) {
                 bail!("Stream aborted");
             }
-            guard.access_seq += 1;
-            let seq = guard.access_seq;
             guard.last_read_pos = pos;
 
             if let Some(idx) = guard
@@ -557,15 +577,20 @@ impl ActiveStream {
                 .position(|s| pos >= s.start && pos <= s.expected_end)
             {
                 let (seg_start, seg_end, seg_len, seg_done, seg_failed) = {
-                    let seg = &mut guard.segments[idx];
-                    seg.last_access = seq;
-                    (seg.start, seg.expected_end, seg.data.len(), seg.done, seg.failed)
+                    let seg = &guard.segments[idx];
+                    (
+                        seg.start,
+                        seg.expected_end,
+                        seg.data.len(),
+                        seg.done,
+                        seg.failed,
+                    )
                 };
                 let avail = seg_start + seg_len as u64;
                 if pos < avail {
                     let off = (pos - seg_start) as usize;
                     let take = (seg_len - off).min(max_len);
-                    let out = guard.segments[idx].data[off..off + take].to_vec();
+                    out.extend_from_slice(&guard.segments[idx].data[off..off + take]);
                     if self.prefetch_enabled.load(Ordering::Relaxed)
                         && guard.in_flight_prefetches < 2
                         && pos + LOOKAHEAD_THRESHOLD > seg_end
@@ -573,10 +598,13 @@ impl ActiveStream {
                     {
                         self.maybe_spawn_segment(&mut guard, seg_end + 1, true);
                     }
-                    return Ok(out);
+                    return Ok(take);
                 }
                 if !seg_done && !seg_failed {
-                    let (g, _) = self.cvar.wait_timeout(guard, Duration::from_millis(40)).unwrap();
+                    let (g, _) = self
+                        .cvar
+                        .wait_timeout(guard, Duration::from_millis(40))
+                        .unwrap();
                     guard = g;
                     continue;
                 }
@@ -598,11 +626,14 @@ impl ActiveStream {
                     bail!("Failed to fetch stream range");
                 }
                 // Segment completed cleanly before `pos` (EOF reached early).
-                return Ok(Vec::new());
+                return Ok(0);
             }
 
             self.maybe_spawn_segment(&mut guard, pos, false);
-            let (g, _) = self.cvar.wait_timeout(guard, Duration::from_millis(40)).unwrap();
+            let (g, _) = self
+                .cvar
+                .wait_timeout(guard, Duration::from_millis(40))
+                .unwrap();
             guard = g;
         }
     }
@@ -700,6 +731,7 @@ fn parse_range(hdr: &str, total: u64) -> Option<(u64, u64)> {
 }
 
 fn serve_conn(mut conn: TcpStream, sessions: Arc<Mutex<HashMap<u64, Session>>>) {
+    let mut bytes = Vec::new();
     let _ = conn.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = conn.set_nodelay(true);
     while let Some(req) = read_http_head(&mut conn) {
@@ -778,13 +810,14 @@ fn serve_conn(mut conn: TcpStream, sessions: Arc<Mutex<HashMap<u64, Session>>>) 
             && !active.aborted.load(Ordering::Relaxed)
         {
             let want = ((end - pos + 1).min(65_536)) as usize;
-            let Ok(bytes) = active.read_slice(pos, want, &conn_aborted) else {
+            bytes.clear();
+            let Ok(len) = active.read_into(pos, want, &conn_aborted, &mut bytes) else {
                 break;
             };
-            if bytes.is_empty() || conn.write_all(&bytes).is_err() {
+            if len == 0 || conn.write_all(&bytes).is_err() {
                 break;
             }
-            pos += bytes.len() as u64;
+            pos += len as u64;
         }
         if pos <= end || close {
             break;
@@ -1143,7 +1176,7 @@ impl Resolver {
                 ("X-YouTube-Client-Name", "101"),
                 ("X-YouTube-Client-Version", CLIENT_VERSION),
             ],
-            &payload,
+            payload,
         )?;
         Ok(serde_json::from_slice(&raw)?)
     }
@@ -1187,7 +1220,6 @@ impl Resolver {
         startup: Option<(String, StartupMetadata)>,
     ) -> Result<(Arc<ActiveStream>, u64, u64, String)> {
         let cdn_host = remote.host_str().unwrap_or_default().to_owned();
-        self.core.net.prewarm_cdn_cluster(&remote);
 
         let initial_end = match hint_len {
             Some(h) if h > 0 => (initial_fetch as u64 - 1).min(h - 1),
@@ -1199,6 +1231,7 @@ impl Resolver {
             .net
             .get_stream(remote.as_str(), Some((0, initial_end)))?;
         let cdn_hdr_ms = t_hdr.elapsed().as_millis() as u64;
+        self.core.net.prewarm_cdn_cluster(&remote);
         let total_from_range = if resp.status == 206 {
             Some(range_total(&resp, 0, initial_end).context("Unexpected initial audio byte range")?)
         } else {
@@ -1509,20 +1542,24 @@ impl Resolver {
             let header_limit = total.min(MOOV_SCAN_LIMIT as u64);
             let mut header = Vec::with_capacity(header_limit as usize);
             while position < header_limit {
-                let bytes =
-                    stream.read_slice(position, (header_limit - position) as usize, &aborted)?;
-                ensure!(!bytes.is_empty(), "The audio header ended early");
-                position += bytes.len() as u64;
-                header.extend_from_slice(&bytes);
+                let len = stream.read_into(
+                    position,
+                    (header_limit - position) as usize,
+                    &aborted,
+                    &mut header,
+                )?;
+                ensure!(len != 0, "The audio header ended early");
+                position += len as u64;
             }
             strip_edts(&mut header);
             output.write_all(&header)?;
             while position < total {
                 let count = (total - position).min(65_536) as usize;
-                let bytes = stream.read_slice(position, count, &aborted)?;
-                ensure!(!bytes.is_empty(), "The audio stream ended early");
-                output.write_all(&bytes)?;
-                position += bytes.len() as u64;
+                header.clear();
+                let len = stream.read_into(position, count, &aborted, &mut header)?;
+                ensure!(len != 0, "The audio stream ended early");
+                output.write_all(&header)?;
+                position += len as u64;
             }
             Ok(())
         })();
@@ -1710,25 +1747,20 @@ mod tests {
         let (tok1, local1) = resolver.register_stream(Arc::clone(&active)).unwrap();
 
         // Fetch full stream and tail over the local HTTP Bridge like MediaPlayer does.
-        let agent = ureq::Agent::new();
+        let net = &resolver.core.net;
         let tail_start = raw_mp4.len() - 8192;
         let mut tail_buf = Vec::new();
-        agent
-            .get(local1.as_str())
-            .set("Range", &format!("bytes={tail_start}-{}", raw_mp4.len() - 1))
-            .call()
+        net.get_stream(local1.as_str(), Some((tail_start as u64, (raw_mp4.len() - 1) as u64)))
             .unwrap()
-            .into_reader()
+            .reader
             .read_to_end(&mut tail_buf)
             .unwrap();
         assert_eq!(tail_buf, expected_mp4[tail_start..]);
 
         let mut full_buf = Vec::new();
-        agent
-            .get(local1.as_str())
-            .call()
+        net.get_stream(local1.as_str(), None)
             .unwrap()
-            .into_reader()
+            .reader
             .read_to_end(&mut full_buf)
             .unwrap();
         assert_eq!(full_buf.len(), expected_mp4.len());
@@ -1739,12 +1771,9 @@ mod tests {
         let gets_before_replay = upstream_gets.load(Ordering::Relaxed);
         let (tok2, local2) = resolver.register_stream(Arc::clone(&active)).unwrap();
         let mut head_again = Vec::new();
-        agent
-            .get(local2.as_str())
-            .set("Range", "bytes=0-262143")
-            .call()
+        net.get_stream(local2.as_str(), Some((0, 262143)))
             .unwrap()
-            .into_reader()
+            .reader
             .read_to_end(&mut head_again)
             .unwrap();
         assert_eq!(head_again, expected_mp4[..262144]);

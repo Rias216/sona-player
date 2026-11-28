@@ -56,7 +56,7 @@ impl Desk {
             .px(px(15.))
             .rounded_full()
             .border_1()
-            .border_color(rgb(if self.shuffle && is_loaded {
+            .border_color(rgb(if self.shuffle.is_active() && is_loaded {
                 ACCENT
             } else {
                 BORDER_PANEL
@@ -67,7 +67,7 @@ impl Desk {
             .gap(px(8.))
             .text_size(text_px(13.))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(if self.shuffle && is_loaded {
+            .text_color(rgb(if self.shuffle.is_active() && is_loaded {
                 ACCENT
             } else {
                 TEXT
@@ -83,7 +83,7 @@ impl Desk {
             .child(draw_icon(
                 Icon::Shuffle,
                 16.,
-                rgb(if self.shuffle && is_loaded {
+                rgb(if self.shuffle.is_active() && is_loaded {
                     ACCENT
                 } else {
                     TEXT
@@ -516,8 +516,11 @@ impl Desk {
                         "Albums",
                         tab == 0,
                         cx.listener(move |s, _, _, cx| {
-                            if let Some(entry) = s.artists.get_mut(&key) {
+                            if let Some(entry) = s.artists.get_mut(&key)
+                                && entry.discography_tab != 0
+                            {
                                 entry.discography_tab = 0;
+                                entry.discography_changed = Some((std::time::Instant::now(), -1));
                                 cx.notify();
                             }
                         }),
@@ -529,8 +532,11 @@ impl Desk {
                         "Singles & EPs",
                         tab == 1,
                         cx.listener(move |s, _, _, cx| {
-                            if let Some(entry) = s.artists.get_mut(&key) {
+                            if let Some(entry) = s.artists.get_mut(&key)
+                                && entry.discography_tab != 1
+                            {
                                 entry.discography_tab = 1;
+                                entry.discography_changed = Some((std::time::Instant::now(), 1));
                                 cx.notify();
                             }
                         }),
@@ -551,6 +557,22 @@ impl Desk {
                         )
                     })
                     .collect();
+
+                let mut discog_shelf = div().relative().child(shelf(cards, columns, CARD_GAP));
+                if let Some((started, dir)) = state.discography_changed {
+                    let elapsed = started.elapsed().as_secs_f32();
+                    const TAB_ANIM_SECS: f32 = 0.20;
+                    if elapsed < TAB_ANIM_SECS && !self.library.data.lyrics.reduce_motion {
+                        window.request_animation_frame();
+                        let t = (elapsed / TAB_ANIM_SECS).clamp(0., 1.);
+                        let ease = 1. - (1. - t).powi(3);
+                        discog_shelf = discog_shelf
+                            .opacity(0.25 + 0.75 * ease)
+                            .left(px((1. - ease) * (dir as f32) * 14.));
+                    } else if let Some(entry) = self.artists.get_mut(&key) {
+                        entry.discography_changed = None;
+                    }
+                }
 
                 body = body.child(
                     div()
@@ -573,7 +595,7 @@ impl Desk {
                                 )
                                 .child(tabs),
                         )
-                        .child(shelf(cards, columns, CARD_GAP)),
+                        .child(discog_shelf),
                 );
             }
 
@@ -684,7 +706,12 @@ impl Desk {
             meta.push("Loading tracks…".into());
         }
         let meta_line = meta.join(" · ");
-        let artist_click_name = state.artist.clone();
+        let credits = Track {
+            artist: state.artist.clone(),
+            artist_credits: state.artist_credits.clone(),
+            ..Default::default()
+        }
+        .credits();
 
         let hero = div()
             .mx_6()
@@ -736,24 +763,17 @@ impl Desk {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .when(!state.artist.is_empty(), |el| {
+                                    .when(!credits.is_empty(), |el| {
                                         el.child(
                                             div()
-                                                .id("album-artist-link")
                                                 .text_sm()
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(ACCENT))
-                                                .cursor_pointer()
-                                                .hover(|s| s.text_color(rgb(ACCENT_HOVER)))
-                                                .child(state.artist.clone())
-                                                .on_click(cx.listener(move |s, _, _, cx| {
-                                                    s.open_artist(
-                                                        artist_click_name.clone(),
-                                                        None,
-                                                        None,
-                                                        cx,
-                                                    );
-                                                })),
+                                                .text_color(rgb(TEXT))
+                                                .child(Self::artist_links(
+                                                    "album-artists",
+                                                    credits,
+                                                    cx,
+                                                )),
                                         )
                                     })
                                     .when(!meta_line.is_empty(), |el| {

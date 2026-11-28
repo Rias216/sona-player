@@ -1,5 +1,130 @@
 use super::*;
-use std::collections::{BTreeMap, HashSet};
+use crate::catalog::ArtistRelease;
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, HashMap, HashSet},
+    rc::Rc,
+    time::Instant,
+};
+
+const HOME_REFLOW_SECS: f32 = 0.26;
+const HOME_EXIT_SECS: f32 = 0.20;
+
+#[derive(Clone)]
+pub(super) enum HomeTileKind {
+    LikedShortcut {
+        subtitle: String,
+    },
+    PlaylistShortcut {
+        id: u64,
+        name: String,
+        tracks: Vec<Track>,
+    },
+    NightDriveShortcut,
+    DownloadsShortcut,
+    QuickTrack {
+        page: Page,
+        index: usize,
+        track: Track,
+    },
+    Collection {
+        slot: usize,
+    },
+    ArtTrack {
+        page: Page,
+        index: usize,
+        track: Track,
+    },
+    KeepListening {
+        title: String,
+        artist: ArtistCredit,
+        release: Option<ArtistRelease>,
+        track: Track,
+    },
+}
+
+#[derive(Clone)]
+struct TileSlot {
+    key: String,
+    x: f32,
+    y: f32,
+    w: f32,
+    art: f32,
+    kind: HomeTileKind,
+}
+
+struct ShelfTransition {
+    started: Instant,
+    from_shelf_h: f32,
+    from_tiles: HashMap<String, TileSlot>,
+    exiting: Vec<TileSlot>,
+}
+
+struct ShelfMotion {
+    columns: usize,
+    last_art: f32,
+    last_shelf_h: f32,
+    measured_h: Rc<Cell<f32>>,
+    measured_for_art: f32,
+    tiles: Vec<TileSlot>,
+    transition: Option<ShelfTransition>,
+}
+
+impl ShelfMotion {
+    fn new() -> Self {
+        Self {
+            columns: 0,
+            last_art: 0.,
+            last_shelf_h: 0.,
+            measured_h: Rc::new(Cell::new(0.)),
+            measured_for_art: 0.,
+            tiles: Vec::new(),
+            transition: None,
+        }
+    }
+
+    fn current_poses(&self, now: Instant) -> (f32, HashMap<String, TileSlot>) {
+        if let Some(tr) = &self.transition {
+            let t = (now.duration_since(tr.started).as_secs_f32() / HOME_REFLOW_SECS).clamp(0., 1.);
+            let ease = 1. - (1. - t).powi(3);
+            let h = tr.from_shelf_h + (self.last_shelf_h - tr.from_shelf_h) * ease;
+            let mut map = HashMap::with_capacity(self.tiles.len());
+            for tile in &self.tiles {
+                let interpolated = if let Some(prev) = tr.from_tiles.get(&tile.key) {
+                    TileSlot {
+                        key: tile.key.clone(),
+                        x: prev.x + (tile.x - prev.x) * ease,
+                        y: prev.y + (tile.y - prev.y) * ease,
+                        w: prev.w + (tile.w - prev.w) * ease,
+                        art: prev.art + (tile.art - prev.art) * ease,
+                        kind: tile.kind.clone(),
+                    }
+                } else {
+                    tile.clone()
+                };
+                map.insert(tile.key.clone(), interpolated);
+            }
+            (h, map)
+        } else {
+            let mut map = HashMap::with_capacity(self.tiles.len());
+            for tile in &self.tiles {
+                map.insert(tile.key.clone(), tile.clone());
+            }
+            (self.last_shelf_h, map)
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct HomeMotion {
+    shelves: HashMap<&'static str, ShelfMotion>,
+}
+
+impl HomeMotion {
+    pub(crate) fn reset(&mut self) {
+        self.shelves.clear();
+    }
+}
 
 pub(super) const STATION_NAMES: [&str; 3] = ["Night Drive Radio", "Your Radio", "Discovery Radio"];
 const CARD_HEIGHT: f32 = 74.;
@@ -12,16 +137,13 @@ pub(super) fn song_count(count: usize) -> String {
     format!("{count} {}", if count == 1 { "song" } else { "songs" })
 }
 
-pub(super) fn labeled_tile(
-    title: impl Into<SharedString>,
-    subtitle: impl Into<SharedString>,
-) -> Div {
+pub(super) fn labeled_tile(title: impl Into<SharedString>, subtitle: impl IntoElement) -> Div {
     tile_labels(title, subtitle, None).flex_1().min_w_0().w_0()
 }
 
 pub(super) fn tile_labels(
     title: impl Into<SharedString>,
-    subtitle: impl Into<SharedString>,
+    subtitle: impl IntoElement,
     width: Option<Pixels>,
 ) -> Div {
     let line = || {
@@ -47,7 +169,7 @@ pub(super) fn tile_labels(
                 .text_size(text_px(14.))
                 .line_height(text_px(19.))
                 .text_color(rgb(TEXT_MUTED))
-                .child(subtitle.into()),
+                .child(subtitle),
         )
 }
 
@@ -129,7 +251,7 @@ pub(super) fn emblem(height: f32, icon: Icon, light: u32, dark: u32) -> Div {
 fn quick_tile(
     id: impl Into<ElementId>,
     title: impl Into<SharedString>,
-    subtitle: impl Into<SharedString>,
+    subtitle: impl IntoElement,
     cover: Div,
     icon: Icon,
 ) -> Stateful<Div> {
@@ -151,7 +273,7 @@ pub(super) fn artwork_tile(
     id: impl Into<ElementId>,
     group: impl Into<SharedString>,
     title: impl Into<SharedString>,
-    subtitle: impl Into<SharedString>,
+    subtitle: impl IntoElement,
     cover: Div,
     art_size: f32,
 ) -> Stateful<Div> {
@@ -187,6 +309,122 @@ pub(super) fn home_play_badge(icon: Icon, group: impl Into<SharedString>, visibl
 }
 
 impl Desk {
+    pub(super) fn mix_cover(
+        &mut self,
+        index: usize,
+        size: f32,
+        radius: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut seen_artists = HashSet::new();
+        let mut seen_albums = HashSet::new();
+        let mut seen_tracks = HashSet::new();
+        let mut covers = Vec::new();
+        let tracks = self.mixes[index].tracks.clone();
+
+        for track in &tracks {
+            let key = track
+                .credits()
+                .into_iter()
+                .next()
+                .map_or_else(|| track.id.clone(), |a| crate::mixes::identity(&a.name));
+            if !seen_artists.insert(key) {
+                continue;
+            }
+            if let Some(image) = self.covers.get(track, window, cx) {
+                seen_tracks.insert(track.id.clone());
+                if !track.album.is_empty() {
+                    seen_albums.insert(crate::mixes::identity(&track.album));
+                }
+                covers.push(Some(image));
+                if covers.len() == 4 {
+                    break;
+                }
+            }
+        }
+        if covers.len() < 4 {
+            for track in &tracks {
+                if seen_tracks.contains(&track.id) {
+                    continue;
+                }
+                let album_key = if track.album.is_empty() {
+                    track.id.clone()
+                } else {
+                    crate::mixes::identity(&track.album)
+                };
+                if !seen_albums.insert(album_key) {
+                    continue;
+                }
+                if let Some(image) = self.covers.get(track, window, cx) {
+                    seen_tracks.insert(track.id.clone());
+                    covers.push(Some(image));
+                    if covers.len() == 4 {
+                        break;
+                    }
+                }
+            }
+        }
+        if covers.len() < 4 {
+            for track in &tracks {
+                if seen_tracks.contains(&track.id) {
+                    continue;
+                }
+                if let Some(image) = self.covers.get(track, window, cx) {
+                    seen_tracks.insert(track.id.clone());
+                    covers.push(Some(image));
+                    if covers.len() == 4 {
+                        break;
+                    }
+                }
+            }
+        }
+        let art = playlist_mosaic(covers, size, radius);
+        if size >= 90. {
+            art.relative().child(
+                div()
+                    .absolute()
+                    .top(px(7.))
+                    .left(px(7.))
+                    .h(px(22.))
+                    .px(px(7.))
+                    .rounded(px(6.))
+                    .bg(rgba(0x0e0e15cc))
+                    .border_1()
+                    .border_color(rgba(0xffffff1c))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(ACCENT))
+                    .child(format!("MIX {}", index + 1)),
+            )
+        } else {
+            art
+        }
+    }
+
+    pub(super) fn mix_description(&self, index: usize) -> String {
+        let mix = &self.mixes[index];
+        let mut description = Vec::new();
+        if let Some(genre) = &mix.genre {
+            let mut letters = genre.chars();
+            if genre.eq_ignore_ascii_case("r&b") {
+                description.push("R&B".into());
+            } else if let Some(first) = letters.next() {
+                description.push(first.to_uppercase().to_string() + letters.as_str());
+            }
+        }
+        if let Some(tempo) = mix.tempo {
+            description.push(format!("~{tempo} BPM"));
+        }
+        if description.is_empty() {
+            description.push("From your listening".into());
+        }
+        description.join(" · ")
+    }
+
     pub(super) fn station_cover(
         &mut self,
         index: usize,
@@ -386,15 +624,22 @@ impl Desk {
                                 cx.notify();
                             })),
                     )
-                    .child(icon_btn(
-                        "home-shuffle",
-                        Icon::Shuffle,
-                        23.,
-                        if self.shuffle { ACCENT } else { TEXT },
-                        cx.listener(|s, _, _, cx| {
-                            s.toggle_shuffle();
-                            cx.notify();
-                        }),
+                    .child(apply_shuffle_badge(
+                        icon_btn(
+                            "home-shuffle",
+                            Icon::Shuffle,
+                            23.,
+                            if self.shuffle.is_active() {
+                                ACCENT
+                            } else {
+                                TEXT
+                            },
+                            cx.listener(|s, _, _, cx| {
+                                s.toggle_shuffle();
+                                cx.notify();
+                            }),
+                        ),
+                        self.shuffle,
                     )),
             )
     }
@@ -425,7 +670,7 @@ impl Desk {
         page: Page,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        quick_tile(id, title, subtitle, cover, Icon::Forward)
+        quick_tile(id, title, subtitle.into(), cover, Icon::Forward)
             .on_click(cx.listener(move |s, _, _, cx| {
                 s.navigate(page);
                 cx.notify();
@@ -433,70 +678,73 @@ impl Desk {
             .into_any_element()
     }
 
-    fn quick_access(&mut self, columns: usize, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn quick_access(
+        &mut self,
+        width: f32,
+        columns: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let liked_subtitle = if self.library.data.liked.is_empty() {
             "Save your favorites".into()
         } else {
             song_count(self.library.data.liked.len())
         };
-        let mut cards = vec![self.home_shortcut(
-            "shortcut-liked",
-            "Liked Songs",
-            liked_subtitle,
-            liked_badge(QUICK_ART, 7.),
-            Page::Liked,
-            cx,
+        let mut cards = vec![(
+            "shortcut-liked".to_owned(),
+            HomeTileKind::LikedShortcut {
+                subtitle: liked_subtitle,
+            },
         )];
 
-        let playlists = &self.library.data.playlists;
-        for playlist in playlists
+        let playlists: Vec<_> = self
+            .library
+            .data
+            .playlists
             .iter()
             .filter(|p| p.favorite)
-            .chain(playlists.iter().filter(|p| !p.favorite))
+            .chain(self.library.data.playlists.iter().filter(|p| !p.favorite))
             .take(3)
-        {
-            let covers = playlist
-                .tracks
-                .iter()
-                .take(4)
-                .map(|track| self.covers.get(track, window, cx))
-                .collect();
-            cards.push(self.home_shortcut(
-                ("shortcut-playlist", playlist.id),
-                playlist.name.clone(),
-                song_count(playlist.tracks.len()),
-                playlist_mosaic(covers, QUICK_ART, 7.),
-                Page::Playlist(playlist.id),
-                cx,
+            .map(|p| (p.id, p.name.clone(), p.tracks.clone()))
+            .collect();
+        for (id, name, tracks) in playlists {
+            cards.push((
+                format!("shortcut-pl:{id}"),
+                HomeTileKind::PlaylistShortcut { id, name, tracks },
             ));
         }
 
-        cards.push(self.home_shortcut(
-            "shortcut-night-drive",
-            "Night Drive",
-            song_count(self.featured.len()),
-            artwork_image(art::NIGHT_DRIVE.clone(), QUICK_ART, 7.),
-            Page::Featured,
-            cx,
+        cards.push((
+            "shortcut-night-drive".to_owned(),
+            HomeTileKind::NightDriveShortcut,
         ));
 
         if !self.offline_tracks.is_empty() {
-            cards.push(self.home_shortcut(
-                "shortcut-downloads",
-                "Downloads",
-                song_count(self.offline_tracks.len()),
-                emblem(QUICK_ART, Icon::Download, 0x30485e, 0x263148),
-                Page::Downloads,
-                cx,
+            cards.push((
+                "shortcut-downloads".to_owned(),
+                HomeTileKind::DownloadsShortcut,
             ));
         }
 
         let limit: usize = if columns == 2 { 6 } else { 8 };
         let sources = [Page::Recent, Page::Liked, Page::Home, Page::Featured];
         for (page, index, track) in self.home_tracks(&sources, limit.saturating_sub(cards.len())) {
-            cards.push(self.home_track(page, index, track, None, window, cx));
+            cards.push((
+                format!("quick:{}", track.id),
+                HomeTileKind::QuickTrack { page, index, track },
+            ));
         }
-        shelf(cards, columns, QUICK_GAP)
+        self.animated_shelf(
+            "home-quick",
+            cards,
+            columns,
+            width,
+            QUICK_GAP,
+            QUICK_ART,
+            true,
+            window,
+            cx,
+        )
     }
 
     fn shortcut(
@@ -526,7 +774,7 @@ impl Desk {
                     .justify_center()
                     .child(draw_icon(icon, 27., rgb(ACCENT).into())),
             )
-            .child(labeled_tile(title, subtitle))
+            .child(labeled_tile(title, subtitle.into()))
             .child(draw_icon(Icon::Forward, 16., rgb(TEXT_MUTED).into()))
             .on_click(cx.listener(move |s, _, _, cx| {
                 s.navigate(page);
@@ -562,12 +810,13 @@ impl Desk {
         let menu_track = track.clone();
         let menu_id = track.id.clone();
         let group: SharedString = format!("home-track-{}", track.id).into();
+        let artists = Self::artist_links("home-track-artists", track.credits(), cx);
         let card = if art_size.is_some() {
             artwork_tile(
                 (ElementId::from("home-track"), track.id),
                 group.clone(),
                 track.title,
-                track.artist,
+                artists,
                 cover
                     .relative()
                     .child(home_play_badge(icon, group, current)),
@@ -577,7 +826,7 @@ impl Desk {
             quick_tile(
                 (ElementId::from("quick-track"), track.id),
                 track.title,
-                track.artist,
+                artists,
                 cover,
                 icon,
             )
@@ -585,8 +834,8 @@ impl Desk {
         card.when(current, |el| el.border_color(rgb(0x6d5e99)))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |s, _, _, cx| {
-                    s.dialog = Some(Dialog::Track(menu_track.clone(), index));
+                cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
+                    s.dialog = Some(Dialog::Track(menu_track.clone(), index, event.position));
                     cx.notify();
                 }),
             )
@@ -607,77 +856,417 @@ impl Desk {
 
     fn home_collections(
         &mut self,
+        width: f32,
         columns: usize,
         size: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut cards = Vec::with_capacity(6);
-        for slot in 0..6 {
-            let index = slot % 3;
-            let (page, title, subtitle, art) = if slot < 3 {
-                let mut artists = HashSet::new();
-                let subtitle = self.mixes[index]
+        let specs = (0..6)
+            .map(|slot| (format!("col:{slot}"), HomeTileKind::Collection { slot }))
+            .collect();
+        self.animated_shelf(
+            "home-collections",
+            specs,
+            columns,
+            width,
+            CARD_GAP,
+            size,
+            false,
+            window,
+            cx,
+        )
+    }
+
+    fn render_collection_tile(
+        &mut self,
+        slot: usize,
+        size: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let index = slot % 3;
+        let (page, title, subtitle, art) = if slot < 3 {
+            (
+                Page::Mix(index),
+                format!("Daily Mix {}", index + 1),
+                self.mix_description(index),
+                self.mix_cover(index, size, 7., window, cx),
+            )
+        } else {
+            let subtitles = [
+                "Synthwave & electronic",
+                "From your listening",
+                "Explore new music",
+            ];
+            (
+                Page::Station(index),
+                STATION_NAMES[index].into(),
+                subtitles[index].into(),
+                self.station_cover(index, size, 7., window, cx),
+            )
+        };
+        let active = self.context == page && self.state.track.is_some();
+        let playing = self.context == page && self.state.playing;
+        let icon = if playing { Icon::Pause } else { Icon::Play };
+        let group: SharedString = format!("home-collection-{slot}").into();
+        let play = home_play_badge(icon, group.clone(), active)
+            .id(("home-collection-play", slot))
+            .hover(|s| s.bg(rgb(ACCENT_HOVER)))
+            .on_click(cx.listener(move |s, _, _, cx| {
+                cx.stop_propagation();
+                s.play_collection(page);
+                cx.notify();
+            }));
+        artwork_tile(
+            ("home-collection", slot),
+            group,
+            title,
+            subtitle,
+            art.relative().child(play),
+            size,
+        )
+        .when(active, |el| el.border_color(rgb(0x6d5e99)))
+        .on_click(cx.listener(move |s, _, _, cx| {
+            s.navigate(page);
+            cx.notify();
+        }))
+        .into_any_element()
+    }
+
+    fn render_home_tile(
+        &mut self,
+        kind: HomeTileKind,
+        art_size: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match kind {
+            HomeTileKind::LikedShortcut { subtitle } => self.home_shortcut(
+                "shortcut-liked",
+                "Liked Songs",
+                subtitle,
+                liked_badge(QUICK_ART, 7.),
+                Page::Liked,
+                cx,
+            ),
+            HomeTileKind::PlaylistShortcut { id, name, tracks } => {
+                let covers = tracks
                     .iter()
-                    .map(|track| track.artist.as_str())
-                    .filter(|artist| !artist.is_empty() && artists.insert(artist.to_lowercase()))
-                    .take(3)
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                let subtitle = if subtitle.is_empty() {
-                    "Based on your listening".into()
+                    .take(4)
+                    .map(|track| self.covers.get(track, window, cx))
+                    .collect();
+                self.home_shortcut(
+                    ("shortcut-playlist", id),
+                    name,
+                    song_count(tracks.len()),
+                    playlist_mosaic(covers, QUICK_ART, 7.),
+                    Page::Playlist(id),
+                    cx,
+                )
+            }
+            HomeTileKind::NightDriveShortcut => self.home_shortcut(
+                "shortcut-night-drive",
+                "Night Drive",
+                song_count(self.featured.len()),
+                artwork_image(art::NIGHT_DRIVE.clone(), QUICK_ART, 7.),
+                Page::Featured,
+                cx,
+            ),
+            HomeTileKind::DownloadsShortcut => self.home_shortcut(
+                "shortcut-downloads",
+                "Downloads",
+                song_count(self.offline_tracks.len()),
+                emblem(QUICK_ART, Icon::Download, 0x30485e, 0x263148),
+                Page::Downloads,
+                cx,
+            ),
+            HomeTileKind::QuickTrack { page, index, track } => {
+                self.home_track(page, index, track, None, window, cx)
+            }
+            HomeTileKind::Collection { slot } => {
+                self.render_collection_tile(slot, art_size, window, cx)
+            }
+            HomeTileKind::ArtTrack { page, index, track } => {
+                self.home_track(page, index, track, Some(art_size), window, cx)
+            }
+            HomeTileKind::KeepListening {
+                title,
+                artist,
+                release,
+                track,
+            } => {
+                let key = release.as_ref().map_or_else(
+                    || format!("artist:{}", crate::mixes::identity(&artist.name)),
+                    |release| format!("album:{}", release.browse_id),
+                );
+                let avatar = self
+                    .artists
+                    .values()
+                    .filter_map(|entry| entry.profile.as_ref())
+                    .find(|profile| {
+                        (!artist.browse_id.is_empty() && artist.browse_id == profile.browse_id)
+                            || profile.name.eq_ignore_ascii_case(&artist.name)
+                    })
+                    .map(|profile| profile.avatar.clone());
+                let cover = if let Some(release) = &release {
+                    self.covers
+                        .get_url(&release.thumbnail, window, cx)
+                        .or_else(|| self.covers.get(&track, window, cx))
                 } else {
-                    subtitle
+                    avatar
+                        .as_deref()
+                        .and_then(|url| self.covers.get_url(url, window, cx))
                 };
-                (
-                    Page::Mix(index),
-                    format!("Daily Mix {}", index + 1),
-                    subtitle,
-                    artwork_image(art::MIX_ART[index].clone(), size, 7.),
-                )
-            } else {
-                let subtitles = [
-                    "Synthwave & electronic",
-                    "From your listening",
-                    "Explore new music",
-                ];
-                (
-                    Page::Station(index),
-                    STATION_NAMES[index].into(),
-                    subtitles[index].into(),
-                    self.station_cover(index, size, 7., window, cx),
-                )
-            };
-            let active = self.context == page && self.state.track.is_some();
-            let playing = self.context == page && self.state.playing;
-            let icon = if playing { Icon::Pause } else { Icon::Play };
-            let group: SharedString = format!("home-collection-{slot}").into();
-            let play = home_play_badge(icon, group.clone(), active)
-                .id(("home-collection-play", slot))
-                .hover(|s| s.bg(rgb(ACCENT_HOVER)))
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    cx.stop_propagation();
-                    s.play_collection(page);
-                    cx.notify();
-                }));
-            cards.push(
+                let icon = if release.is_some() {
+                    Icon::Library
+                } else {
+                    Icon::Person
+                };
+                let image = cover.map_or_else(
+                    || {
+                        let placeholder = emblem(art_size, icon, 0x3d324d, 0x211d30);
+                        if release.is_some() {
+                            placeholder
+                        } else {
+                            placeholder.rounded_full().overflow_hidden()
+                        }
+                    },
+                    |cover| {
+                        artwork_image(
+                            cover,
+                            art_size,
+                            if release.is_some() { 7. } else { art_size * 0.5 },
+                        )
+                    },
+                );
+                let label = if release.is_some() {
+                    Self::artist_links("continue-album-artists", track.credits(), cx)
+                } else {
+                    div().child("Artist").into_any_element()
+                };
+                let hover = artist.clone();
+                let hover_release = release.clone();
                 artwork_tile(
-                    ("home-collection", slot),
-                    group,
+                    SharedString::from(key.clone()),
+                    SharedString::from(key),
                     title,
-                    subtitle,
-                    art.relative().child(play),
-                    size,
+                    label,
+                    image,
+                    art_size,
                 )
-                .when(active, |el| el.border_color(rgb(0x6d5e99)))
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    s.navigate(page);
-                    cx.notify();
+                .on_hover(cx.listener(move |s, entered, _, _| {
+                    if *entered {
+                        if let Some(release) = &hover_release {
+                            s.preload_album(release.clone(), hover.name.clone());
+                        } else {
+                            let id = (!hover.browse_id.is_empty()).then(|| hover.browse_id.clone());
+                            s.preload_artist(hover.name.clone(), id, None);
+                        }
+                    }
                 }))
-                .into_any_element(),
-            );
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    if let Some(release) = &release {
+                        s.open_album(release.clone(), artist.name.clone(), cx);
+                    } else {
+                        let id = (!artist.browse_id.is_empty()).then(|| artist.browse_id.clone());
+                        s.open_artist(artist.name.clone(), id, None, cx);
+                    }
+                }))
+                .into_any_element()
+            }
         }
-        shelf(cards, columns, CARD_GAP)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn animated_shelf(
+        &mut self,
+        shelf_id: &'static str,
+        specs: Vec<(String, HomeTileKind)>,
+        columns: usize,
+        avail_width: f32,
+        gap: f32,
+        target_art: f32,
+        is_quick: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        struct DrawTile {
+            x: f32,
+            y: f32,
+            w: f32,
+            art: f32,
+            alpha: f32,
+            kind: HomeTileKind,
+        }
+
+        let columns = columns.max(1);
+        let tile_w =
+            ((avail_width - gap * columns.saturating_sub(1) as f32) / columns as f32).max(96.);
+        let row_count = specs.len().div_ceil(columns).max(1);
+        let now = Instant::now();
+        let reduced = self.library.data.lyrics.reduce_motion;
+
+        let (animating, shelf_h, draw_tiles, measured_cell, static_tiles) = {
+            let motion = self
+                .home_motion
+                .shelves
+                .entry(shelf_id)
+                .or_insert_with(ShelfMotion::new);
+            let measured = motion.measured_h.get();
+            let row_h = if is_quick {
+                if measured > 20. {
+                    measured
+                } else {
+                    QUICK_ART + 14.
+                }
+            } else if measured > 20. && motion.measured_for_art > 10. {
+                let extra = (measured - motion.measured_for_art).clamp(52., 84.);
+                target_art + extra
+            } else {
+                target_art + 68.
+            };
+            let target_h =
+                (row_count as f32 * row_h + row_count.saturating_sub(1) as f32 * gap).max(row_h);
+            let target_slots: Vec<TileSlot> = specs
+                .iter()
+                .enumerate()
+                .map(|(i, (key, kind))| {
+                    let col = i % columns;
+                    let row = i / columns;
+                    TileSlot {
+                        key: key.clone(),
+                        x: col as f32 * (tile_w + gap),
+                        y: row as f32 * (row_h + gap),
+                        w: tile_w,
+                        art: target_art,
+                        kind: kind.clone(),
+                    }
+                })
+                .collect();
+
+            let keys_same = motion.tiles.len() == target_slots.len()
+                && motion
+                    .tiles
+                    .iter()
+                    .zip(&target_slots)
+                    .all(|(a, b)| a.key == b.key);
+            if !reduced && !motion.tiles.is_empty() && (motion.columns != columns || !keys_same) {
+                let (from_h, from_map) = motion.current_poses(now);
+                let new_keys: HashSet<&str> =
+                    target_slots.iter().map(|t| t.key.as_str()).collect();
+                let mut exiting = Vec::new();
+                for (key, slot) in &from_map {
+                    if !new_keys.contains(key.as_str()) {
+                        exiting.push(slot.clone());
+                    }
+                }
+                motion.transition = Some(ShelfTransition {
+                    started: now,
+                    from_shelf_h: from_h.max(row_h),
+                    from_tiles: from_map,
+                    exiting,
+                });
+            }
+
+            motion.columns = columns;
+            motion.last_art = target_art;
+            motion.last_shelf_h = target_h;
+            motion.tiles = target_slots.clone();
+            if motion.transition.is_none() {
+                motion.measured_for_art = target_art;
+            }
+
+            let mut anim = None;
+            if let Some(tr) = &motion.transition {
+                let elapsed = now.duration_since(tr.started).as_secs_f32();
+                if elapsed < HOME_REFLOW_SECS {
+                    let t = (elapsed / HOME_REFLOW_SECS).clamp(0., 1.);
+                    let ease = 1. - (1. - t).powi(3);
+                    let cur_h = tr.from_shelf_h + (target_h - tr.from_shelf_h) * ease;
+                    let mut list = Vec::with_capacity(tr.exiting.len() + target_slots.len());
+                    if elapsed < HOME_EXIT_SECS {
+                        let exit_t = (elapsed / HOME_EXIT_SECS).clamp(0., 1.);
+                        let fade = (1. - exit_t).powi(2);
+                        for ex in &tr.exiting {
+                            list.push(DrawTile {
+                                x: ex.x,
+                                y: ex.y + exit_t * 6.,
+                                w: ex.w,
+                                art: ex.art,
+                                alpha: fade,
+                                kind: ex.kind.clone(),
+                            });
+                        }
+                    }
+                    for slot in &target_slots {
+                        if let Some(prev) = tr.from_tiles.get(&slot.key) {
+                            list.push(DrawTile {
+                                x: prev.x + (slot.x - prev.x) * ease,
+                                y: prev.y + (slot.y - prev.y) * ease,
+                                w: prev.w + (slot.w - prev.w) * ease,
+                                art: prev.art + (slot.art - prev.art) * ease,
+                                alpha: 1.,
+                                kind: slot.kind.clone(),
+                            });
+                        } else {
+                            let enter_t = ((t - 0.10) / 0.90).clamp(0., 1.);
+                            let enter_ease = 1. - (1. - enter_t).powi(3);
+                            list.push(DrawTile {
+                                x: slot.x,
+                                y: slot.y + (1. - enter_ease) * 10.,
+                                w: slot.w,
+                                art: slot.art,
+                                alpha: enter_ease,
+                                kind: slot.kind.clone(),
+                            });
+                        }
+                    }
+                    anim = Some((cur_h, list));
+                } else {
+                    motion.transition = None;
+                }
+            }
+
+            let cell = motion.measured_h.clone();
+            match anim {
+                Some((h, list)) => (true, h, list, cell, Vec::new()),
+                None => (false, target_h, Vec::new(), cell, target_slots),
+            }
+        };
+
+        if animating {
+            window.request_animation_frame();
+            let mut layer = div().relative().w_full().h(px(shelf_h)).overflow_hidden();
+            for item in draw_tiles {
+                let card = self.render_home_tile(item.kind, item.art, window, cx);
+                layer = layer.child(
+                    div()
+                        .absolute()
+                        .left(px(item.x))
+                        .top(px(item.y))
+                        .w(px(item.w))
+                        .when(item.alpha < 0.999, |el| el.opacity(item.alpha))
+                        .child(card),
+                );
+            }
+            return layer;
+        }
+
+        let elements = static_tiles
+            .into_iter()
+            .map(|slot| self.render_home_tile(slot.kind, slot.art, window, cx))
+            .collect::<Vec<_>>();
+        let mut grid = shelf(elements, columns, gap);
+        grid = grid.on_children_prepainted(move |children, _, _| {
+            if let Some(first_row) = children.first() {
+                let h = f32::from(first_row.size.height) / UI_SCALE;
+                if h > 20. {
+                    measured_cell.set(h);
+                }
+            }
+        });
+        grid
     }
 
     fn play_collection(&mut self, page: Page) {
@@ -690,18 +1279,25 @@ impl Desk {
 
     fn home_track_shelf(
         &mut self,
+        shelf_id: &'static str,
+        width: f32,
         tracks: Vec<(Page, usize, Track)>,
         columns: usize,
         size: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        shelf(
-            tracks.into_iter().map(|(page, index, track)| {
-                self.home_track(page, index, track, Some(size), window, cx)
-            }),
-            columns,
-            CARD_GAP,
+        let specs = tracks
+            .into_iter()
+            .map(|(page, index, track)| {
+                (
+                    format!("track:{}", track.id),
+                    HomeTileKind::ArtTrack { page, index, track },
+                )
+            })
+            .collect();
+        self.animated_shelf(
+            shelf_id, specs, columns, width, CARD_GAP, size, false, window, cx,
         )
     }
 
@@ -723,26 +1319,15 @@ impl Desk {
                 (
                     Page::Station(index),
                     STATION_NAMES[index].into(),
-                    subtitles[index],
+                    subtitles[index].to_owned(),
                     self.station_cover(index, 58., 7., window, cx),
                 )
             } else {
                 (
                     Page::Mix(index),
                     format!("Daily Mix {}", index + 1),
-                    "Based on your listening",
-                    div()
-                        .w(px(76.))
-                        .h(px(58.))
-                        .flex_shrink_0()
-                        .rounded(px(7.))
-                        .overflow_hidden()
-                        .child(
-                            img(art::MIX_ART[index].clone())
-                                .size_full()
-                                .rounded(px(7.))
-                                .object_fit(ObjectFit::Cover),
-                        ),
+                    self.mix_description(index),
+                    self.mix_cover(index, 58., 7., window, cx),
                 )
             };
             let playing = self.context == page && self.state.playing;
@@ -793,18 +1378,27 @@ impl Desk {
 
     fn home_listening_shelves(
         &mut self,
+        width: f32,
         columns: usize,
         size: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let mut shelves = div().flex().flex_col().gap(px(22.));
-        let recent = self.home_tracks(&[Page::Recent], columns);
+        let recent = self.library.data.recent.clone();
         let displayed: Vec<Track> = if recent.is_empty() {
             let starters = self.home_tracks(&[Page::Home, Page::Featured], columns);
             let tracks: Vec<_> = starters.iter().map(|(_, _, t)| t.clone()).collect();
             if !starters.is_empty() {
-                let cards = self.home_track_shelf(starters, columns, size, window, cx);
+                let cards = self.home_track_shelf(
+                    "home-start",
+                    width,
+                    starters,
+                    columns,
+                    size,
+                    window,
+                    cx,
+                );
                 shelves = shelves.child(self.home_section(
                     "Start Listening",
                     "explore-all",
@@ -815,16 +1409,17 @@ impl Desk {
             }
             tracks
         } else {
-            let tracks: Vec<_> = recent.iter().map(|(_, _, t)| t.clone()).collect();
-            let cards = self.home_track_shelf(recent, columns, size, window, cx);
-            shelves = shelves.child(self.home_section(
-                "Keep Listening",
-                "recent-all",
-                ("Listening history", Page::Recent),
-                cards,
-                cx,
-            ));
-            tracks
+            let cards = self.keep_listening(width, &recent, columns, size, window, cx);
+            shelves = shelves.when_some(cards, |shelves, cards| {
+                shelves.child(self.home_section(
+                    "Keep Listening",
+                    "recent-all",
+                    ("Listening history", Page::Recent),
+                    cards,
+                    cx,
+                ))
+            });
+            recent.into_iter().take(columns).collect()
         };
 
         let featured: Vec<_> = self
@@ -836,7 +1431,15 @@ impl Desk {
         if featured.is_empty() {
             shelves
         } else {
-            let cards = self.home_track_shelf(featured, columns, size, window, cx);
+            let cards = self.home_track_shelf(
+                "home-night-drive",
+                width,
+                featured,
+                columns,
+                size,
+                window,
+                cx,
+            );
             shelves.child(self.home_section(
                 "From Night Drive",
                 "featured-all",
@@ -845,6 +1448,60 @@ impl Desk {
                 cx,
             ))
         }
+    }
+
+    fn keep_listening(
+        &mut self,
+        width: f32,
+        recent: &[Track],
+        columns: usize,
+        size: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let mut seen = HashSet::new();
+        let mut specs = Vec::new();
+        for track in recent {
+            let Some(artist) = track.credits().into_iter().next() else {
+                continue;
+            };
+            let release = self.album_for_track(track);
+            let key = release.as_ref().map_or_else(
+                || format!("artist:{}", crate::mixes::identity(&artist.name)),
+                |release| format!("album:{}", release.browse_id),
+            );
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let title = release
+                .as_ref()
+                .map_or_else(|| artist.name.clone(), |release| release.title.clone());
+            specs.push((
+                key,
+                HomeTileKind::KeepListening {
+                    title,
+                    artist,
+                    release,
+                    track: track.clone(),
+                },
+            ));
+            if specs.len() == columns {
+                break;
+            }
+        }
+        (!specs.is_empty()).then(|| {
+            self.animated_shelf(
+                "home-keep",
+                specs,
+                columns,
+                width,
+                CARD_GAP,
+                size,
+                false,
+                window,
+                cx,
+            )
+        })
     }
 
     pub(super) fn render_home(
@@ -857,28 +1514,26 @@ impl Desk {
         let inset = if narrow { 15. } else { 24. };
         let width = f32::from(window.viewport_size().width) / UI_SCALE - side_width - inset * 2.;
         let quick_columns = if width >= 880. { 4 } else { 2 };
-        let collection_columns = if width >= 1560. {
-            8
-        } else if width >= 1040. {
-            6
-        } else {
-            3
-        };
+        let collection_columns = if width >= 1040. { 6 } else { 3 };
         let track_columns = ((width / 205.) as usize).clamp(3, 8);
         let card_size = |columns: usize| {
-            ((width + CARD_GAP) / columns as f32 - CARD_GAP - ART_PADDING * 2. - 2.)
-                .max(96.)
-                .round()
+            ((width + CARD_GAP) / columns as f32 - CARD_GAP - ART_PADDING * 2. - 2.).max(96.)
         };
-        let quick_access = self.quick_access(quick_columns, window, cx);
+        let quick_access = self.quick_access(width, quick_columns, window, cx);
         let collections = self.home_collections(
+            width,
             collection_columns,
-            card_size(collection_columns),
+            card_size(collection_columns).min(201.),
             window,
             cx,
         );
-        let listening =
-            self.home_listening_shelves(track_columns, card_size(track_columns), window, cx);
+        let listening = self.home_listening_shelves(
+            width,
+            track_columns,
+            card_size(track_columns),
+            window,
+            cx,
+        );
         let sections = div()
             .px(px(inset))
             .pt(px(10.))
@@ -983,6 +1638,8 @@ impl Desk {
                                     song_count(playlist.tracks.len()),
                                     playlist_mosaic(covers, 44., 6.),
                                     Page::Playlist(playlist.id),
+                                    1.0,
+                                    false,
                                     cx,
                                 ))
                                 .into_any_element(),
@@ -1084,23 +1741,22 @@ impl Desk {
                     )
                     .chain(&self.library.data.recent)
                 {
-                    let name = track.artist.trim();
-                    if name.is_empty() {
-                        continue;
-                    }
-                    let key = name.to_ascii_lowercase();
-                    let entry = entries.entry(key).or_insert_with(|| ArtistEntry {
-                        name: name.to_owned(),
-                        browse_id: (!track.artist_id.is_empty()).then(|| track.artist_id.clone()),
-                        avatar_url: String::new(),
-                        cover_track: Some(track.clone()),
-                        followed: false,
-                    });
-                    if entry.browse_id.is_none() && !track.artist_id.is_empty() {
-                        entry.browse_id = Some(track.artist_id.clone());
-                    }
-                    if entry.cover_track.is_none() {
-                        entry.cover_track = Some(track.clone());
+                    for credit in track.credits() {
+                        let key = crate::mixes::identity(&credit.name);
+                        let id = (!credit.browse_id.is_empty()).then_some(credit.browse_id);
+                        let entry = entries.entry(key).or_insert_with(|| ArtistEntry {
+                            name: credit.name,
+                            browse_id: id.clone(),
+                            avatar_url: String::new(),
+                            cover_track: Some(track.clone()),
+                            followed: false,
+                        });
+                        if entry.browse_id.is_none() {
+                            entry.browse_id = id;
+                        }
+                        if entry.cover_track.is_none() {
+                            entry.cover_track = Some(track.clone());
+                        }
                     }
                 }
 
@@ -1190,7 +1846,7 @@ impl Desk {
                 }
             }
             Page::Albums => {
-                let mut groups: BTreeMap<&str, &Track> = BTreeMap::new();
+                let mut groups: BTreeMap<(String, String), Track> = BTreeMap::new();
                 for track in self.library.data.liked.iter().chain(
                     self.library
                         .data
@@ -1200,7 +1856,12 @@ impl Desk {
                 ) {
                     let label = &track.album;
                     if !label.is_empty() {
-                        groups.entry(label).or_insert(track);
+                        groups
+                            .entry((
+                                crate::mixes::identity(label),
+                                crate::mixes::identity(&track.artist),
+                            ))
+                            .or_insert_with(|| track.clone());
                     }
                 }
                 if groups.is_empty() {
@@ -1211,30 +1872,35 @@ impl Desk {
                             .child("Like songs or add them to a playlist to find them here."),
                     );
                 } else {
-                    let cards = groups
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, (name, track))| {
-                            let query = format!("{} {name}", track.artist);
-                            let subtitle = track.artist.clone();
-                            surface()
-                                .id(("library-group", index))
-                                .h(px(74.))
-                                .px_3()
-                                .flex()
-                                .items_center()
-                                .gap_4()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgb(BG_HOVER)))
-                                .child(cover_tile(self.covers.get(track, window, cx), 52., 7.))
-                                .child(labeled_tile(name.to_owned(), subtitle))
-                                .child(draw_icon(Icon::Forward, 14., rgb(TEXT_MUTED).into()))
-                                .on_click(cx.listener(move |s, _, window, cx| {
+                    let cards = groups.into_iter().enumerate().map(|(index, (_, track))| {
+                        let name = track.album.clone();
+                        let query = format!("{} {name}", track.artist);
+                        let release = self.album_for_track(&track);
+                        let artist = track.artist.clone();
+                        let subtitle =
+                            Self::artist_links("album-index-artists", track.credits(), cx);
+                        surface()
+                            .id(("library-group", index))
+                            .h(px(74.))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(BG_HOVER)))
+                            .child(cover_tile(self.covers.get(&track, window, cx), 52., 7.))
+                            .child(labeled_tile(name, subtitle))
+                            .child(draw_icon(Icon::Forward, 14., rgb(TEXT_MUTED).into()))
+                            .on_click(cx.listener(move |s, _, window, cx| {
+                                if let Some(release) = &release {
+                                    s.open_album(release.clone(), artist.clone(), cx);
+                                } else {
                                     s.search_for(query.clone(), window, cx);
-                                    cx.notify();
-                                }))
-                                .into_any_element()
-                        });
+                                }
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    });
                     body = body.child(shelf(cards, if compact { 1 } else { 3 }, 16.));
                 }
             }

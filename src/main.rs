@@ -2,9 +2,13 @@
 mod art;
 mod audio;
 mod catalog;
+mod discord;
 mod downloads;
 mod engine;
+mod icons;
 mod library;
+mod lyrics;
+mod mixes;
 mod mp4;
 mod net;
 mod player;
@@ -12,9 +16,13 @@ mod stream;
 mod view;
 
 use anyhow::{Context as _, Result};
-use catalog::{AlbumDetails, ArtistProfile, ArtistRelease, Catalog, Track};
+use catalog::{
+    AlbumDetails, ArtistProfile, ArtistRelease, Catalog, RelatedArtist, SearchResults, Track,
+};
 use gpui::{prelude::*, *};
-use library::{Collection, FollowedArtist, Library, ResumePoint};
+use library::{
+    Collection, FollowedArtist, Library, PlaybackPreferences, Repeat, ResumePoint, ShuffleMode,
+};
 use player::{Event, Message, State};
 use serde_json::json;
 use std::{
@@ -47,21 +55,17 @@ enum Page {
     Mix(usize),
     Station(usize),
     Downloads,
+    Settings,
+    Lyrics,
 }
 
 fn key_hash(value: &str) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
-    for byte in value.trim().to_ascii_lowercase().as_bytes() {
-        hash ^= u64::from(*byte);
+    for byte in value.trim().bytes() {
+        hash ^= u64::from(byte.to_ascii_lowercase());
         hash = hash.wrapping_mul(0x100000001b3);
     }
     hash
-}
-
-fn artist_matches(track_artist: &str, target: &str) -> bool {
-    let a = track_artist.trim().to_ascii_lowercase();
-    let b = target.trim().to_ascii_lowercase();
-    !a.is_empty() && !b.is_empty() && (a == b || a.contains(&b) || b.contains(&a))
 }
 
 #[derive(Clone, Default)]
@@ -76,6 +80,7 @@ struct ArtistPageState {
     plays: Vec<String>,
     show_all_popular: bool,
     discography_tab: usize,
+    discography_changed: Option<(Instant, i8)>,
 }
 
 #[derive(Clone, Default)]
@@ -83,6 +88,7 @@ struct AlbumPageState {
     browse_id: String,
     title: String,
     artist: String,
+    artist_credits: Vec<catalog::ArtistCredit>,
     subtitle: String,
     cover: String,
     loading: bool,
@@ -105,10 +111,11 @@ enum PreloadJob {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Drag {
     Seek,
     Volume,
+    Sidebar { start: Pixels, width: f32 },
 }
 
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(160);
@@ -117,7 +124,8 @@ const UI_SCALE: f32 = 0.84;
 
 #[derive(Clone)]
 enum Dialog {
-    Track(Track, usize),
+    Track(Track, usize, Point<Pixels>),
+    Sidebar(library::SidebarItem, Point<Pixels>),
     AddTo(Track),
     Name {
         rename: Option<u64>,
@@ -125,7 +133,6 @@ enum Dialog {
     },
     Delete(u64),
     Notifications,
-    Settings,
 }
 
 #[derive(Default)]
@@ -223,7 +230,9 @@ struct Desk {
     dialog: Option<Dialog>,
     featured: Vec<Track>,
     starters: Vec<Track>,
-    mixes: [Vec<Track>; 3],
+    mixes: [mixes::Mix; 3],
+    mix_discovery: mixes::MixDiscovery,
+    mix_jobs: async_channel::Sender<mixes::MixJob>,
     stations: [Vec<Track>; 3],
     downloads: downloads::Downloads,
     offline_tracks: Vec<Track>,
@@ -232,6 +241,7 @@ struct Desk {
     notifications_unread: bool,
     last_listened: Option<String>,
     found: Vec<Track>,
+    found_artists: Vec<RelatedArtist>,
     library: Collection,
     artists: HashMap<u64, ArtistPageState>,
     albums: HashMap<u64, AlbumPageState>,
@@ -240,10 +250,12 @@ struct Desk {
     preload_tx: async_channel::Sender<PreloadJob>,
     queue: Vec<Track>,
     upcoming: Vec<Track>,
+    playback_cycle: Vec<Track>,
     played: Vec<Track>,
     context: Page,
-    shuffle: bool,
-    repeat_one: bool,
+    shuffle: ShuffleMode,
+    repeat: Repeat,
+    session_taste: mixes::SessionTaste,
     volume: f64,
     audible_volume: f64,
     search: async_channel::Sender<Option<(u64, String)>>,
@@ -260,17 +272,32 @@ struct Desk {
     player: Sender<Message>,
     state: State,
     updated: Instant,
-    tick: Option<Task<()>>,
+    tick: Option<(Instant, Task<()>)>,
     covers: art::Covers,
     scroll: ScrollHandle,
+    track_rows_top: Option<Pixels>,
     seek_bar: Cell<Option<Bounds<Pixels>>>,
     vol_bar: Cell<Option<Bounds<Pixels>>>,
     drag: Option<Drag>,
     drag_seek: Option<f64>,
+    sidebar_drag_width: Option<f32>,
+    sidebar_motion: Option<(f32, Instant)>,
+    sidebar_customizing: bool,
+    home_motion: view::HomeMotion,
+    page_transition: Option<(Instant, i8)>,
+    settings_tab_changed: Option<(Instant, i8)>,
+    lyrics: lyrics::Loader,
+    discord: Option<discord::Service>,
+    discord_status: discord::Status,
+    discord_lyric_tick: Option<Task<()>>,
+    theater: lyrics::TheaterState,
+    settings_lyrics: bool,
+    show_remaining: bool,
     last_preload: Option<String>,
     last_warm: Option<String>,
     hover_warm: Option<(String, Task<()>)>,
     benchmark: bool,
+    benchmark_foreground: bool,
 }
 
 fn timestamp(v: f64) -> String {
@@ -385,20 +412,19 @@ impl Desk {
         }
         self.last_listened = Some(track.id.clone());
         if self
-            .library
-            .data
-            .recent
-            .first()
-            .is_some_and(|old| old.id == track.id)
+            .edit(move |library| {
+                let count = library.taste.plays.entry(track.id.clone()).or_default();
+                *count = count.saturating_add(1);
+                library.recent.retain(|old| old.id != track.id);
+                library.recent.insert(0, track);
+                library.recent.truncate(100);
+                Ok(())
+            })
+            .is_some()
         {
-            return;
+            self.ensure_daily_mixes();
+            self.warm_mix_seeds();
         }
-        self.edit(move |library| {
-            library.recent.retain(|old| old.id != track.id);
-            library.recent.insert(0, track);
-            library.recent.truncate(100);
-            Ok(())
-        });
     }
 
     fn search_for(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -432,7 +458,7 @@ impl Desk {
         if self.page != page {
             self.history.push(self.page);
             self.forward.clear();
-            self.enter_page(page);
+            self.enter_page_dir(page, 0);
         }
         self.dialog = None;
         self.feedback.clear();
@@ -446,19 +472,40 @@ impl Desk {
         if let Some(page) = from.pop() {
             to.push(self.page);
             self.close_search();
-            self.enter_page(page);
+            self.enter_page_dir(page, if back { -1 } else { 1 });
             self.dialog = None;
             self.feedback.clear();
         }
     }
-    fn enter_page(&mut self, page: Page) {
+    fn enter_page_dir(&mut self, page: Page, direction: i8) {
         if self.page == Page::Search {
             let _ = self.player.send(Message::WarmSearch(Vec::new()));
         }
         self.hover_warm = None;
+        self.tick.take();
+        if page == Page::Lyrics {
+            self.theater.entered = Some(Instant::now());
+            self.theater.last_frame = None;
+            self.ensure_lyrics(false);
+        }
+        if self.page == Page::Lyrics && page != Page::Lyrics {
+            self.theater.offset_input = None;
+            self.theater.last_frame = None;
+            self.theater.settings_open = false;
+            self.theater.versions_open = false;
+        }
+        if self.page == Page::Home && page != Page::Home {
+            self.home_motion.reset();
+        }
+        self.page_transition = (!self.library.data.lyrics.reduce_motion && page != Page::Lyrics)
+            .then(|| (Instant::now(), direction));
         self.page = page;
         self.scroll.set_offset(point(px(0.), px(0.)));
+        self.track_rows_top = None;
         match page {
+            Page::Home | Page::Mixes | Page::Radio | Page::Mix(_) | Page::Station(_) => {
+                self.ensure_daily_mixes();
+            }
             Page::Downloads => self.offline_tracks = self.downloads.tracks(),
             Page::Liked | Page::Playlist(_) | Page::Album(_) => self.warm_index(0),
             Page::Artist(key) => {
@@ -528,7 +575,14 @@ impl Desk {
                     .chain(&self.starters)
                     .chain(&self.featured)
                 {
-                    if artist_matches(&track.artist, &entry.name) && seen.insert(track.id.clone()) {
+                    if track.credits().iter().any(|credit| {
+                        credit.name.eq_ignore_ascii_case(&entry.name)
+                            || entry
+                                .browse_id
+                                .as_ref()
+                                .is_some_and(|id| id == &credit.browse_id)
+                    }) && seen.insert(track.id.clone())
+                    {
                         entry.tracks.push(track.clone());
                     }
                 }
@@ -645,6 +699,28 @@ impl Desk {
     fn preload_album(&mut self, release: ArtistRelease, artist_name: String) {
         self.prepare_album(release, artist_name, false);
     }
+
+    fn album_for_track(&self, track: &Track) -> Option<ArtistRelease> {
+        if let Some(release) = track.album_release() {
+            return Some(release);
+        }
+        if track.album.is_empty() {
+            return None;
+        }
+        let artists = track.credits();
+        self.artists
+            .values()
+            .filter_map(|entry| entry.profile.as_ref())
+            .filter(|profile| {
+                artists.iter().any(|artist| {
+                    (!artist.browse_id.is_empty() && artist.browse_id == profile.browse_id)
+                        || artist.name.eq_ignore_ascii_case(&profile.name)
+                })
+            })
+            .flat_map(|profile| profile.albums.iter().chain(&profile.singles))
+            .find(|release| release.title.eq_ignore_ascii_case(&track.album))
+            .cloned()
+    }
     fn open_album(&mut self, release: ArtistRelease, artist_name: String, cx: &mut Context<Self>) {
         if let Some(key) = self.prepare_album(release, artist_name, true) {
             self.navigate(Page::Album(key));
@@ -687,6 +763,41 @@ impl Desk {
         }
         for (name, bid, avatar) in queue {
             self.preload_artist(name, bid, avatar);
+        }
+    }
+    fn warm_mix_artists(&mut self) {
+        let mut seen = HashSet::new();
+        let mut queue: Vec<(String, Option<String>)> = Vec::new();
+        for mix in &self.mixes {
+            let mut per_mix = 0;
+            for track in &mix.tracks {
+                let Some(credit) = track.credits().into_iter().next() else {
+                    continue;
+                };
+                let norm = mixes::identity(&credit.name);
+                if norm.is_empty() || !seen.insert(norm) {
+                    continue;
+                }
+                let id = (!credit.browse_id.is_empty()).then_some(credit.browse_id);
+                queue.push((credit.name, id));
+                per_mix += 1;
+                if per_mix == 4 {
+                    break;
+                }
+            }
+        }
+        for track in self.library.data.recent.iter().take(12) {
+            let Some(credit) = track.credits().into_iter().next() else {
+                continue;
+            };
+            let norm = mixes::identity(&credit.name);
+            if !norm.is_empty() && seen.insert(norm) {
+                let id = (!credit.browse_id.is_empty()).then_some(credit.browse_id);
+                queue.push((credit.name, id));
+            }
+        }
+        for (name, bid) in queue.into_iter().take(18) {
+            self.preload_artist(name, bid, None);
         }
     }
     fn apply_artist_profile(
@@ -736,13 +847,13 @@ impl Desk {
                 entry.error = None;
 
                 // Warm banner, avatar, top track & album cover images immediately into asset cache.
-                self.covers.preload_url(&banner, Some(window), cx);
-                self.covers.preload_url(&avatar, Some(window), cx);
+                self.covers.preload_url(&banner, window, cx);
+                self.covers.preload_url(&avatar, window, cx);
                 for url in top_album_covers {
-                    self.covers.preload_url(&url, Some(window), cx);
+                    self.covers.preload_url(&url, window, cx);
                 }
                 for track in top_track_thumbs {
-                    self.covers.preload_track(&track, Some(window), cx);
+                    self.covers.preload_track(&track, window, cx);
                 }
                 for release in preload_albums {
                     self.preload_album(release, artist_name.clone());
@@ -775,6 +886,7 @@ impl Desk {
                 if !details.artist.is_empty() {
                     entry.artist = details.artist;
                 }
+                entry.artist_credits = details.artist_credits;
                 if !details.subtitle.is_empty() {
                     entry.subtitle = details.subtitle;
                 }
@@ -784,7 +896,7 @@ impl Desk {
                 let cover = entry.cover.clone();
                 entry.tracks = details.tracks;
                 entry.error = None;
-                self.covers.preload_url(&cover, Some(window), cx);
+                self.covers.preload_url(&cover, window, cx);
                 if self.page == Page::Album(key) {
                     self.warm_index(0);
                 }
@@ -799,7 +911,10 @@ impl Desk {
         if len == 0 {
             return;
         }
-        self.shuffle = true;
+        if self.shuffle == ShuffleMode::Off {
+            self.shuffle = ShuffleMode::On;
+            self.save_playback_preferences();
+        }
         let start = fastrand::usize(..len);
         self.play_from(page, start);
     }
@@ -839,7 +954,11 @@ impl Desk {
         match page {
             Page::Home => &self.starters,
             Page::Recent => &self.library.data.recent,
-            Page::Mix(index) => self.mixes.get(index).map(Vec::as_slice).unwrap_or_default(),
+            Page::Mix(index) => self
+                .mixes
+                .get(index)
+                .map(|mix| mix.tracks.as_slice())
+                .unwrap_or_default(),
             Page::Station(index) => self
                 .stations
                 .get(index)
@@ -878,11 +997,44 @@ impl Desk {
             self.list(page).get(i)
         }
     }
+    fn move_queue_track(&mut self, from: usize, id: &str, to: usize, target_id: &str) {
+        if from == to
+            || self
+                .track_at(Page::Queue, from)
+                .is_none_or(|track| track.id != id)
+            || self
+                .track_at(Page::Queue, to)
+                .is_none_or(|track| track.id != target_id)
+        {
+            return;
+        }
+        let manual_len = self.queue.len();
+        let track = if from < manual_len {
+            self.queue.remove(from)
+        } else {
+            self.upcoming.remove(from - manual_len)
+        };
+        if to < manual_len {
+            self.queue.insert(to.min(self.queue.len()), track);
+        } else {
+            self.upcoming
+                .insert((to - manual_len).min(self.upcoming.len()), track);
+        }
+        self.sync_preload();
+    }
     fn sync_preload_for(&mut self, current: Option<&Track>) {
-        let next = if self.repeat_one {
+        let next = if self.repeat == Repeat::One {
             current.cloned()
         } else {
-            self.queue.first().or(self.upcoming.first()).cloned()
+            self.queue
+                .first()
+                .or(self.upcoming.first())
+                .or_else(|| {
+                    (self.repeat == Repeat::All && self.shuffle == ShuffleMode::Off)
+                        .then(|| self.playback_cycle.first())
+                        .flatten()
+                })
+                .cloned()
         };
         let next_id = next.as_ref().map(|t| t.id.clone());
         if next_id != self.last_preload {
@@ -909,16 +1061,91 @@ impl Desk {
         let _ = self.player.send(Message::PrimeOutput);
         self.warm_index(i);
     }
+    fn record_track_outcome(&mut self, track: &Track, ended: bool) {
+        let listen_secs = if ended {
+            self.state.duration.max(self.elapsed())
+        } else {
+            self.elapsed()
+        };
+        self.session_taste
+            .record_outcome(track, listen_secs, ended, &self.library.data.taste);
+    }
+
+    fn request_endless_seed(&mut self, track: &Track) {
+        if track.id != "fixture"
+            && !track.artist.is_empty()
+            && !self.mix_discovery.requested.contains(&track.id)
+            && self
+                .mix_jobs
+                .try_send(mixes::MixJob::Radio(track.clone()))
+                .is_ok()
+        {
+            self.mix_discovery.requested.insert(track.id.clone());
+        }
+        if let Some(credit) = track.credits().into_iter().next() {
+            let key = mixes::identity(&credit.name);
+            if !self.library.data.taste.genres.contains_key(&key)
+                && !self.mix_discovery.genre_requests.contains(&key)
+                && self
+                    .mix_jobs
+                    .try_send(mixes::MixJob::Genre(credit.name))
+                    .is_ok()
+            {
+                self.mix_discovery.genre_requests.insert(key);
+            }
+        }
+    }
+
+    fn refresh_endless_queue(&mut self, current_override: Option<&str>) {
+        if self.shuffle != ShuffleMode::Endless {
+            return;
+        }
+        let active_id = current_override
+            .map(str::to_owned)
+            .or_else(|| self.state.track.as_ref().map(|t| t.id.clone()));
+        let mut extra = Vec::new();
+        for mix in &self.mixes {
+            extra.extend(mix.tracks.iter().cloned());
+        }
+        for station in &self.stations {
+            extra.extend(station.iter().cloned());
+        }
+        self.upcoming = mixes::build_endless_queue(
+            &self.session_taste,
+            &self.library.data,
+            &self.mix_discovery,
+            &self.playback_cycle,
+            &self.starters,
+            &self.featured,
+            &extra,
+            active_id.as_deref(),
+            &self.queue,
+            18,
+        );
+    }
+
     fn play(&mut self, t: Track) {
         self.play_at(t, 0.);
     }
 
     fn play_at(&mut self, t: Track, position: f64) {
+        self.play_at_with(t, position, Some(false));
+    }
+
+    fn play_at_with(&mut self, t: Track, position: f64, ended: Option<bool>) {
         if let Some(old) = self.state.track.clone().filter(|old| old.id != t.id) {
+            if let Some(ended) = ended {
+                self.record_track_outcome(&old, ended);
+            }
             self.played.push(old);
             if self.played.len() > 100 {
                 self.played.remove(0);
             }
+        }
+        self.session_taste.record_play(&t);
+        if self.shuffle == ShuffleMode::Endless {
+            self.request_endless_seed(&t);
+            self.refresh_endless_queue(Some(&t.id));
         }
         self.close_search();
         self.last_warm = Some(t.id.clone());
@@ -947,9 +1174,19 @@ impl Desk {
             }
         } else {
             self.context = page;
-            self.upcoming = self.list(page)[i + 1..].to_vec();
-            if self.shuffle {
-                fastrand::shuffle(&mut self.upcoming);
+            self.playback_cycle = self.list(page).to_vec();
+            match self.shuffle {
+                ShuffleMode::On => {
+                    self.upcoming.clone_from(&self.playback_cycle);
+                    self.upcoming.remove(i);
+                    fastrand::shuffle(&mut self.upcoming);
+                }
+                ShuffleMode::Endless => {
+                    self.upcoming.clear();
+                }
+                ShuffleMode::Off => {
+                    self.upcoming = self.playback_cycle[i + 1..].to_vec();
+                }
             }
         }
         self.play_at(t, position);
@@ -958,16 +1195,49 @@ impl Desk {
         self.play_from(self.page, i);
     }
     fn next(&mut self, ended: bool) {
-        if ended && self.repeat_one {
+        if ended && self.repeat == Repeat::One {
             if let Some(t) = self.state.track.clone() {
-                self.play(t);
+                self.play_at_with(t, 0., None);
             }
-        } else if !self.queue.is_empty() {
+            return;
+        }
+        if !self.queue.is_empty() {
             let t = self.queue.remove(0);
-            self.play(t);
-        } else if !self.upcoming.is_empty() {
+            self.play_at_with(t, 0., Some(ended));
+            return;
+        }
+        if self.shuffle == ShuffleMode::Endless {
+            if let Some(old) = self.state.track.clone() {
+                self.record_track_outcome(&old, ended);
+            }
+            if self.upcoming.is_empty() {
+                self.refresh_endless_queue(None);
+            }
+            if !self.upcoming.is_empty() {
+                let t = self.upcoming.remove(0);
+                self.play_at_with(t, 0., None);
+            }
+            return;
+        }
+        if !self.upcoming.is_empty() {
             let t = self.upcoming.remove(0);
-            self.play(t);
+            self.play_at_with(t, 0., Some(ended));
+        } else if self.repeat == Repeat::All && !self.playback_cycle.is_empty() {
+            self.upcoming.clone_from(&self.playback_cycle);
+            if self.shuffle == ShuffleMode::On {
+                fastrand::shuffle(&mut self.upcoming);
+                if self.upcoming.len() > 1
+                    && self
+                        .state
+                        .track
+                        .as_ref()
+                        .is_some_and(|track| track.id == self.upcoming[0].id)
+                {
+                    self.upcoming.swap(0, 1);
+                }
+            }
+            let track = self.upcoming.remove(0);
+            self.play_at_with(track, 0., Some(ended));
         } else if matches!(self.context, Page::Station(_)) {
             self.play_from(self.context, 0);
         }
@@ -1008,24 +1278,81 @@ impl Desk {
         }
         let _ = self.player.send(Message::Volume(self.volume));
     }
-    fn toggle_shuffle(&mut self) {
-        self.shuffle = !self.shuffle;
-        if self.shuffle {
-            fastrand::shuffle(&mut self.upcoming);
-        } else {
-            let order: Vec<_> = self
-                .list(self.context)
-                .iter()
-                .map(|t| t.id.clone())
-                .collect();
-            self.upcoming.sort_by_key(|t| {
-                order
-                    .iter()
-                    .position(|id| id == &t.id)
-                    .unwrap_or(usize::MAX)
-            });
+    fn save_playback_preferences(&mut self) {
+        let preferences = PlaybackPreferences {
+            volume: self.volume,
+            audible_volume: self.audible_volume,
+            shuffle: self.shuffle,
+            repeat: self.repeat,
+        };
+        self.edit(|library| {
+            library.playback = preferences;
+            Ok(())
+        });
+    }
+
+    fn set_repeat(&mut self, repeat: Repeat) {
+        self.repeat = repeat;
+        self.sync_preload();
+        self.save_playback_preferences();
+    }
+
+    fn cycle_repeat(&mut self) {
+        self.set_repeat(match self.repeat {
+            Repeat::Off => Repeat::All,
+            Repeat::All => Repeat::One,
+            Repeat::One => Repeat::Off,
+        });
+    }
+    fn set_shuffle(&mut self, mode: ShuffleMode) {
+        if self.shuffle == mode {
+            return;
+        }
+        self.shuffle = mode;
+        match self.shuffle {
+            ShuffleMode::On => {
+                let active_id = self.state.track.as_ref().map(|t| t.id.clone());
+                if !self.playback_cycle.is_empty() {
+                    self.upcoming = self
+                        .playback_cycle
+                        .iter()
+                        .filter(|t| active_id.as_deref() != Some(t.id.as_str()))
+                        .cloned()
+                        .collect();
+                }
+                fastrand::shuffle(&mut self.upcoming);
+            }
+            ShuffleMode::Endless => {
+                if let Some(current) = self.state.track.clone() {
+                    self.session_taste.record_play(&current);
+                    self.request_endless_seed(&current);
+                }
+                self.refresh_endless_queue(None);
+            }
+            ShuffleMode::Off => {
+                let list = self.list(self.context);
+                if let Some(active) = &self.state.track
+                    && let Some(pos) = list.iter().position(|t| t.id == active.id)
+                {
+                    self.upcoming = list[pos + 1..].to_vec();
+                } else {
+                    let order: Vec<_> = list.iter().map(|t| t.id.clone()).collect();
+                    self.upcoming.retain(|t| order.contains(&t.id));
+                    self.upcoming.sort_by_key(|t| {
+                        order
+                            .iter()
+                            .position(|id| id == &t.id)
+                            .unwrap_or(usize::MAX)
+                    });
+                }
+            }
         }
         self.sync_preload();
+        self.save_playback_preferences();
+    }
+
+    fn toggle_shuffle(&mut self) {
+        self.set_shuffle(self.shuffle.next());
     }
     fn edit<T>(&mut self, f: impl FnOnce(&mut Library) -> Result<T>) -> Option<T> {
         match self.library.edit(f) {
@@ -1040,14 +1367,27 @@ impl Desk {
         }
     }
     fn like(&mut self, t: Track) {
+        let now_liked = !self.library.data.liked.iter().any(|s| s.id == t.id);
+        let t_saved = t.clone();
         self.edit(move |lib| {
-            if let Some(i) = lib.liked.iter().position(|s| s.id == t.id) {
+            if let Some(i) = lib.liked.iter().position(|s| s.id == t_saved.id) {
                 lib.liked.remove(i);
             } else {
-                lib.liked.insert(0, t);
+                lib.liked.insert(0, t_saved);
             }
             Ok(())
         });
+        self.session_taste
+            .record_like(&t, now_liked, &self.library.data.taste);
+        if self.shuffle == ShuffleMode::Endless {
+            if now_liked {
+                self.request_endless_seed(&t);
+            }
+            self.refresh_endless_queue(None);
+            self.sync_preload();
+        }
+        self.ensure_daily_mixes();
+        self.warm_mix_seeds();
     }
     fn favorite(&mut self) {
         let page = self.page;
@@ -1159,6 +1499,7 @@ impl Desk {
         }
         if !self.search_pending {
             self.found.clear();
+            self.found_artists.clear();
             self.notice.clear();
             self.search_scroll.set_offset(point(px(0.), px(0.)));
             if self.page == Page::Search {
@@ -1193,15 +1534,16 @@ impl Desk {
         self.navigate(Page::Search);
         self.update_search(true, cx);
     }
-    fn apply_search_results(&mut self, result: Result<Vec<Track>>) {
+    fn apply_search_results(&mut self, result: Result<SearchResults>) {
         self.search_pending = false;
         self.search_selection = None;
         self.search_scroll.set_offset(point(px(0.), px(0.)));
         self.hover_warm = None;
         match result {
-            Ok(tracks) => {
-                self.notice = format!("{} songs", tracks.len());
+            Ok(SearchResults { tracks, artists }) => {
+                self.notice = format!("{} songs · {} artists", tracks.len(), artists.len());
                 self.found = tracks;
+                self.found_artists = artists;
                 if self.editing_search || self.page == Page::Search {
                     self.warm_search_results();
                 }
@@ -1216,6 +1558,7 @@ impl Desk {
                 self.search_failed = true;
                 self.notice = format!("Search failed · {error}");
                 self.found.clear();
+                self.found_artists.clear();
             }
         }
         if self.page == Page::Search {
@@ -1226,15 +1569,17 @@ impl Desk {
                 "{}",
                 json!({"event":"search","query":self.search_query,
                 "count":self.found.len(),"first":self.found.first(),"second":self.found.get(1),
+                "artists":self.found_artists.iter().map(|artist| json!({"name":artist.name,"id":artist.browse_id})).collect::<Vec<_>>(),
                 "message":self.notice})
             );
         }
     }
     fn move_search_selection(&mut self, down: bool) {
-        if self.found.is_empty() || self.search_pending {
+        let count = self.found.len() + self.found_artists.len().min(3);
+        if count == 0 || self.search_pending {
             return;
         }
-        let last = self.found.len() - 1;
+        let last = count - 1;
         let index = match (self.search_selection, down) {
             (None, true) => 0,
             (None, false) => last,
@@ -1246,12 +1591,41 @@ impl Desk {
     }
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
+        if self.page == Page::Lyrics && self.theater.offset_input.is_some() {
+            match k.key.as_str() {
+                "escape" => self.theater.offset_input = None,
+                "enter" => self.commit_lyrics_offset(),
+                _ => self.theater.offset_input.as_mut().unwrap().key(k, cx),
+            }
+            cx.notify();
+            return;
+        }
         if k.key == "escape" {
+            let closed_overlay =
+                self.dialog.is_some() || self.editing_search || self.drag.is_some();
             self.dialog = None;
             self.close_search();
             self.drag = None;
             self.drag_seek = None;
+            self.sidebar_drag_width = None;
             self.feedback.clear();
+            if self.page == Page::Lyrics && !closed_overlay {
+                if self.theater.settings_open {
+                    self.theater.settings_open = false;
+                } else if self.theater.versions_open {
+                    self.theater.versions_open = false;
+                } else if self.theater.timing {
+                    self.theater.timing = false;
+                } else if window.is_fullscreen() {
+                    window.toggle_fullscreen();
+                } else {
+                    self.toggle_lyrics();
+                }
+            } else if !closed_overlay && window.is_fullscreen() {
+                window.toggle_fullscreen();
+            }
+        } else if k.key == "f11" {
+            window.toggle_fullscreen();
         } else if matches!(self.dialog, Some(Dialog::Name { .. })) {
             if k.key == "enter" {
                 self.commit_name();
@@ -1260,6 +1634,8 @@ impl Desk {
             }
         } else if self.dialog.is_some() {
             return;
+        } else if k.modifiers.control && k.modifiers.shift && k.key == "l" {
+            self.toggle_lyrics();
         } else if k.modifiers.control && matches!(k.key.as_str(), "k" | "l" | "f") {
             self.open_search(window);
             self.search_input.selected = true;
@@ -1271,7 +1647,18 @@ impl Desk {
             match k.key.as_str() {
                 "enter" => {
                     if let Some(index) = self.search_selection {
-                        self.play_from(Page::Search, index);
+                        let artist_count = self.found_artists.len().min(3);
+                        if index < artist_count {
+                            let artist = self.found_artists[index].clone();
+                            self.open_artist(
+                                artist.name,
+                                Some(artist.browse_id),
+                                Some(artist.thumbnail),
+                                cx,
+                            );
+                        } else {
+                            self.play_from(Page::Search, index - artist_count);
+                        }
                     } else {
                         self.submit(cx);
                     }
@@ -1282,6 +1669,21 @@ impl Desk {
                     self.update_search(k.modifiers.control && k.key == "v", cx);
                 }
             }
+        } else if k.modifiers.control && matches!(k.key.as_str(), "left" | "right") {
+            if k.key == "left" {
+                self.previous();
+            } else {
+                self.next(false);
+            }
+        } else if k.modifiers.control && matches!(k.key.as_str(), "up" | "down" | "m") {
+            let volume = match k.key.as_str() {
+                "up" => self.volume + 0.05,
+                "down" => self.volume - 0.05,
+                _ if self.volume > 0. => 0.,
+                _ => self.audible_volume,
+            };
+            self.change_volume(volume);
+            self.save_playback_preferences();
         } else if k.key == "space" {
             self.toggle();
         } else if k.key == "left" || k.key == "right" {
@@ -1312,12 +1714,90 @@ impl Desk {
                 ..Default::default()
             }),
             "toggle" => self.toggle(),
+            "lyrics" => self.navigate(Page::Lyrics),
+            "view" => match arg {
+                "home" => self.navigate(Page::Home),
+                "search" => self.navigate(Page::Search),
+                "liked" => self.navigate(Page::Liked),
+                "settings" => self.navigate(Page::Settings),
+                "lyrics" => self.navigate(Page::Lyrics),
+                "appearance" => {
+                    self.navigate(Page::Lyrics);
+                    self.toggle_lyrics_settings();
+                }
+                "mix" => self.navigate(Page::Mix(0)),
+                "sidebar" => self.toggle_sidebar(window),
+                "fullscreen" => window.toggle_fullscreen(),
+                "artist" => {
+                    if let Some(artist) = self.found_artists.first().cloned() {
+                        self.open_artist(
+                            artist.name,
+                            Some(artist.browse_id),
+                            Some(artist.thumbnail),
+                            cx,
+                        );
+                    }
+                }
+                "track-menu" => {
+                    if let Some(track) = self.found.get(1).cloned() {
+                        self.dialog = Some(Dialog::Track(
+                            track,
+                            1,
+                            point(
+                                window.viewport_size().width * 0.93,
+                                window.viewport_size().height * 0.68,
+                            ),
+                        ));
+                    }
+                }
+                _ => {}
+            },
+            "inspect-view" => {
+                let sidebar = &self.library.data.sidebar;
+                let synced = self.state.track.as_ref()
+                    .and_then(|track| self.lyrics_version(track))
+                    .is_none_or(|version| version.synced());
+                println!(
+                    "{}",
+                    json!({
+                        "event": "view",
+                        "page": self.page_title(self.page),
+                        "width": f32::from(window.viewport_size().width),
+                        "height": f32::from(window.viewport_size().height),
+                        "sidebar": self.sidebar_width(window),
+                        "collapsed": sidebar.collapsed,
+                        "sidebarItems": self.library.data.sidebar_items(),
+                        "hiddenItems": sidebar.hidden_items,
+                        "appearanceOpen": self.theater.settings_open,
+                        "activeLine": self.theater.active,
+                        "fullscreen": window.is_fullscreen(),
+                        "active": window.is_window_active(),
+                        "scrollY": f32::from(self.scroll.offset().y),
+                        "lyricFontSize": self.theater_text_metrics(window, synced).0,
+                        "theaterPreset": lyrics::Look::presets().into_iter().find_map(|(name, look)|
+                            (look == self.library.data.lyrics.look).then_some(name)),
+                        "menu": matches!(self.dialog, Some(Dialog::Track(..)) | Some(Dialog::Sidebar(..))),
+                    })
+                );
+            }
+            "play-result" => {
+                if let Ok(index) = arg.parse() {
+                    self.play_from(Page::Search, index);
+                }
+            }
             "sample" => {
                 let _ = self.player.send(Message::Sample);
             }
             "seek" => {
                 if let Ok(v) = arg.parse() {
                     let _ = self.player.send(Message::Seek(v));
+                }
+            }
+            "scroll" => {
+                if let Ok(y) = arg.parse::<f32>()
+                    && y.is_finite()
+                {
+                    self.scroll.set_offset(point(px(0.), gpui::px(-y.max(0.))));
                 }
             }
             "queue" => {
@@ -1337,62 +1817,64 @@ impl Desk {
     }
 }
 
-fn daily_mixes(library: &Library, starters: &[Track], featured: &[Track]) -> [Vec<Track>; 3] {
-    let mut mixes: [Vec<Track>; 3] = Default::default();
-    let mut seen = std::collections::HashSet::new();
-    let tracks = library
-        .recent
-        .iter()
-        .take(18)
-        .chain(library.liked.iter().take(12))
-        .chain(starters)
-        .chain(featured)
-        .filter(|track| seen.insert(track.id.as_str()));
-    for (index, track) in tracks.enumerate() {
-        mixes[index % 3].push(track.clone());
+fn set_window_icon(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::{
+        Win32::{
+            Foundation::{HWND, LPARAM, WPARAM},
+            System::LibraryLoader::GetModuleHandleW,
+            UI::WindowsAndMessaging::{
+                GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, LoadImageW,
+                SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SendMessageW, WM_SETICON,
+            },
+        },
+        core::PCWSTR,
+    };
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut std::ffi::c_void);
+    unsafe {
+        let Ok(module) = GetModuleHandleW(None) else {
+            return;
+        };
+        let resource = PCWSTR(1usize as *const u16);
+        let load = |cx_metric, cy_metric| {
+            LoadImageW(
+                Some(module.into()),
+                resource,
+                IMAGE_ICON,
+                GetSystemMetrics(cx_metric),
+                GetSystemMetrics(cy_metric),
+                LR_SHARED,
+            )
+        };
+        if let Ok(big) = load(SM_CXICON, SM_CYICON) {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(big.0 as isize)),
+            );
+        }
+        if let Ok(small) = load(SM_CXSMICON, SM_CYSMICON) {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(small.0 as isize)),
+            );
+        }
     }
-    mixes
-}
-
-fn your_station(library: &Library, starters: &[Track], featured: &[Track]) -> Vec<Track> {
-    let mut seen = std::collections::HashSet::new();
-    library
-        .recent
-        .iter()
-        .chain(&library.liked)
-        .chain(featured)
-        .chain(starters)
-        .filter(|track| seen.insert(track.id.as_str()))
-        .cloned()
-        .collect()
-}
-
-fn discovery_station(library: &Library, starters: &[Track], featured: &[Track]) -> Vec<Track> {
-    let known: std::collections::HashSet<_> = library
-        .recent
-        .iter()
-        .chain(&library.liked)
-        .map(|track| track.id.as_str())
-        .collect();
-    let mut seen = std::collections::HashSet::new();
-    let mut tracks: Vec<Track> = starters
-        .iter()
-        .chain(featured)
-        .filter(|track| !known.contains(track.id.as_str()) && seen.insert(track.id.as_str()))
-        .cloned()
-        .collect();
-    tracks.extend(
-        starters
-            .iter()
-            .chain(featured)
-            .filter(|track| seen.insert(track.id.as_str()))
-            .cloned(),
-    );
-    tracks
 }
 
 fn main() -> Result<()> {
     let benchmark = std::env::args().any(|s| s == "--benchmark");
+    let benchmark_foreground = benchmark && std::env::var_os("SONA_BENCH_FOREGROUND").is_some();
     let data = if benchmark {
         PathBuf::from(std::env::var_os("SONA_BENCH_DIR").context("Set SONA_BENCH_DIR")?)
     } else {
@@ -1407,17 +1889,48 @@ fn main() -> Result<()> {
         sona
     };
     std::fs::create_dir_all(&data)?;
-    let library = Collection::open(data.join("library.json"))?;
+    let mut library = Collection::open(data.join("library.json"))?;
+    let playback = library.data.playback;
     let featured: Vec<Track> =
         serde_json::from_slice(include_bytes!("../assets/night-drive.json"))?;
     let starters: Vec<Track> =
         serde_json::from_slice(include_bytes!("../assets/home-tracks.json"))?;
-    let mixes = daily_mixes(&library.data, &starters, &featured);
-    let stations = [
-        featured.clone(),
-        your_station(&library.data, &starters, &featured),
-        discovery_station(&library.data, &starters, &featured),
-    ];
+    let mix_discovery = mixes::MixDiscovery::default();
+    let today = mixes::current_day();
+    let daily_valid = library.data.daily.day == today
+        && library
+            .data
+            .daily
+            .mixes
+            .iter()
+            .all(|mix| !mix.tracks.is_empty())
+        && library
+            .data
+            .daily
+            .stations
+            .iter()
+            .all(|station| !station.is_empty());
+    let (mixes, stations) = if daily_valid {
+        (
+            library.data.daily.mixes.clone(),
+            library.data.daily.stations.clone(),
+        )
+    } else {
+        let mixes = mixes::recommend(&library.data, &starters, &featured, &mix_discovery);
+        let stations =
+            mixes::build_stations(&library.data, &starters, &featured, &mix_discovery, today);
+        let stored_mixes = mixes.clone();
+        let stored_stations = stations.clone();
+        let _ = library.edit(move |lib| {
+            lib.daily = library::DailySnapshot {
+                day: today,
+                mixes: stored_mixes,
+                stations: stored_stations,
+            };
+            Ok(())
+        });
+        (mixes, stations)
+    };
     let downloads = downloads::Downloads::new(&data);
     let offline_tracks = downloads.tracks();
     let (ui, events) = async_channel::unbounded();
@@ -1427,6 +1940,7 @@ fn main() -> Result<()> {
         None
     };
     let net = net::NetClient::new(stream::USER_AGENT)?;
+    net::NetClient::init_shared(&net);
     let (player, worker) = player::start(
         ui.clone(),
         benchmark,
@@ -1434,6 +1948,9 @@ fn main() -> Result<()> {
         net.clone(),
         Some(data.clone()),
     );
+    if playback.volume != 1. {
+        let _ = player.send(Message::Volume(playback.volume.clamp(0., 1.)));
+    }
     if let Some(first) = featured.first().cloned() {
         let _ = player.send(Message::WarmTrack(first));
     }
@@ -1503,7 +2020,14 @@ fn main() -> Result<()> {
             }
         });
     }
-    Application::new().run(move |cx: &mut App| {
+    Application::new()
+        .with_assets(art::EmbeddedAssets)
+        .run(move |cx: &mut App| {
+        if let Err(error) = cx.text_system().add_fonts(vec![std::borrow::Cow::Borrowed(
+            include_bytes!("../assets/fonts/Roboto-Variable.ttf"),
+        )]) {
+            eprintln!("Failed to load Roboto for lyrics: {error}");
+        }
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -1529,6 +2053,7 @@ fn main() -> Result<()> {
             ..Default::default()
         };
         cx.open_window(options, move |window, app| {
+            set_window_icon(window);
             let desk = app.new(|cx| {
                 window.set_rem_size(px(16. * UI_SCALE));
                 let focus = cx.focus_handle();
@@ -1559,6 +2084,7 @@ fn main() -> Result<()> {
                                         if paused {
                                             desk.remember_position();
                                         }
+                                        desk.sync_discord(cx);
                                     }
                                     Event::Ended => desk.next(true),
                                     Event::Search(id, result) if id == desk.request => {
@@ -1569,6 +2095,76 @@ fn main() -> Result<()> {
                                     }
                                     Event::Album(key, result) => {
                                         desk.apply_album_details(key, result, window, cx)
+                                    }
+                                    Event::Lyrics(request, source, result) => {
+                                        if desk.benchmark {
+                                            println!("{}", json!({"event":"lyrics", "source":format!("{source:?}"),
+                                                "versions":result.as_ref().ok().map(Vec::len),
+                                                "synced":result.as_ref().ok().and_then(|versions| versions.first()).is_some_and(|version| version.synced()),
+                                                "lines":result.as_ref().ok().and_then(|versions| versions.first()).map(|version| version.lines.len()),
+                                                "error":result.as_ref().err().map(ToString::to_string)}));
+                                        }
+                                        desk.lyrics.receive(request, source, result);
+                                        desk.sync_discord(cx);
+                                    }
+                                    Event::Discord(status) => desk.discord_status = status,
+                                    Event::Tempo(id, bpm) if id != "fixture" => {
+                                        if !desk.library.data.taste.tempos.contains_key(&id) {
+                                            let saved_id = id.clone();
+                                            desk.edit(move |library| {
+                                                library.taste.tempos.entry(saved_id).or_insert(bpm);
+                                                Ok(())
+                                            });
+                                        }
+                                        if let Some(track) = desk
+                                            .state
+                                            .track
+                                            .as_ref()
+                                            .filter(|t| t.id == id)
+                                            .cloned()
+                                        {
+                                            desk.session_taste.observe_tempo(&track, bpm);
+                                            if desk.shuffle == ShuffleMode::Endless {
+                                                desk.refresh_endless_queue(None);
+                                                desk.sync_preload();
+                                            }
+                                        }
+                                    }
+                                    Event::MixRadio(seed, Ok(tracks)) => {
+                                        let cached: Vec<Track> =
+                                            tracks.iter().take(24).cloned().collect();
+                                        desk.mix_discovery.radio.insert(seed.clone(), tracks);
+                                        desk.edit(move |library| {
+                                            library.taste.radio_cache.insert(seed, cached);
+                                            while library.taste.radio_cache.len() > 18 {
+                                                if let Some(oldest) = library
+                                                    .taste
+                                                    .radio_cache
+                                                    .keys()
+                                                    .next()
+                                                    .cloned()
+                                                {
+                                                    library.taste.radio_cache.remove(&oldest);
+                                                } else {
+                                                    break;
+                                                }
+                                            }
+                                            Ok(())
+                                        });
+                                        if desk.shuffle == ShuffleMode::Endless {
+                                            desk.refresh_endless_queue(None);
+                                            desk.sync_preload();
+                                        }
+                                    }
+                                    Event::MixGenres(artist, Ok(genres)) => {
+                                        desk.edit(|library| {
+                                            library.taste.genres.entry(artist).or_insert(genres);
+                                            Ok(())
+                                        });
+                                        if desk.shuffle == ShuffleMode::Endless {
+                                            desk.refresh_endless_queue(None);
+                                            desk.sync_preload();
+                                        }
                                     }
                                     Event::Download(track, result) => {
                                         desk.download_finished(track, result)
@@ -1603,6 +2199,8 @@ fn main() -> Result<()> {
                     featured,
                     starters,
                     mixes,
+                    mix_discovery,
+                    mix_jobs: mixes::workers(app_catalog.clone(), ui_events_tx.clone()),
                     stations,
                     downloads,
                     offline_tracks,
@@ -1611,6 +2209,7 @@ fn main() -> Result<()> {
                     notifications_unread: false,
                     last_listened: None,
                     found: vec![],
+                    found_artists: vec![],
                     library,
                     artists: HashMap::new(),
                     albums: HashMap::new(),
@@ -1619,12 +2218,14 @@ fn main() -> Result<()> {
                     preload_tx: preload_tx.clone(),
                     queue: vec![],
                     upcoming: vec![],
+                    playback_cycle: vec![],
                     played: vec![],
                     context: Page::Home,
-                    shuffle: false,
-                    repeat_one: false,
-                    volume: 1.,
-                    audible_volume: 1.,
+                    shuffle: playback.shuffle,
+                    repeat: playback.repeat,
+                    session_taste: mixes::SessionTaste::default(),
+                    volume: playback.volume.clamp(0., 1.),
+                    audible_volume: playback.audible_volume.clamp(0.01, 1.),
                     search,
                     search_query: String::new(),
                     search_debounce: None,
@@ -1642,16 +2243,33 @@ fn main() -> Result<()> {
                     tick: None,
                     covers: Default::default(),
                     scroll: ScrollHandle::new(),
+                    track_rows_top: None,
                     seek_bar: Cell::new(None),
                     vol_bar: Cell::new(None),
                     drag: None,
                     drag_seek: None,
+                    sidebar_drag_width: None,
+                    sidebar_motion: None,
+                    sidebar_customizing: false,
+                    home_motion: view::HomeMotion::default(),
+                    page_transition: None,
+                    settings_tab_changed: None,
+                    lyrics: lyrics::Loader::new(app_catalog.clone(), ui_events_tx.clone()),
+                    discord: None,
+                    discord_status: Default::default(),
+                    discord_lyric_tick: None,
+                    theater: Default::default(),
+                    settings_lyrics: false,
+                    show_remaining: false,
                     last_preload: None,
                     last_warm: None,
                     hover_warm: None,
                     benchmark,
+                    benchmark_foreground,
                 };
                 desk.preload_library_artists();
+                desk.warm_mix_artists();
+                desk.warm_mix_seeds();
                 desk
             });
             let weak = desk.downgrade();

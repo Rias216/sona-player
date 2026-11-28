@@ -15,12 +15,29 @@ pub struct Track {
     pub artist: String,
     #[serde(default)]
     pub artist_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artist_credits: Vec<ArtistCredit>,
     #[serde(default)]
     pub album: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub album_id: String,
     #[serde(default)]
     pub duration: u32,
     #[serde(default)]
     pub thumbnail: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ArtistCredit {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub browse_id: String,
+}
+
+#[derive(Default)]
+pub struct SearchResults {
+    pub tracks: Vec<Track>,
+    pub artists: Vec<RelatedArtist>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -64,12 +81,60 @@ pub struct ArtistProfile {
 pub struct AlbumDetails {
     pub title: String,
     pub artist: String,
+    pub artist_credits: Vec<ArtistCredit>,
     pub subtitle: String,
     pub cover: String,
     pub tracks: Vec<Track>,
 }
 
 impl Track {
+    pub fn album_release(&self) -> Option<ArtistRelease> {
+        (!self.album_id.is_empty() && !self.album.is_empty()).then(|| ArtistRelease {
+            browse_id: self.album_id.clone(),
+            title: self.album.clone(),
+            thumbnail: self.thumbnail.clone(),
+            ..Default::default()
+        })
+    }
+
+    pub fn credits(&self) -> Vec<ArtistCredit> {
+        if !self.artist_credits.is_empty() {
+            return self.artist_credits.clone();
+        }
+        self.credit_names()
+            .enumerate()
+            .map(|(index, name)| ArtistCredit {
+                name: name.into(),
+                browse_id: if index == 0 {
+                    self.artist_id.clone()
+                } else {
+                    String::new()
+                },
+            })
+            .collect()
+    }
+
+    pub fn credit_names(&self) -> impl Iterator<Item = &str> {
+        let mut names = self
+            .artist
+            .split(", ")
+            .flat_map(|part| part.split(" feat. "))
+            .flat_map(|part| part.split(" ft. "))
+            .flat_map(|part| part.split(" featuring "))
+            .map(str::trim);
+        let first = names.next().filter(|name| !name.is_empty());
+        let inferred = self.artist_credits.is_empty() && first.is_some();
+        self.artist_credits
+            .iter()
+            .map(|credit| credit.name.as_str())
+            .chain(
+                first
+                    .into_iter()
+                    .chain(names.filter(|name| !name.is_empty()))
+                    .take(if inferred { usize::MAX } else { 0 }),
+            )
+    }
+
     pub fn from_link(input: &str) -> Option<Self> {
         let url = Url::parse(input).ok()?;
         let id = match url.host_str()? {
@@ -118,18 +183,18 @@ fn pick_thumb(thumbs: Option<&Vec<Value>>, min_width: u64, max_width: Option<u64
         .to_owned()
 }
 
-fn extract_artist_id(col: &Value) -> String {
-    col.pointer("/runs")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|r| {
-            r.pointer("/navigationEndpoint/browseEndpoint/browseId")
-                .and_then(Value::as_str)
-        })
-        .find(|id| id.starts_with("UC"))
-        .unwrap_or_default()
-        .to_owned()
+fn browse_id(node: &Value) -> Option<&str> {
+    node.pointer("/navigationEndpoint/browseEndpoint/browseId")
+        .and_then(Value::as_str)
+}
+
+fn credit_from_run(run: &Value) -> Option<ArtistCredit> {
+    let id = browse_id(run).filter(|id| id.starts_with("UC"))?;
+    let name = run["text"].as_str()?.trim();
+    (!name.is_empty()).then(|| ArtistCredit {
+        name: name.to_owned(),
+        browse_id: id.to_owned(),
+    })
 }
 
 fn parse_track_row(row: &Value) -> Option<(Track, String)> {
@@ -153,8 +218,33 @@ fn parse_track_row(row: &Value) -> Option<(Track, String)> {
 
     let description = text(1);
     let mut parts = description.split(" • ");
-    let artist = parts.next().unwrap_or_default().to_owned();
-    let artist_id = extract_artist_id(col_text(1));
+    let first_label = parts.next().unwrap_or_default();
+    let artist = if matches!(first_label, "Song" | "Video" | "Single" | "Episode") {
+        parts.next().unwrap_or_default()
+    } else {
+        first_label
+    }
+    .to_owned();
+    let metadata =
+        (1..cols.len()).flat_map(|i| col_text(i)["runs"].as_array().into_iter().flatten());
+    let mut artists_seen = HashSet::new();
+    let artist_credits: Vec<_> = metadata
+        .clone()
+        .filter_map(credit_from_run)
+        .filter(|credit| artists_seen.insert(credit.browse_id.clone()))
+        .collect();
+    let artist_id = artist_credits
+        .first()
+        .map(|artist| artist.browse_id.clone())
+        .unwrap_or_default();
+    let album_run = metadata
+        .filter_map(|run| {
+            let id = browse_id(run)?;
+            id.starts_with("MPRE")
+                .then_some((id, run["text"].as_str()?))
+        })
+        .next();
+    let album_id = album_run.map(|(id, _)| id.to_owned()).unwrap_or_default();
 
     let mut plays = String::new();
     let mut album = parts
@@ -177,6 +267,9 @@ fn parse_track_row(row: &Value) -> Option<(Track, String)> {
         {
             album = value;
         }
+    }
+    if let Some((_, name)) = album_run {
+        album = name.to_owned();
     }
 
     let time = row
@@ -202,7 +295,9 @@ fn parse_track_row(row: &Value) -> Option<(Track, String)> {
             title,
             artist,
             artist_id,
+            artist_credits,
             album,
+            album_id,
             duration,
             thumbnail,
         },
@@ -234,6 +329,89 @@ fn walk(v: &Value, seen: &mut HashSet<String>, out: &mut Vec<Track>) {
     }
 }
 
+fn walk_radio(value: &Value, seen: &mut HashSet<String>, tracks: &mut Vec<Track>) {
+    if tracks.len() >= 32 {
+        return;
+    }
+    if let Some(row) = value.get("playlistPanelVideoRenderer") {
+        let id = row["videoId"].as_str().or_else(|| {
+            row.pointer("/navigationEndpoint/watchEndpoint/videoId")
+                .and_then(Value::as_str)
+        });
+        let (Some(id), title) = (id, runs(&row["title"])) else {
+            return;
+        };
+        if title.is_empty() || !seen.insert(id.to_owned()) {
+            return;
+        }
+        let byline = &row["longBylineText"];
+        let artist_credits: Vec<_> = byline["runs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|run| {
+                Some(ArtistCredit {
+                    name: run["text"].as_str()?.trim().into(),
+                    browse_id: browse_id(run).filter(|id| id.starts_with("UC"))?.into(),
+                })
+            })
+            .collect();
+        let artist = if artist_credits.is_empty() {
+            runs(&row["shortBylineText"])
+        } else {
+            artist_credits
+                .iter()
+                .map(|artist| artist.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let artist_id = artist_credits
+            .first()
+            .map_or_else(String::new, |credit| credit.browse_id.clone());
+        let album_run = byline["runs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|run| {
+                Some((
+                    browse_id(run).filter(|id| id.starts_with("MPRE"))?,
+                    run["text"].as_str()?,
+                ))
+            });
+        let (album_id, album) = album_run.unwrap_or_default();
+        let duration = runs(&row["lengthText"])
+            .split(':')
+            .try_fold(0u32, |seconds, part| {
+                seconds.checked_mul(60)?.checked_add(part.parse().ok()?)
+            })
+            .unwrap_or(0);
+        tracks.push(Track {
+            id: id.into(),
+            title,
+            artist,
+            artist_id,
+            artist_credits,
+            album: album.into(),
+            album_id: album_id.into(),
+            duration,
+            thumbnail: pick_thumb(
+                row.pointer("/thumbnail/thumbnails")
+                    .and_then(Value::as_array),
+                96,
+                None,
+            ),
+        });
+    } else if let Some(object) = value.as_object() {
+        for child in object.values() {
+            walk_radio(child, seen, tracks);
+        }
+    } else if let Some(array) = value.as_array() {
+        for child in array {
+            walk_radio(child, seen, tracks);
+        }
+    }
+}
+
 fn walk_artist_tracks(v: &Value, seen: &mut HashSet<String>, out: &mut Vec<ArtistTrack>) {
     match v {
         Value::Object(obj) => {
@@ -258,33 +436,51 @@ fn walk_artist_tracks(v: &Value, seen: &mut HashSet<String>, out: &mut Vec<Artis
     }
 }
 
-fn walk_artist_hits(v: &Value, out: &mut Vec<(String, String, String)>) {
+fn walk_artist_hits(v: &Value, out: &mut Vec<RelatedArtist>) {
     match v {
         Value::Object(obj) => {
-            if let Some(row) = obj.get("musicResponsiveListItemRenderer") {
-                if let Some(bid) = row
-                    .pointer("/navigationEndpoint/browseEndpoint/browseId")
-                    .and_then(Value::as_str)
+            for (renderer, title_path) in [
+                (
+                    "musicResponsiveListItemRenderer",
+                    "/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text",
+                ),
+                ("musicCardShelfRenderer", "/title"),
+                ("musicTwoRowItemRenderer", "/title"),
+            ] {
+                let Some(row) = obj.get(renderer) else {
+                    continue;
+                };
+                let title = row.pointer(title_path).unwrap_or(&Value::Null);
+                let Some(id) = browse_id(row)
+                    .or_else(|| browse_id(&title["runs"][0]))
                     .filter(|id| id.starts_with("UC"))
-                {
-                    let name = row
-                        .pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text")
-                        .map(runs)
-                        .unwrap_or_default();
-                    let thumb = pick_thumb(
-                        row.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
-                            .and_then(Value::as_array),
-                        120,
-                        None,
-                    );
-                    if !name.is_empty() {
-                        out.push((bid.to_owned(), name, thumb));
-                    }
+                else {
+                    continue;
+                };
+                let name = runs(title);
+                if name.is_empty() {
+                    continue;
                 }
-            } else {
-                for child in obj.values() {
-                    walk_artist_hits(child, out);
-                }
+                let thumbnail = pick_thumb(
+                    row.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+                        .or_else(|| {
+                            row.pointer(
+                                "/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails",
+                            )
+                        })
+                        .and_then(Value::as_array),
+                    120,
+                    None,
+                );
+                out.push(RelatedArtist {
+                    browse_id: id.to_owned(),
+                    name,
+                    subtitle: "Artist".into(),
+                    thumbnail,
+                });
+            }
+            for child in obj.values() {
+                walk_artist_hits(child, out);
             }
         }
         Value::Array(list) => {
@@ -497,6 +693,7 @@ pub fn parse_album_response(
     let mut title = String::new();
     let mut subtitle = String::new();
     let mut cover = String::new();
+    let mut artist_credits = Vec::new();
 
     if let Some(hdr) = res
         .pointer("/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicResponsiveHeaderRenderer")
@@ -504,6 +701,12 @@ pub fn parse_album_response(
     {
         title = runs(&hdr["title"]);
         subtitle = runs(&hdr["subtitle"]);
+        let mut artists_seen = HashSet::new();
+        artist_credits = [&hdr["straplineTextOne"], &hdr["subtitle"]].into_iter()
+            .flat_map(|text| text["runs"].as_array().into_iter().flatten())
+            .filter_map(credit_from_run)
+            .filter(|credit| artists_seen.insert(credit.browse_id.clone()))
+            .collect();
         cover = pick_thumb(
             hdr.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
                 .or_else(|| hdr.pointer("/thumbnail/croppedSquareThumbnailRenderer/thumbnail/thumbnails"))
@@ -523,9 +726,22 @@ pub fn parse_album_response(
     let mut tracks = Vec::new();
     let mut seen = HashSet::new();
     walk(res, &mut seen, &mut tracks);
+    let artist = if artist_credits.is_empty() {
+        fallback_artist.to_owned()
+    } else {
+        artist_credits
+            .iter()
+            .map(|credit| credit.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     for track in &mut tracks {
         if track.artist.is_empty() {
-            track.artist = fallback_artist.to_owned();
+            track.artist = artist.clone();
+            track.artist_credits.clone_from(&artist_credits);
+            if let Some(credit) = artist_credits.first() {
+                track.artist_id.clone_from(&credit.browse_id);
+            }
         }
         if track.album.is_empty() {
             track.album = title.clone();
@@ -537,7 +753,8 @@ pub fn parse_album_response(
 
     AlbumDetails {
         title,
-        artist: fallback_artist.to_owned(),
+        artist,
+        artist_credits,
         subtitle,
         cover,
         tracks,
@@ -581,12 +798,27 @@ impl Catalog {
         Ok(discovered)
     }
 
-    fn post_innertube(&self, method: &str, mut body: Value) -> Result<Value> {
+    pub(crate) fn post_innertube(&self, method: &str, mut body: Value) -> Result<Value> {
         let version = self.ensure_version()?;
+        self.post_as(method, &mut body, "WEB_REMIX", "67", &version)
+    }
+
+    pub(crate) fn post_innertube_mobile(&self, method: &str, mut body: Value) -> Result<Value> {
+        self.post_as(method, &mut body, "ANDROID_MUSIC", "21", "7.21.50")
+    }
+
+    fn post_as(
+        &self,
+        method: &str,
+        body: &mut Value,
+        client: &str,
+        client_id: &str,
+        version: &str,
+    ) -> Result<Value> {
         body["context"] = json!({
             "client": {
-                "clientName": "WEB_REMIX",
-                "clientVersion": version.as_ref(),
+                "clientName": client,
+                "clientVersion": version,
                 "hl": "en"
             }
         });
@@ -596,10 +828,10 @@ impl Catalog {
             &endpoint,
             &[
                 ("Origin", "https://music.youtube.com"),
-                ("X-Youtube-Client-Name", "67"),
-                ("X-Youtube-Client-Version", &version),
+                ("X-Youtube-Client-Name", client_id),
+                ("X-Youtube-Client-Version", version),
             ],
-            &payload,
+            payload,
         )?;
         let res: Value = serde_json::from_slice(&raw).context("Invalid catalog response")?;
         if res.get("error").is_some() {
@@ -608,9 +840,12 @@ impl Catalog {
         Ok(res)
     }
 
-    pub fn search(&self, q: &str) -> Result<Vec<Track>> {
+    pub fn search(&self, q: &str) -> Result<SearchResults> {
         if let Some(track) = Track::from_link(q) {
-            return Ok(vec![track]);
+            return Ok(SearchResults {
+                tracks: vec![track],
+                artists: Vec::new(),
+            });
         }
         let playlist = Url::parse(q)
             .ok()
@@ -625,18 +860,61 @@ impl Catalog {
                     .find(|(k, _)| k == "list")
                     .map(|(_, id)| id.into_owned())
             });
-        let (method, body) = if let Some(id) = playlist {
-            ("browse", json!({"browseId": format!("VL{id}")}))
-        } else {
+        let (songs, artists) = if let Some(id) = playlist {
             (
-                "search",
-                json!({"query": q, "params": "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"}),
+                self.post_innertube("browse", json!({"browseId": format!("VL{id}")})),
+                Ok(Vec::new()),
             )
+        } else {
+            std::thread::scope(|scope| {
+                let artists = scope.spawn(|| self.search_artists(q));
+                let songs = self.post_innertube(
+                    "search",
+                    json!({"query": q, "params": "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"}),
+                );
+                (songs, artists.join().expect("artist search worker"))
+            })
         };
-        let res = self.post_innertube(method, body)?;
         let mut tracks = Vec::new();
-        walk(&res, &mut HashSet::new(), &mut tracks);
+        match songs {
+            Ok(songs) => walk(&songs, &mut HashSet::new(), &mut tracks),
+            Err(error)
+                if artists.as_ref().is_ok_and(|artists| artists.is_empty()) || artists.is_err() =>
+            {
+                return Err(error);
+            }
+            Err(_) => {}
+        }
+        Ok(SearchResults {
+            tracks,
+            artists: artists.unwrap_or_default(),
+        })
+    }
+
+    pub fn radio_for(&self, track: &Track) -> Result<Vec<Track>> {
+        let data = self.post_innertube(
+            "next",
+            json!({
+                "videoId": track.id, "playlistId": format!("RDAMVM{}", track.id),
+                "isAudioOnly": true, "enablePersistentPlaylistPanel": true
+            }),
+        )?;
+        let mut tracks = Vec::new();
+        let mut seen = HashSet::from([track.id.clone()]);
+        walk_radio(&data, &mut seen, &mut tracks);
         Ok(tracks)
+    }
+
+    fn search_artists(&self, name: &str) -> Result<Vec<RelatedArtist>> {
+        let res = self.post_innertube(
+            "search",
+            json!({"query": name, "params": "EgWKAQIgAWoKEAkQBRAKEAMQBA%3D%3D"}),
+        )?;
+        let mut hits = Vec::new();
+        walk_artist_hits(&res, &mut hits);
+        let mut seen = HashSet::new();
+        hits.retain(|artist| seen.insert(artist.browse_id.clone()));
+        Ok(hits)
     }
 
     fn resolve_artist_id(&self, name: &str) -> Result<(String, String)> {
@@ -651,18 +929,13 @@ impl Catalog {
             }
         }
         for candidate in candidates {
-            let res = self.post_innertube(
-                "search",
-                json!({"query": candidate, "params": "EgWKAQIgAWoKEAkQBRAKEAMQBA%3D%3D"}),
-            )?;
-            let mut hits = Vec::new();
-            walk_artist_hits(&res, &mut hits);
-            if let Some((id, _, thumb)) = hits
+            let hits = self.search_artists(candidate)?;
+            if let Some(artist) = hits
                 .iter()
-                .find(|(_, hit_name, _)| hit_name.eq_ignore_ascii_case(candidate))
+                .find(|artist| artist.name.eq_ignore_ascii_case(candidate))
                 .or_else(|| hits.first())
             {
-                return Ok((id.clone(), thumb.clone()));
+                return Ok((artist.browse_id.clone(), artist.thumbnail.clone()));
             }
         }
         bail!("Could not find artist profile for {trimmed}")
@@ -715,12 +988,14 @@ impl Catalog {
         fallback_cover: &str,
     ) -> Result<AlbumDetails> {
         let res = self.post_innertube("browse", json!({"browseId": browse_id}))?;
-        Ok(parse_album_response(
-            &res,
-            fallback_artist,
-            fallback_title,
-            fallback_cover,
-        ))
+        let mut details =
+            parse_album_response(&res, fallback_artist, fallback_title, fallback_cover);
+        for track in &mut details.tracks {
+            if track.album_id.is_empty() {
+                track.album_id = browse_id.to_owned();
+            }
+        }
+        Ok(details)
     }
 }
 

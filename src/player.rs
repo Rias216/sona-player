@@ -1,6 +1,6 @@
 use crate::{
     audio::{Audio, AudioEvent, WarmPlayer},
-    catalog::{AlbumDetails, ArtistProfile, Track},
+    catalog::{AlbumDetails, ArtistProfile, SearchResults, Track},
     downloads::Downloads,
     engine::{AudioEngine, EngineEvent, PreparedAudio, ensure_com_mta},
     net::NetClient,
@@ -53,6 +53,15 @@ pub struct State {
     pub position: f64,
     pub duration: f64,
     pub playing: bool,
+    meter: Option<Arc<std::sync::atomic::AtomicU32>>,
+}
+
+impl State {
+    pub fn audio_level(&self) -> f32 {
+        self.meter.as_ref().map_or(0., |meter| {
+            f32::from_bits(meter.load(std::sync::atomic::Ordering::Relaxed))
+        })
+    }
 }
 
 impl Default for State {
@@ -63,6 +72,7 @@ impl Default for State {
             position: 0.,
             duration: 0.,
             playing: false,
+            meter: None,
         }
     }
 }
@@ -72,9 +82,18 @@ pub enum Event {
     PlaybackFailed(String),
     Download(Track, Result<()>),
     Ended,
-    Search(u64, Result<Vec<Track>>),
+    Search(u64, Result<SearchResults>),
     Artist(u64, Result<ArtistProfile>),
     Album(u64, Result<AlbumDetails>),
+    Lyrics(
+        u64,
+        crate::lyrics::Source,
+        Result<Vec<Arc<crate::lyrics::Version>>>,
+    ),
+    Discord(crate::discord::Status),
+    Tempo(String, f32),
+    MixRadio(String, Result<Vec<Track>>),
+    MixGenres(String, Result<Vec<String>>),
     Bench(String),
 }
 
@@ -226,7 +245,11 @@ impl Player {
                 "playing":self.state.playing,"audioOpen":self.audio_is_open()})
             );
         }
-        let _ = self.ui.send_blocking(Event::Player(self.state.clone()));
+        let mut state = self.state.clone();
+        if matches!(self.backend, Backend::Engine) {
+            state.meter = self.engine.as_ref().map(|engine| engine.meter());
+        }
+        let _ = self.ui.send_blocking(Event::Player(state));
     }
 
     fn status(&mut self, status: &str, timeout: Option<Timeout>) {
@@ -684,6 +707,11 @@ impl Player {
                 self.state.position = self.state.duration;
                 self.idle("Ended");
                 let _ = self.ui.send_blocking(Event::Ended);
+            }
+            EngineEvent::Tempo(bpm) => {
+                if let Some(track) = &self.state.track {
+                    let _ = self.ui.send_blocking(Event::Tempo(track.id.clone(), bpm));
+                }
             }
             EngineEvent::Failed(reason) => {
                 if reason.contains("fallback player")

@@ -42,8 +42,8 @@ impl Downloads {
                 if path.extension()?.to_str()? != "json" {
                     return None;
                 }
-                let track: Track = serde_json::from_reader(File::open(&path).ok()?).ok()?;
-                (path.file_stem()?.to_str()? == track.id && self.path(&track.id).is_some())
+                let track: Track = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+                (path.file_stem()?.to_str()? == track.id && self.media_path(&track.id)?.is_file())
                     .then_some(track)
             })
             .collect();

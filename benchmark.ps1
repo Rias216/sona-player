@@ -4,6 +4,8 @@ param(
     [switch]$PlaybackOnly,
     [switch]$StartupOnly,
     [switch]$SearchTop,
+    [switch]$Theater,
+    [switch]$Foreground,
     [string]$CacheFrom,
     [string]$Executable = 'target/release/sona.exe',
     [int]$Samples = 30
@@ -24,6 +26,7 @@ $si.RedirectStandardInput = $true
 $si.RedirectStandardOutput = $true
 $si.RedirectStandardError = $true
 $si.EnvironmentVariables['SONA_BENCH_DIR'] = $dir
+if ($Foreground) { $si.EnvironmentVariables['SONA_BENCH_FOREGROUND'] = '1' }
 if ($LocalControl) {
     # A quiet 80-second PCM tone isolates the audio backend if online playback fails.
     $rate = 16000; $samplesToWrite = $rate * 80
@@ -74,14 +77,22 @@ $script:knownProcesses=@{}
 function Tree {
     $all = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate)
     $ids = [Collections.Generic.HashSet[int]]::new(); [void]$ids.Add($app.Id)
+    $created = @{}
     # Track already-observed descendants until they exit, even if their parent exits first.
     foreach($item in $all) {
         $id=[int]$item.ProcessId
+        $created[$id] = $item.CreationDate
         if($knownProcesses.ContainsKey($id) -and $knownProcesses[$id] -eq $item.CreationDate){[void]$ids.Add($id)}
     }
     do {
         $count = $ids.Count
-        foreach ($item in $all) {if($ids.Contains([int]$item.ParentProcessId)){[void]$ids.Add([int]$item.ProcessId)}}
+        foreach ($item in $all) {
+            $parent = [int]$item.ParentProcessId
+            # A reused PID may have belonged to the parent of an older, unrelated process.
+            if($ids.Contains($parent) -and $created.ContainsKey($parent) -and $item.CreationDate -ge $created[$parent]) {
+                [void]$ids.Add([int]$item.ProcessId)
+            }
+        }
     } while ($ids.Count -gt $count)
     foreach($item in $all){if($ids.Contains($item.ProcessId)){$knownProcesses[[int]$item.ProcessId]=$item.CreationDate}}
     return ,$ids
@@ -172,6 +183,13 @@ function Audio-Time {
     if (!$sample) {throw 'Native media clock unavailable'}
     return $sample
 }
+function Assert-ActiveWindow {
+    if (!$Foreground) {return}
+    $index = $events.Count
+    $app.StandardInput.WriteLine('inspect-view')
+    $view = Await-Event {param($e)$e.event -eq 'view'} 5 $index
+    if (!$view.active) {throw 'Sona must be the active window for the foreground benchmark'}
+}
 function Measure-Startup([string]$Command) {
     Drain
     $index = $events.Count
@@ -201,10 +219,25 @@ try {
         Write-Host "Search returned $($search.count) songs. First result: $($search.first.title)"
     }
     if ($StartupOnly) { Start-Sleep -Seconds 2 } else { Measure-Phase 'browse' 5 }
-    $cmd = if ($LocalControl) {'fixture'} elseif ($SearchTop) {"play https://music.youtube.com/watch?v=$($search.first.id)"} else {"play $Track"}
+    $cmd = if ($LocalControl) {'fixture'} elseif ($SearchTop) {'play-result 0'} else {"play $Track"}
     $played=Measure-Startup $cmd
     $first=Audio-Time
     if ($StartupOnly) {return}
+    Assert-ActiveWindow
+    if ($Theater) {
+        $app.StandardInput.WriteLine('lyrics')
+        if (!$LocalControl -and !(Await-Event {param($e)$e.event -eq 'lyrics' -and $e.synced} 28)) {
+            throw 'Timed lyrics did not arrive for the Theater benchmark'
+        }
+        Assert-ActiveWindow
+        Measure-Phase 'theater-visible' $Samples
+        Assert-ActiveWindow
+    }
+    if ($Foreground -or $Theater) {
+        $app.StandardInput.WriteLine('view home')
+        Measure-Phase 'playing-visible' $Samples
+        Assert-ActiveWindow
+    }
     $app.StandardInput.WriteLine('minimize')
     Start-Sleep -Seconds 3
     Measure-Phase 'playing-minimized' $Samples
