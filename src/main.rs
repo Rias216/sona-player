@@ -5,6 +5,7 @@ mod catalog;
 mod discord;
 mod downloads;
 mod engine;
+mod fonts;
 mod icons;
 mod library;
 mod lyrics;
@@ -2147,10 +2148,8 @@ fn main() -> Result<()> {
     Application::new()
         .with_assets(art::EmbeddedAssets)
         .run(move |cx: &mut App| {
-        if let Err(error) = cx.text_system().add_fonts(vec![std::borrow::Cow::Borrowed(
-            include_bytes!("../assets/fonts/Roboto-Variable.ttf"),
-        )]) {
-            eprintln!("Failed to load Roboto for lyrics: {error}");
+        if let Err(error) = fonts::load(cx.text_system()) {
+            eprintln!("Failed to load bundled fonts: {error}");
         }
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
@@ -2179,7 +2178,7 @@ fn main() -> Result<()> {
         cx.open_window(options, move |window, app| {
             set_window_icon(window);
             let desk = app.new(|cx| {
-                window.set_rem_size(px(16. * UI_SCALE));
+                window.set_rem_size(px(15.));
                 let focus = cx.focus_handle();
                 focus.focus(window);
                 cx.spawn_in(window, async move |view, cx| {

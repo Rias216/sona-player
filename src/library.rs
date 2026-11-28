@@ -128,6 +128,7 @@ pub struct Library {
     pub resume: Option<ResumePoint>,
     pub followed_artists: Vec<FollowedArtist>,
     pub sidebar: SidebarPreferences,
+    pub ui_font: crate::fonts::UiFont,
     pub lyrics: crate::lyrics::Preferences,
     pub discord: crate::discord::Preferences,
     pub taste: crate::mixes::Taste,

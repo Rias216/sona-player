@@ -4515,7 +4515,7 @@ impl Render for Desk {
             .size_full()
             .bg(rgb(BG_SHELL))
             .text_color(rgb(TEXT))
-            .font_family("Segoe UI")
+            .font_family(self.library.data.ui_font.family())
             .flex()
             .flex_col()
             .on_key_down(cx.listener(Self::key))

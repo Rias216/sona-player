@@ -1,4 +1,5 @@
 use super::*;
+use crate::fonts::UiFont;
 use crate::library::{
     EQ_FREQS, EQ_LABELS, EqPreset, EqualizerPreferences, SidebarItem, SidebarPreferences,
 };
@@ -1951,6 +1952,27 @@ impl Desk {
     }
 
     fn render_appearance_settings(&mut self, cx: &mut Context<Self>) -> Div {
+        let current_font = self.library.data.ui_font;
+        let font_options = div().w_full().flex().flex_wrap().gap_2().children(
+            UiFont::OPTIONS.into_iter().enumerate().map(|(index, font)| {
+                pill_btn(
+                    ("settings-ui-font", index),
+                    font.label(),
+                    current_font == font,
+                    cx.listener(move |s, _, _, cx| {
+                        if s.library.data.ui_font != font {
+                            s.edit(|lib| {
+                                lib.ui_font = font;
+                                Ok(())
+                            });
+                            cx.notify();
+                        }
+                    }),
+                )
+                .px_3()
+                .font_family(font.family())
+            }),
+        );
         let collapsed = self.library.data.sidebar.collapsed;
         let items = self.library.data.sidebar_items();
         let total = items.len();
@@ -2094,17 +2116,21 @@ impl Desk {
             .child(self.settings_section_banner(
                 Icon::Sidebar,
                 "Appearance & Sidebar",
-                "Customize workspace layout and organize your sidebar navigation items.",
+                "Choose a font, adjust the workspace layout, and organize your sidebar.",
                 None,
             ))
             .child(Self::settings_group(
                 "WORKSPACE",
-                vec![Self::group_row(
-                    "Sidebar layout",
-                    "Switch between full labels and compact icon rail.",
-                    layout_segment,
-                )
-                .into_any_element()],
+                vec![
+                    Self::group_row("Interface font", "Applies across the player.", font_options)
+                        .into_any_element(),
+                    Self::group_row(
+                        "Sidebar layout",
+                        "Switch between full labels and compact icon rail.",
+                        layout_segment,
+                    )
+                    .into_any_element(),
+                ],
             ))
             .child(
                 div()
