@@ -1,12 +1,15 @@
-use crate::catalog::Track;
+use crate::catalog::{RelatedArtist, Track};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex},
+    thread::{self, JoinHandle},
+    time::SystemTime,
 };
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DailySnapshot {
     pub day: u64,
@@ -14,7 +17,108 @@ pub struct DailySnapshot {
     pub stations: [Vec<Track>; 3],
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SearchHistoryEntry {
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<Track>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<RelatedArtist>,
+}
+
+/// Inserts `entry` at the front of `history` while deduplicating matching items and
+/// upgrading any plain-text search entry whose query led to a clicked track or artist.
+pub fn push_search_history(history: &mut Vec<SearchHistoryEntry>, mut entry: SearchHistoryEntry) {
+    entry.query = entry.query.trim().to_owned();
+    if entry.query == "fixture"
+        || (entry.query.is_empty() && entry.track.is_none() && entry.artist.is_none())
+    {
+        return;
+    }
+    let is_rich = entry.track.is_some() || entry.artist.is_some();
+    if !is_rich
+        && history.iter().any(|existing| {
+            (existing.track.is_some() || existing.artist.is_some())
+                && existing.query.eq_ignore_ascii_case(&entry.query)
+        })
+    {
+        // Keep the existing clicked track/artist instead of adding a redundant plain query.
+        return;
+    }
+    history.retain(|existing| {
+        if let (Some(a), Some(b)) = (&existing.track, &entry.track) {
+            return a.id != b.id;
+        }
+        if let (Some(a), Some(b)) = (&existing.artist, &entry.artist) {
+            if !a.browse_id.is_empty() && !b.browse_id.is_empty() {
+                return a.browse_id != b.browse_id;
+            }
+            return !a.name.eq_ignore_ascii_case(&b.name);
+        }
+        if existing.track.is_none() && existing.artist.is_none() {
+            if !is_rich {
+                return !existing.query.eq_ignore_ascii_case(&entry.query);
+            }
+            if !entry.query.is_empty()
+                && (existing.query.eq_ignore_ascii_case(&entry.query)
+                    || entry
+                        .query
+                        .to_ascii_lowercase()
+                        .starts_with(&existing.query.to_ascii_lowercase()))
+            {
+                return false;
+            }
+            if let Some(artist) = &entry.artist
+                && existing.query.eq_ignore_ascii_case(&artist.name)
+            {
+                return false;
+            }
+            if let Some(track) = &entry.track
+                && existing.query.eq_ignore_ascii_case(&track.title)
+            {
+                return false;
+            }
+        }
+        true
+    });
+    history.insert(0, entry);
+    history.truncate(12);
+}
+
+fn deserialize_search_history<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<SearchHistoryEntry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawEntry {
+        Text(String),
+        Rich(SearchHistoryEntry),
+    }
+    let raw = Vec::<RawEntry>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|entry| match entry {
+            RawEntry::Text(query) => {
+                let q = query.trim().to_owned();
+                (!q.is_empty()).then_some(SearchHistoryEntry {
+                    query: q,
+                    track: None,
+                    artist: None,
+                })
+            }
+            RawEntry::Rich(mut item) => {
+                item.query = item.query.trim().to_owned();
+                (!item.query.is_empty() || item.track.is_some() || item.artist.is_some())
+                    .then_some(item)
+            }
+        })
+        .collect())
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Library {
     pub liked: Vec<Track>,
@@ -29,6 +133,8 @@ pub struct Library {
     pub taste: crate::mixes::Taste,
     pub daily: DailySnapshot,
     pub playback: PlaybackPreferences,
+    #[serde(deserialize_with = "deserialize_search_history")]
+    pub search_history: Vec<SearchHistoryEntry>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +184,142 @@ pub enum Repeat {
     One,
 }
 
+pub const EQ_FREQS: [f32; 6] = [60., 150., 400., 1000., 2400., 15000.];
+pub const EQ_LABELS: [&str; 6] = ["60 Hz", "150 Hz", "400 Hz", "1 kHz", "2.4 kHz", "15 kHz"];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EqPreset {
+    #[default]
+    Flat,
+    Acoustic,
+    BassBoost,
+    BassReducer,
+    Classical,
+    Dance,
+    Deep,
+    Electronic,
+    HipHop,
+    Jazz,
+    Latin,
+    Loudness,
+    Lounge,
+    Piano,
+    Pop,
+    Rnb,
+    Rock,
+    SmallSpeakers,
+    SpokenWord,
+    TrebleBoost,
+    TrebleReducer,
+    VocalBoost,
+    Custom,
+}
+
+impl EqPreset {
+    pub const ALL: [Self; 22] = [
+        Self::Flat,
+        Self::Acoustic,
+        Self::BassBoost,
+        Self::BassReducer,
+        Self::Classical,
+        Self::Dance,
+        Self::Deep,
+        Self::Electronic,
+        Self::HipHop,
+        Self::Jazz,
+        Self::Latin,
+        Self::Loudness,
+        Self::Lounge,
+        Self::Piano,
+        Self::Pop,
+        Self::Rnb,
+        Self::Rock,
+        Self::SmallSpeakers,
+        Self::SpokenWord,
+        Self::TrebleBoost,
+        Self::TrebleReducer,
+        Self::VocalBoost,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Flat => "Flat",
+            Self::Acoustic => "Acoustic",
+            Self::BassBoost => "Bass Booster",
+            Self::BassReducer => "Bass Reducer",
+            Self::Classical => "Classical",
+            Self::Dance => "Dance",
+            Self::Deep => "Deep",
+            Self::Electronic => "Electronic",
+            Self::HipHop => "Hip-Hop",
+            Self::Jazz => "Jazz",
+            Self::Latin => "Latin",
+            Self::Loudness => "Loudness",
+            Self::Lounge => "Lounge",
+            Self::Piano => "Piano",
+            Self::Pop => "Pop",
+            Self::Rnb => "R&B",
+            Self::Rock => "Rock",
+            Self::SmallSpeakers => "Small Speakers",
+            Self::SpokenWord => "Spoken Word",
+            Self::TrebleBoost => "Treble Booster",
+            Self::TrebleReducer => "Treble Reducer",
+            Self::VocalBoost => "Vocal Booster",
+            Self::Custom => "Custom",
+        }
+    }
+
+    /// Gain values in dB for [60 Hz, 150 Hz, 400 Hz, 1 kHz, 2.4 kHz, 15 kHz].
+    pub fn bands(self) -> [f32; 6] {
+        match self {
+            Self::Flat | Self::Custom => [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            Self::Acoustic => [3.5, 2.0, 1.0, 1.5, 3.0, 2.5],
+            Self::BassBoost => [6.5, 4.5, 1.5, 0.0, 0.0, 0.0],
+            Self::BassReducer => [-6.5, -4.5, -2.0, 0.0, 0.0, 0.0],
+            Self::Classical => [4.0, 2.5, -1.5, 0.0, 2.5, 4.0],
+            Self::Dance => [4.5, 5.5, 1.0, 0.0, 3.5, 4.5],
+            Self::Deep => [5.0, 3.5, 1.5, -1.0, -2.0, -3.5],
+            Self::Electronic => [5.5, 3.5, -1.0, 1.5, 4.0, 5.0],
+            Self::HipHop => [5.5, 4.0, 0.5, -1.0, 2.0, 3.0],
+            Self::Jazz => [3.5, 2.0, -1.5, 2.0, 1.5, 3.5],
+            Self::Latin => [4.0, 2.5, -1.0, -1.0, 2.5, 4.5],
+            Self::Loudness => [5.5, 3.0, 0.0, -1.0, 3.0, 5.0],
+            Self::Lounge => [-2.5, -1.0, 3.0, 2.0, -1.0, -2.0],
+            Self::Piano => [2.5, 1.5, 0.0, 2.5, 3.5, 2.5],
+            Self::Pop => [-1.5, 2.0, 4.0, 2.5, 0.5, -1.5],
+            Self::Rnb => [4.5, 5.0, 1.5, -1.5, 2.0, 3.0],
+            Self::Rock => [4.5, 2.5, -1.5, 1.0, 3.5, 4.5],
+            Self::SmallSpeakers => [6.0, 4.0, 2.0, 0.5, 2.0, 3.5],
+            Self::SpokenWord => [-4.5, -2.0, 2.0, 4.5, 3.5, -2.5],
+            Self::TrebleBoost => [0.0, 0.0, 0.0, 1.5, 4.0, 6.5],
+            Self::TrebleReducer => [0.0, 0.0, 0.0, -1.5, -4.0, -6.5],
+            Self::VocalBoost => [-2.5, -1.0, 2.5, 4.5, 3.5, 0.5],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EqualizerPreferences {
+    pub enabled: bool,
+    pub preset: EqPreset,
+    pub bands: [f32; 6],
+    pub preamp_db: f32,
+    pub auto_headroom: bool,
+}
+
+impl Default for EqualizerPreferences {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: EqPreset::Flat,
+            bands: [0.0; 6],
+            preamp_db: 0.0,
+            auto_headroom: true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlaybackPreferences {
@@ -86,6 +328,10 @@ pub struct PlaybackPreferences {
     #[serde(deserialize_with = "deserialize_shuffle_mode")]
     pub shuffle: ShuffleMode,
     pub repeat: Repeat,
+    pub loudness_normalization: bool,
+    pub loudness_target_lufs: f64,
+    pub loudness_boost: bool,
+    pub equalizer: EqualizerPreferences,
 }
 
 impl Default for PlaybackPreferences {
@@ -95,6 +341,10 @@ impl Default for PlaybackPreferences {
             audible_volume: 1.,
             shuffle: ShuffleMode::Off,
             repeat: Repeat::Off,
+            loudness_normalization: true,
+            loudness_target_lufs: -14.0,
+            loudness_boost: false,
+            equalizer: EqualizerPreferences::default(),
         }
     }
 }
@@ -116,7 +366,7 @@ pub enum SidebarItem {
     Playlist(u64),
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SidebarPreferences {
     #[serde(alias = "hidden")]
@@ -157,13 +407,13 @@ pub struct FollowedArtist {
     pub thumbnail: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ResumePoint {
     pub track_id: String,
     pub position: f64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Playlist {
     pub id: u64,
     pub name: String,
@@ -172,16 +422,92 @@ pub struct Playlist {
     pub favorite: bool,
 }
 
+type FileStamp = Option<(SystemTime, u64)>;
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+struct WriterState {
+    pending: Option<(u64, Library)>,
+    submitted: u64,
+    flushed: u64,
+    stamp: FileStamp,
+    quit: bool,
+}
+
 pub struct Collection {
     pub data: Library,
     path: PathBuf,
+    writer: Arc<(Mutex<WriterState>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl Collection {
     pub fn open(path: PathBuf) -> Result<Self> {
+        let data = Self::read(&path)?;
+        let stamp = file_stamp(&path);
+        let writer = Arc::new((
+            Mutex::new(WriterState {
+                pending: None,
+                submitted: 0,
+                flushed: 0,
+                stamp,
+                quit: false,
+            }),
+            Condvar::new(),
+        ));
+        let w_shared = Arc::clone(&writer);
+        let w_path = path.clone();
+        let worker = thread::Builder::new()
+            .name("sona-library".into())
+            .spawn(move || {
+                let lock_path = w_path.with_extension("lock");
+                let tmp_path = w_path.with_extension("tmp");
+                loop {
+                    let item = {
+                        let mut g = w_shared.0.lock().unwrap();
+                        while g.pending.is_none() && !g.quit {
+                            g = w_shared.1.wait(g).unwrap();
+                        }
+                        if let Some(pending) = g.pending.take() {
+                            Some(pending)
+                        } else if g.quit {
+                            break;
+                        } else {
+                            None
+                        }
+                    };
+                    let Some((seq, snapshot)) = item else {
+                        continue;
+                    };
+                    let new_stamp = (|| -> Result<FileStamp> {
+                        let lock = fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .create(true)
+                            .truncate(false)
+                            .open(&lock_path)?;
+                        lock.lock()?;
+                        let bytes = serde_json::to_vec(&snapshot)?;
+                        fs::write(&tmp_path, bytes)?;
+                        fs::rename(&tmp_path, &w_path)?;
+                        Ok(file_stamp(&w_path))
+                    })();
+                    let mut g = w_shared.0.lock().unwrap();
+                    if let Ok(st) = new_stamp {
+                        g.stamp = st;
+                    }
+                    g.flushed = g.flushed.max(seq);
+                    w_shared.1.notify_all();
+                }
+            })?;
         Ok(Self {
-            data: Self::read(&path)?,
+            data,
             path,
+            writer,
+            worker: Some(worker),
         })
     }
 
@@ -227,21 +553,57 @@ impl Collection {
     }
 
     pub fn edit<T>(&mut self, change: impl FnOnce(&mut Library) -> Result<T>) -> Result<T> {
-        // Serialize updates from multiple windows and publish only complete files.
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.path.with_extension("lock"))?;
-        lock.lock()?;
-        let mut data = Self::read(&self.path)?;
-        let result = change(&mut data)?;
-        let tmp = self.path.with_extension("tmp");
-        fs::write(&tmp, serde_json::to_vec(&data)?)?;
-        fs::rename(tmp, &self.path)?;
-        self.data = data;
+        // Reload only if an external window modified the file on disk since our last sync.
+        let external_change = {
+            let g = self.writer.0.lock().unwrap();
+            g.pending.is_none()
+                && g.submitted == g.flushed
+                && g.stamp.is_some()
+                && file_stamp(&self.path) != g.stamp
+        };
+        if external_change {
+            let mut data = Self::read(&self.path)?;
+            let result = change(&mut data)?;
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(self.path.with_extension("lock"))?;
+            lock.lock()?;
+            let tmp = self.path.with_extension("tmp");
+            fs::write(&tmp, serde_json::to_vec(&data)?)?;
+            fs::rename(tmp, &self.path)?;
+            self.data = data;
+            let mut g = self.writer.0.lock().unwrap();
+            g.stamp = file_stamp(&self.path);
+            return Ok(result);
+        }
+
+        let result = change(&mut self.data)?;
+        let snapshot = self.data.clone();
+        let mut g = self.writer.0.lock().unwrap();
+        g.submitted += 1;
+        let seq = g.submitted;
+        g.pending = Some((seq, snapshot));
+        self.writer.1.notify_all();
         Ok(result)
+    }
+}
+
+impl Drop for Collection {
+    fn drop(&mut self) {
+        {
+            let mut g = self.writer.0.lock().unwrap();
+            while g.flushed < g.submitted {
+                g = self.writer.1.wait(g).unwrap();
+            }
+            g.quit = true;
+            self.writer.1.notify_all();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -289,5 +651,48 @@ mod tests {
         assert_eq!(ShuffleMode::Off.next(), ShuffleMode::On);
         assert_eq!(ShuffleMode::On.next(), ShuffleMode::Endless);
         assert_eq!(ShuffleMode::Endless.next(), ShuffleMode::Off);
+    }
+
+    #[test]
+    fn search_history_upgrades_plain_query_when_result_clicked() {
+        let mut history = Vec::new();
+        push_search_history(
+            &mut history,
+            SearchHistoryEntry {
+                query: "lucki".into(),
+                track: None,
+                artist: None,
+            },
+        );
+        assert_eq!(history.len(), 1);
+
+        push_search_history(
+            &mut history,
+            SearchHistoryEntry {
+                query: "lucki".into(),
+                track: None,
+                artist: Some(RelatedArtist {
+                    browse_id: "UC123".into(),
+                    name: "LUCKI".into(),
+                    subtitle: "Artist".into(),
+                    thumbnail: String::new(),
+                }),
+            },
+        );
+        // Plain query "lucki" should be replaced by the clicked LUCKI artist entry.
+        assert_eq!(history.len(), 1);
+        assert!(history[0].artist.is_some());
+
+        // Subsequent plain submit of the same query must not duplicate behind LUCKI.
+        push_search_history(
+            &mut history,
+            SearchHistoryEntry {
+                query: "lucki".into(),
+                track: None,
+                artist: None,
+            },
+        );
+        assert_eq!(history.len(), 1);
+        assert!(history[0].artist.is_some());
     }
 }

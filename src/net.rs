@@ -8,7 +8,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::{
     ClientConfig, RootCertStore, client::ClientSessionMemoryCache, pki_types::ServerName,
 };
-use use std::{
+use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::{self, Read},
     net::SocketAddr,
@@ -92,6 +92,53 @@ impl ChannelReader {
             cur: Bytes::new(),
             pos: 0,
             eof: false,
+        }
+    }
+
+    pub(crate) fn into_async(self) -> (Bytes, usize, async_mpsc::Receiver<Result<Bytes>>) {
+        (self.cur, self.pos, self.rx)
+    }
+}
+
+pub(crate) struct AsyncStream {
+    pub status: u16,
+    pub content_range: Option<String>,
+    pub content_length: Option<u64>,
+    body: hyper::body::Incoming,
+    inner: Arc<NetInner>,
+    key: HostKey,
+    h1: Option<http1::SendRequest<ReqBody>>,
+    completed: bool,
+}
+
+impl AsyncStream {
+    pub(crate) async fn next_chunk(&mut self) -> Result<Option<Bytes>> {
+        loop {
+            match timeout(REQ_TIMEOUT, self.body.frame()).await {
+                Ok(Some(Ok(frame))) => {
+                    if let Ok(data) = frame.into_data()
+                        && !data.is_empty()
+                    {
+                        return Ok(Some(data));
+                    }
+                }
+                Ok(Some(Err(e))) => return Err(e.into()),
+                Ok(None) => {
+                    self.completed = true;
+                    return Ok(None);
+                }
+                Err(_) => bail!("Stream read timeout"),
+            }
+        }
+    }
+}
+
+impl Drop for AsyncStream {
+    fn drop(&mut self) {
+        if self.completed
+            && let Some(s) = self.h1.take()
+        {
+            NetClient::return_h1(&self.inner, &self.key, s);
         }
     }
 }
@@ -664,7 +711,25 @@ impl NetClient {
         decode_content_vec(&resp_headers, raw)
     }
 
-    pub fn get_stream(&self, url_str: &str, range: Option<(u64, u64)>) -> Result<StreamResponse> {
+    pub fn spawn<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.inner.rt.spawn(fut);
+    }
+
+    pub fn spawn_blocking<F>(&self, f: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.inner.rt.spawn_blocking(f);
+    }
+
+    pub(crate) async fn open_async_stream(
+        &self,
+        url_str: &str,
+        range: Option<(u64, u64)>,
+    ) -> Result<AsyncStream> {
         let mut current_url = Url::parse(url_str)?;
         let ua = self.user_agent.clone();
         let inner = Arc::clone(&self.inner);
@@ -676,122 +741,127 @@ impl NetClient {
             );
         }
 
-        let (status, resp_headers, rx) = self.run_sync(async move {
-            timeout(REQ_TIMEOUT, async {
-                for _hop in 0..=4 {
-                    let key = Self::host_key(&current_url)?;
-                    let mut opened = None;
-                    for attempt in 0..2 {
-                        let conn = Self::get_or_connect(&inner, &key, key.tls).await?;
-                        let is_h2 = matches!(conn, Conn::H2(_));
-                        let req = Self::build_req(
-                            Method::GET,
-                            &current_url,
-                            &key,
-                            is_h2,
-                            &ua,
-                            &range_hdr,
-                            Bytes::new(),
-                        )?;
-                        let (resp, h1_opt) = match conn {
-                            Conn::H2(mut s) => {
-                                if s.ready().await.is_err() && attempt == 0 {
-                                    continue;
-                                }
-                                match s.send_request(req).await {
-                                    Ok(r) => (r, None),
-                                    Err(_) if attempt == 0 => continue,
-                                    Err(e) => return Err(e.into()),
-                                }
+        let (status, hdrs, body, key, h1_opt) = timeout(REQ_TIMEOUT, async {
+            for _hop in 0..=4 {
+                let key = Self::host_key(&current_url)?;
+                let mut opened = None;
+                for attempt in 0..2 {
+                    let conn = Self::get_or_connect(&inner, &key, key.tls).await?;
+                    let is_h2 = matches!(conn, Conn::H2(_));
+                    let req = Self::build_req(
+                        Method::GET,
+                        &current_url,
+                        &key,
+                        is_h2,
+                        &ua,
+                        &range_hdr,
+                        Bytes::new(),
+                    )?;
+                    let (resp, h1_opt) = match conn {
+                        Conn::H2(mut s) => {
+                            if s.ready().await.is_err() && attempt == 0 {
+                                continue;
                             }
-                            Conn::H1(mut s) => {
-                                if s.ready().await.is_err() && attempt == 0 {
-                                    continue;
-                                }
-                                match s.send_request(req).await {
-                                    Ok(r) => (r, Some(s)),
-                                    Err(_) if attempt == 0 => continue,
-                                    Err(e) => return Err(e.into()),
-                                }
-                            }
-                        };
-                        opened = Some((resp, h1_opt));
-                        break;
-                    }
-                    let (resp, h1_opt) = opened.context("Stream retries exhausted")?;
-                    let (parts, mut body) = resp.into_parts();
-                    let status = parts.status;
-                    let hdrs = parts.headers;
-                    if status.is_redirection()
-                        && let Some(loc) = hdrs.get("location").and_then(|v| v.to_str().ok())
-                        && let Ok(next_url) = current_url.join(loc)
-                    {
-                        let _ = body.collect().await;
-                        if let Some(s) = h1_opt {
-                            Self::return_h1(&inner, &key, s);
-                        }
-                        current_url = next_url;
-                        continue;
-                    }
-                    let (tx, rx) = async_mpsc::channel(STREAM_QUEUE_FRAMES);
-                    let inner_bg = Arc::clone(&inner);
-                    inner.rt.spawn(async move {
-                        let mut completed = false;
-                        loop {
-                            let frame = tokio::select! {
-                                _ = tx.closed() => break,
-                                frame = timeout(REQ_TIMEOUT, body.frame()) => frame,
-                            };
-                            match frame {
-                                Ok(Some(Ok(frame))) => {
-                                    if let Ok(data) = frame.into_data()
-                                        && !data.is_empty()
-                                        && tx.send(Ok(data)).await.is_err()
-                                    {
-                                        break;
-                                    }
-                                }
-                                Ok(Some(Err(e))) => {
-                                    let _ = tx.send(Err(e.into())).await;
-                                    break;
-                                }
-                                Ok(None) => {
-                                    completed = true;
-                                    break;
-                                }
-                                Err(_) => {
-                                    let _ =
-                                        tx.send(Err(anyhow::anyhow!("Stream read timeout"))).await;
-                                    break;
-                                }
+                            match s.send_request(req).await {
+                                Ok(r) => (r, None),
+                                Err(_) if attempt == 0 => continue,
+                                Err(e) => return Err(e.into()),
                             }
                         }
-                        if completed && let Some(s) = h1_opt {
-                            Self::return_h1(&inner_bg, &key, s);
+                        Conn::H1(mut s) => {
+                            if s.ready().await.is_err() && attempt == 0 {
+                                continue;
+                            }
+                            match s.send_request(req).await {
+                                Ok(r) => (r, Some(s)),
+                                Err(_) if attempt == 0 => continue,
+                                Err(e) => return Err(e.into()),
+                            }
                         }
-                    });
-                    return Ok::<_, anyhow::Error>((status, hdrs, rx));
+                    };
+                    opened = Some((resp, h1_opt));
+                    break;
                 }
-                bail!("Too many stream redirects")
-            })
-            .await
-            .context("HTTP stream open timeout")?
-        })?;
+                let (resp, h1_opt) = opened.context("Stream retries exhausted")?;
+                let (parts, body) = resp.into_parts();
+                let status = parts.status;
+                let hdrs = parts.headers;
+                if status.is_redirection()
+                    && let Some(loc) = hdrs.get("location").and_then(|v| v.to_str().ok())
+                    && let Ok(next_url) = current_url.join(loc)
+                {
+                    let _ = body.collect().await;
+                    if let Some(s) = h1_opt {
+                        Self::return_h1(&inner, &key, s);
+                    }
+                    current_url = next_url;
+                    continue;
+                }
+                return Ok::<_, anyhow::Error>((status, hdrs, body, key, h1_opt));
+            }
+            bail!("Too many stream redirects")
+        })
+        .await
+        .context("HTTP stream open timeout")??;
 
         if status != StatusCode::OK && status != StatusCode::PARTIAL_CONTENT {
             bail!("HTTP status {}", status.as_u16());
         }
-        let content_range = resp_headers
+        let content_range = hdrs
             .get("content-range")
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        let content_length = resp_headers
+        let content_length = hdrs
             .get("content-length")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok());
 
-        Ok(StreamResponse {
+        Ok(AsyncStream {
             status: status.as_u16(),
+            content_range,
+            content_length,
+            body,
+            inner: Arc::clone(&self.inner),
+            key,
+            h1: h1_opt,
+            completed: false,
+        })
+    }
+
+    pub fn get_stream(&self, url_str: &str, range: Option<(u64, u64)>) -> Result<StreamResponse> {
+        let client = self.clone();
+        let url = url_str.to_owned();
+        let (status, content_range, content_length, rx) = self.run_sync(async move {
+            let mut stream = client.open_async_stream(&url, range).await?;
+            let status = stream.status;
+            let content_range = stream.content_range.clone();
+            let content_length = stream.content_length;
+            let (tx, rx) = async_mpsc::channel(STREAM_QUEUE_FRAMES);
+            client.inner.rt.spawn(async move {
+                loop {
+                    let chunk = tokio::select! {
+                        _ = tx.closed() => break,
+                        res = stream.next_chunk() => res,
+                    };
+                    match chunk {
+                        Ok(Some(data)) => {
+                            if tx.send(Ok(data)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            let _ = tx.send(Err(e)).await;
+                            break;
+                        }
+                    }
+                }
+            });
+            Ok::<_, anyhow::Error>((status, content_range, content_length, rx))
+        })?;
+
+        Ok(StreamResponse {
+            status,
             content_range,
             content_length,
             reader: ChannelReader::new(rx),

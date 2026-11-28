@@ -3,6 +3,7 @@ use crate::{
     catalog::{AlbumDetails, ArtistProfile, SearchResults, Track},
     downloads::Downloads,
     engine::{AudioEngine, EngineEvent, PreparedAudio, ensure_com_mta},
+    library::EqualizerPreferences,
     net::NetClient,
     stream::{ActiveStream, Request, Resolver, Stream},
 };
@@ -38,6 +39,12 @@ pub enum Message {
     Seek(f64),
     SeekTo(f64),
     Volume(f64),
+    Loudness {
+        enabled: bool,
+        target_lufs: f64,
+        boost_quiet: bool,
+    },
+    Equalizer(EqualizerPreferences),
     Sample,
     Resolved(u64, Result<Stream>),
     Preloaded(u64, Track, Result<Stream>),
@@ -120,6 +127,7 @@ struct Standby {
     audio: Audio,
     opened: bool,
     duration: f64,
+    loudness_db: Option<f32>,
     format: &'static str,
     alternate: Option<Url>,
     bridge_token: Option<u64>,
@@ -169,7 +177,7 @@ impl PreparedCache {
         {
             // Speculative decoding uses its own decoder so the active track always
             // gets first access to the prewarmed one.
-            if let Ok(prepared) = PreparedAudio::from_mp4(
+            if let Ok(mut prepared) = PreparedAudio::from_mp4(
                 id.to_owned(),
                 Arc::clone(active),
                 None,
@@ -181,14 +189,65 @@ impl PreparedCache {
                 PREPARED_LEAD_SECS,
                 true,
             ) {
+                prepared.loudness_db = stream.loudness_db;
                 self.put(prepared);
             }
         }
     }
 }
 
+/// Maps a linear UI volume slider (`0.0..=1.0`) to a perceptual amplitude multiplier
+/// using a 45 dB exponential taper so low slider positions remain quiet and smooth.
+pub fn perceptual_volume(slider: f64) -> f64 {
+    let v = if slider.is_finite() {
+        slider.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if v <= 0.0 {
+        0.0
+    } else {
+        const EXP_BASE: f64 = 2.25; // 45 dB dynamic range across 0%..100%
+        let denom = 10.0_f64.powf(EXP_BASE) - 1.0;
+        ((10.0_f64.powf(EXP_BASE * v) - 1.0) / denom).clamp(0.0, 1.0)
+    }
+}
+
+/// Converts YouTube's `loudnessDb` (relative to -14 LUFS) into a normalization gain
+/// according to the user's loudness normalization settings.
+pub fn track_gain_for(
+    loudness_db: Option<f32>,
+    enabled: bool,
+    target_lufs: f64,
+    boost_quiet: bool,
+) -> f64 {
+    if !enabled {
+        return 1.0;
+    }
+    let Some(db) = loudness_db.filter(|v| v.is_finite()) else {
+        return 1.0;
+    };
+    let target = if target_lufs.is_finite() {
+        target_lufs.clamp(-20.0, -8.0)
+    } else {
+        -14.0
+    };
+    let delta_db = (target + 14.0) - f64::from(db);
+    let clamped_db = if boost_quiet {
+        delta_db.clamp(-18.0, 6.0)
+    } else {
+        delta_db.clamp(-18.0, 0.0)
+    };
+    10.0_f64.powf(clamped_db / 20.0).clamp(0.12, 2.0)
+}
+
 struct Player {
     volume: f64,
+    track_gain: f64,
+    current_loudness_db: Option<f32>,
+    loudness_enabled: bool,
+    loudness_target_lufs: f64,
+    loudness_boost: bool,
     engine: Option<Arc<AudioEngine>>,
     backend: Backend,
     active_token: Option<u64>,
@@ -227,6 +286,38 @@ struct Player {
 }
 
 impl Player {
+    fn effective_volume(&self) -> f64 {
+        (perceptual_volume(self.volume) * self.track_gain).clamp(0.0, 2.0)
+    }
+
+    fn effective_media_volume(&self) -> f64 {
+        self.effective_volume().clamp(0.0, 1.0)
+    }
+
+    fn apply_volume(&self) -> Result<()> {
+        match &self.backend {
+            Backend::Engine => {
+                if let Some(engine) = &self.engine {
+                    engine.set_volume(self.effective_volume());
+                }
+            }
+            Backend::Media(audio) => {
+                audio.player.SetVolume(self.effective_media_volume())?;
+            }
+            Backend::None => {}
+        }
+        Ok(())
+    }
+
+    fn refresh_track_gain(&mut self) {
+        self.track_gain = track_gain_for(
+            self.current_loudness_db,
+            self.loudness_enabled,
+            self.loudness_target_lufs,
+            self.loudness_boost,
+        );
+    }
+
     fn next_gen(&mut self) -> u64 {
         self.gen_counter += 1;
         self.gen_counter
@@ -345,7 +436,7 @@ impl Player {
             self.generation,
             &self.tx,
             autoplay,
-            self.volume,
+            self.effective_media_volume(),
         )?);
         Ok(())
     }
@@ -371,6 +462,10 @@ impl Player {
         let format = prep.format;
         let from_cache = prep.from_cache;
         let start_secs = prep.start_secs;
+        if prep.loudness_db.is_some() || start_secs == 0.0 {
+            self.current_loudness_db = prep.loudness_db;
+            self.refresh_track_gain();
+        }
 
         self.release_active(true);
         self.state = State {
@@ -394,7 +489,7 @@ impl Player {
         if let Some(engine) = &self.engine {
             self.backend = Backend::Engine;
             self.opened = true;
-            engine.start_prepared(prep, self.generation, self.volume, true);
+            engine.start_prepared(prep, self.generation, self.effective_volume(), true);
         } else {
             bail!("AudioEngine unavailable");
         }
@@ -404,6 +499,8 @@ impl Player {
 
     fn load(&mut self) -> Result<()> {
         self.release_active(true);
+        self.current_loudness_db = None;
+        self.track_gain = 1.0;
         self.want_playing = true;
         let id = self
             .state
@@ -430,7 +527,7 @@ impl Player {
                 engine.start_cold_mp4(
                     active,
                     self.generation,
-                    self.volume,
+                    self.effective_volume(),
                     self.state.position,
                     None,
                 );
@@ -456,7 +553,12 @@ impl Player {
                 }
                 self.status("Loading", Some(Timeout::Opening));
                 self.backend = Backend::Engine;
-                engine.start_cold_wav(path, self.generation, self.volume, self.state.position);
+                engine.start_cold_wav(
+                    path,
+                    self.generation,
+                    self.effective_volume(),
+                    self.state.position,
+                );
                 return Ok(());
             }
             self.status("Loading", Some(Timeout::Opening));
@@ -848,12 +950,15 @@ impl Player {
                     self.active_token = sb.bridge_token;
                     self.alternate = sb.alternate;
                     self.active_from_cache = sb.cached_stream;
+                    self.current_loudness_db = sb.loudness_db;
+                    self.refresh_track_gain();
                     self.want_playing = true;
                     if self.benchmark {
                         println!("{}", json!({"event":"source","format":sb.format}));
                     }
+                    let eff = self.effective_media_volume();
                     if let Backend::Media(audio) = &self.backend {
-                        audio.player.SetVolume(self.volume)?;
+                        audio.player.SetVolume(eff)?;
                         if self.opened {
                             audio.player.Play()?;
                             self.sync_playback_state()?;
@@ -957,6 +1062,8 @@ impl Player {
                 }
                 self.alternate = stream.alternate;
                 self.active_from_cache = stream.from_cache;
+                self.current_loudness_db = stream.loudness_db;
+                self.refresh_track_gain();
 
                 if let Some(active) = stream.active.clone()
                     && let Some(engine) = self.engine.clone()
@@ -974,7 +1081,7 @@ impl Player {
                     engine.start_cold_mp4(
                         active,
                         self.generation,
-                        self.volume,
+                        self.effective_volume(),
                         self.state.position,
                         stream.duration,
                     );
@@ -1031,7 +1138,14 @@ impl Player {
                             track.artist = artist;
                         }
                         let sgen = self.next_gen();
-                        match Audio::open(None, &url, sgen, &self.tx, false, self.volume) {
+                        let gain = track_gain_for(
+                            stream.loudness_db,
+                            self.loudness_enabled,
+                            self.loudness_target_lufs,
+                            self.loudness_boost,
+                        );
+                        let standby_vol = (perceptual_volume(self.volume) * gain).clamp(0.0, 1.0);
+                        match Audio::open(None, &url, sgen, &self.tx, false, standby_vol) {
                             Ok(audio) => {
                                 self.standby = Some(Standby {
                                     track,
@@ -1039,6 +1153,7 @@ impl Player {
                                     audio,
                                     opened: false,
                                     duration: stream.duration.unwrap_or(0.),
+                                    loudness_db: stream.loudness_db,
                                     format: stream.format,
                                     alternate: stream.alternate,
                                     bridge_token: stream.token,
@@ -1112,16 +1227,24 @@ impl Player {
             }
             Message::Volume(volume) if volume.is_finite() => {
                 self.volume = volume.clamp(0., 1.);
-                match &self.backend {
-                    Backend::Engine => {
-                        if let Some(engine) = &self.engine {
-                            engine.set_volume(self.volume);
-                        }
-                    }
-                    Backend::Media(audio) => {
-                        audio.player.SetVolume(self.volume)?;
-                    }
-                    Backend::None => {}
+                self.apply_volume()?;
+            }
+            Message::Loudness {
+                enabled,
+                target_lufs,
+                boost_quiet,
+            } => {
+                self.loudness_enabled = enabled;
+                if target_lufs.is_finite() {
+                    self.loudness_target_lufs = target_lufs.clamp(-20.0, -8.0);
+                }
+                self.loudness_boost = boost_quiet;
+                self.refresh_track_gain();
+                self.apply_volume()?;
+            }
+            Message::Equalizer(eq) => {
+                if let Some(engine) = &self.engine {
+                    engine.set_equalizer(eq);
                 }
             }
             Message::Seek(delta) | Message::SeekTo(delta)
@@ -1386,6 +1509,11 @@ pub fn start(
 
     let player = Player {
         volume: 1.,
+        track_gain: 1.,
+        current_loudness_db: None,
+        loudness_enabled: true,
+        loudness_target_lufs: -14.0,
+        loudness_boost: false,
         engine,
         backend: Backend::None,
         active_token: None,
@@ -1550,6 +1678,11 @@ mod tests {
         });
         let player = Player {
             volume: 1.,
+            track_gain: 1.,
+            current_loudness_db: None,
+            loudness_enabled: true,
+            loudness_target_lufs: -14.0,
+            loudness_boost: false,
             engine: engine.clone(),
             backend: Backend::None,
             active_token: None,
@@ -1644,6 +1777,7 @@ mod tests {
                     title: Some("Track B Real Title".into()),
                     artist: Some("Artist B".into()),
                     duration: Some(8.0),
+                    loudness_db: None,
                     token: None,
                     from_cache: false,
                     timing: None,
@@ -1669,5 +1803,34 @@ mod tests {
         let _ = worker.join();
         let _ = std::fs::remove_file(&wav_a);
         let _ = std::fs::remove_file(&wav_b);
+    }
+
+    #[test]
+    fn perceptual_volume_and_loudness_normalization_behave_smoothly() {
+        assert_eq!(perceptual_volume(0.0), 0.0);
+        assert_eq!(perceptual_volume(-0.5), 0.0);
+        assert!((perceptual_volume(1.0) - 1.0).abs() < 1e-12);
+        assert_eq!(perceptual_volume(2.0), 1.0);
+        // 1% should be far quieter than linear 0.01 (-40 dB) so hot tracks aren't loud at 1%.
+        let one_pct = perceptual_volume(0.01);
+        assert!(one_pct > 0.0 && one_pct < 0.001, "1% was {one_pct}");
+        assert!(perceptual_volume(0.25) < perceptual_volume(0.50));
+        assert!(perceptual_volume(0.50) < perceptual_volume(0.75));
+        assert!(perceptual_volume(0.75) < perceptual_volume(1.0));
+
+        assert_eq!(track_gain_for(None, true, -14.0, false), 1.0);
+        assert_eq!(track_gain_for(Some(8.0), false, -14.0, true), 1.0);
+        assert_eq!(track_gain_for(Some(-4.0), true, -14.0, false), 1.0);
+        assert_eq!(track_gain_for(Some(0.0), true, -14.0, false), 1.0);
+        // +6.02 dB loud track at -14 LUFS target should be attenuated roughly by half (~0.5).
+        let six_db = track_gain_for(Some(6.0206), true, -14.0, false);
+        assert!((six_db - 0.5).abs() < 0.01, "+6dB gain was {six_db}");
+        assert!(track_gain_for(Some(30.0), true, -14.0, false) >= 0.12);
+        // Quiet track boost when enabled should lift a -18 LUFS track (+4 dB).
+        let boost = track_gain_for(Some(-4.0), true, -14.0, true);
+        assert!((boost - 10.0_f64.powf(4.0 / 20.0)).abs() < 0.01);
+        // Target loudness tuning to -18 LUFS reduces a 0 dB (-14 LUFS) track by -4 dB.
+        let lower_target = track_gain_for(Some(0.0), true, -18.0, false);
+        assert!((lower_target - 10.0_f64.powf(-4.0 / 20.0)).abs() < 0.01);
     }
 }

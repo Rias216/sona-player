@@ -14,7 +14,7 @@ use std::{
 };
 use url::Url;
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Taste {
     pub plays: HashMap<String, u32>,
@@ -46,23 +46,28 @@ pub struct MixDiscovery {
     pub genre_requests: HashSet<String>,
 }
 
-pub fn identity(name: &str) -> String {
+pub fn identity_into(name: &str, out: &mut String) {
+    out.clear();
     let mut words = name.split_whitespace();
     let Some(first) = words.next() else {
-        return String::new();
+        return;
     };
-    let mut normalized = String::with_capacity(name.len());
-    normalized.push_str(first);
+    out.push_str(first);
     for word in words {
-        normalized.push(' ');
-        normalized.push_str(word);
+        out.push(' ');
+        out.push_str(word);
     }
-    if normalized.is_ascii() {
-        normalized.make_ascii_lowercase();
-        normalized
+    if out.is_ascii() {
+        out.make_ascii_lowercase();
     } else {
-        normalized.to_lowercase()
+        *out = out.to_lowercase();
     }
+}
+
+pub fn identity(name: &str) -> String {
+    let mut normalized = String::with_capacity(name.len());
+    identity_into(name, &mut normalized);
+    normalized
 }
 
 fn primary(track: &Track) -> String {
@@ -484,6 +489,7 @@ pub struct TempoAnalysis {
     squares: f32,
     previous: f32,
     onsets: Vec<f32>,
+    scratch: Vec<f32>,
     complete: bool,
     attempts: u8,
 }
@@ -498,6 +504,7 @@ impl TempoAnalysis {
             squares: 0.,
             previous: 0.,
             onsets: Vec::with_capacity(2400),
+            scratch: Vec::with_capacity(2400),
             complete: false,
             attempts: 0,
         }
@@ -540,28 +547,40 @@ impl TempoAnalysis {
         estimate
     }
 
-    fn estimate(&self) -> Option<f32> {
-        let mean = self.onsets.iter().sum::<f32>() / self.onsets.len() as f32;
-        let onsets: Vec<_> = self
-            .onsets
-            .iter()
-            .map(|onset| (onset - mean).max(0.))
-            .collect();
-        let norm = onsets.iter().map(|onset| onset * onset).sum::<f32>();
+    fn estimate(&mut self) -> Option<f32> {
+        let len = self.onsets.len();
+        let mean = self.onsets.iter().sum::<f32>() / len as f32;
+        self.scratch.clear();
+        self.scratch.extend(self.onsets.iter().map(|&onset| (onset - mean).max(0.)));
+        let onsets = &self.scratch;
+        let norm: f32 = onsets.iter().map(|&onset| onset * onset).sum();
         if norm < 0.0001 {
             return None;
         }
+        let inv_norm = 1.0 / norm;
         let correlate = |lag: usize| {
-            onsets
-                .iter()
-                .zip(onsets.iter().skip(lag))
-                .map(|(a, b)| a * b)
-                .sum::<f32>()
-                / norm
+            let n = len - lag;
+            let a = &onsets[..n];
+            let b = &onsets[lag..lag + n];
+            let mut sum = 0.0f32;
+            for i in 0..n {
+                sum += a[i] * b[i];
+            }
+            sum * inv_norm
         };
-        let mut scores = [0.; 105];
+        let mut base = [0.0f32; 105];
         for lag in 29..=103 {
-            scores[lag] = correlate(lag) + correlate(lag * 2) * 0.44;
+            base[lag] = correlate(lag);
+        }
+        let mut scores = [0.0f32; 105];
+        for lag in 29..=103 {
+            let double = lag * 2;
+            let c2 = if double <= 103 {
+                base[double]
+            } else {
+                correlate(double)
+            };
+            scores[lag] = base[lag] + c2 * 0.44;
         }
         let best = (30..=102)
             .filter(|&lag| scores[lag] >= scores[lag - 1] && scores[lag] >= scores[lag + 1])
@@ -582,6 +601,9 @@ impl TempoAnalysis {
 impl Desk {
     pub fn ensure_daily_mixes(&mut self) {
         let day = current_day();
+        if self.daily_day == day {
+            return;
+        }
         let valid = self.library.data.daily.day == day
             && self
                 .library
@@ -600,6 +622,7 @@ impl Desk {
         if valid {
             self.mixes = self.library.data.daily.mixes.clone();
             self.stations = self.library.data.daily.stations.clone();
+            self.daily_day = day;
             return;
         }
         let mixes = recommend(
@@ -617,6 +640,7 @@ impl Desk {
         );
         self.mixes = mixes.clone();
         self.stations = stations.clone();
+        self.daily_day = day;
         self.edit(move |library| {
             library.daily = crate::library::DailySnapshot {
                 day,
@@ -1033,7 +1057,8 @@ pub fn build_endless_queue(
     playback_cycle: &[Track],
     starters: &[Track],
     featured: &[Track],
-    extra_tracks: &[Track],
+    mixes: &[Mix; 3],
+    stations: &[Vec<Track>; 3],
     current_id: Option<&str>,
     manual_queue: &[Track],
     limit: usize,
@@ -1097,7 +1122,8 @@ pub fn build_endless_queue(
         .liked
         .iter()
         .chain(&library.recent)
-        .chain(extra_tracks)
+        .chain(mixes.iter().flat_map(|mix| &mix.tracks))
+        .chain(stations.iter().flatten())
         .chain(featured)
         .chain(starters)
     {
@@ -1143,6 +1169,7 @@ pub fn build_endless_queue(
         artist: String,
         score: f32,
     }
+    let mut id_scratch = String::with_capacity(64);
     let mut candidates: Vec<_> = pool
         .into_iter()
         .filter(|item| {
@@ -1155,7 +1182,10 @@ pub fn build_endless_queue(
             let artist = primary(t);
             let artist_score = t
                 .credit_names()
-                .filter_map(|name| session.artist_scores.get(&identity(name)).copied())
+                .filter_map(|name| {
+                    identity_into(name, &mut id_scratch);
+                    session.artist_scores.get(id_scratch.as_str()).copied()
+                })
                 .sum::<f32>()
                 .clamp(-6., 9.);
             let genre_score = artist_genres_for(&artist, &library.taste)
@@ -1290,6 +1320,8 @@ mod tests {
 
         let pool = vec![skipped.clone(), far_bpm.clone(), match_bpm.clone()];
         let discovery = MixDiscovery::default();
+        let empty_mixes: [Mix; 3] = Default::default();
+        let empty_stations: [Vec<Track>; 3] = Default::default();
         let queue = build_endless_queue(
             &session,
             &library,
@@ -1297,7 +1329,8 @@ mod tests {
             &pool,
             &[],
             &[],
-            &[],
+            &empty_mixes,
+            &empty_stations,
             Some("seed_synth"),
             &[],
             10,

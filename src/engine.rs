@@ -1,4 +1,5 @@
 use crate::{
+    library::{EQ_FREQS, EqualizerPreferences},
     mp4::{
         FragmentSample, MoovInfo, SidxEntry, parse_box_header, parse_moof_and_mdat, parse_sidx,
         try_parse_moov,
@@ -33,7 +34,7 @@ use windows::{
             },
             KernelStreaming::WAVE_FORMAT_EXTENSIBLE,
             MediaFoundation::{
-                CMSAACDecMFT, IMFMediaType, IMFSample, IMFTransform,
+                CMSAACDecMFT, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform,
                 MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
                 MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
                 MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
@@ -63,6 +64,161 @@ use windows::{
 
 const WAVE_FORMAT_PCM: u16 = 1;
 const OUTPUT_KEEPALIVE: Duration = Duration::from_secs(1);
+const MAX_EQ_CHANNELS: usize = 8;
+
+#[derive(Clone, Copy, Debug)]
+struct BiquadCoeffs {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+}
+
+impl Default for BiquadCoeffs {
+    fn default() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+        }
+    }
+}
+
+impl BiquadCoeffs {
+    fn for_band(band: usize, gain_db: f32, sample_rate: f32) -> Self {
+        let gain_db = gain_db.clamp(-12.0, 12.0);
+        if gain_db.abs() < 0.01 || sample_rate <= 0.0 {
+            return Self::default();
+        }
+        let freq = EQ_FREQS[band].min(sample_rate * 0.45).max(10.0);
+        let a = 10.0_f32.powf(gain_db / 40.0);
+        let w0 = std::f32::consts::TAU * freq / sample_rate;
+        let (sin_w0, cos_w0) = w0.sin_cos();
+
+        if band == 0 {
+            let alpha = sin_w0 * std::f32::consts::FRAC_1_SQRT_2;
+            let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+            let a0 = (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
+            Self {
+                b0: (a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha)) / a0,
+                b1: (2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0)) / a0,
+                b2: (a * ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha)) / a0,
+                a1: (-2.0 * ((a - 1.0) + (a + 1.0) * cos_w0)) / a0,
+                a2: ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha) / a0,
+            }
+        } else if band == 5 {
+            let alpha = sin_w0 * std::f32::consts::FRAC_1_SQRT_2;
+            let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+            let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
+            Self {
+                b0: (a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha)) / a0,
+                b1: (-2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0)) / a0,
+                b2: (a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha)) / a0,
+                a1: (2.0 * ((a - 1.0) - (a + 1.0) * cos_w0)) / a0,
+                a2: ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha) / a0,
+            }
+        } else {
+            const Q: f32 = 1.0;
+            let alpha = sin_w0 / (2.0 * Q);
+            let a0 = 1.0 + alpha / a;
+            Self {
+                b0: (1.0 + alpha * a) / a0,
+                b1: (-2.0 * cos_w0) / a0,
+                b2: (1.0 - alpha * a) / a0,
+                a1: (-2.0 * cos_w0) / a0,
+                a2: (1.0 - alpha / a) / a0,
+            }
+        }
+    }
+
+    fn mag_sq_at(self, cos_w: f32, cos_2w: f32, sin_w: f32, sin_2w: f32) -> f32 {
+        let num_re = self.b0 + self.b1 * cos_w + self.b2 * cos_2w;
+        let num_im = -self.b1 * sin_w - self.b2 * sin_2w;
+        let den_re = 1.0 + self.a1 * cos_w + self.a2 * cos_2w;
+        let den_im = -self.a1 * sin_w - self.a2 * sin_2w;
+        let den = (den_re * den_re + den_im * den_im).max(1e-12);
+        (num_re * num_re + num_im * num_im) / den
+    }
+}
+
+/// Evaluates the combined equalizer frequency response (in dB) at `freq_hz`.
+pub fn eq_magnitude_db(eq: &EqualizerPreferences, freq_hz: f32, sample_rate: f32) -> f32 {
+    if !eq.enabled {
+        return 0.0;
+    }
+    let w = std::f32::consts::TAU * freq_hz.clamp(10.0, sample_rate * 0.49) / sample_rate;
+    let (sin_w, cos_w) = w.sin_cos();
+    let (sin_2w, cos_2w) = (2.0 * w).sin_cos();
+    let mut mag_sq = 1.0_f32;
+    for (band, &gain) in eq.bands.iter().enumerate() {
+        let coeffs = BiquadCoeffs::for_band(band, gain, sample_rate);
+        mag_sq *= coeffs.mag_sq_at(cos_w, cos_2w, sin_w, sin_2w);
+    }
+    10.0 * mag_sq.max(1e-12).log10() + eq.preamp_db.clamp(-12.0, 6.0)
+}
+
+#[derive(Default)]
+struct EqProcessor {
+    version: u64,
+    active: bool,
+    preamp: f32,
+    coeffs: [BiquadCoeffs; 6],
+    state: [[[f32; 2]; 6]; MAX_EQ_CHANNELS],
+}
+
+impl EqProcessor {
+    fn reset(&mut self) {
+        self.state = [[[0.0; 2]; 6]; MAX_EQ_CHANNELS];
+    }
+
+    fn update(&mut self, eq: &EqualizerPreferences, sample_rate: f32, version: u64) {
+        self.version = version;
+        let has_bands = eq.bands.iter().any(|&g| g.abs() >= 0.01);
+        let preamp_db = eq.preamp_db.clamp(-12.0, 6.0);
+        self.active = eq.enabled && (has_bands || preamp_db.abs() >= 0.01);
+        if !self.active {
+            self.preamp = 1.0;
+            self.coeffs = [BiquadCoeffs::default(); 6];
+            return;
+        }
+        for (band, &gain) in eq.bands.iter().enumerate() {
+            self.coeffs[band] = BiquadCoeffs::for_band(band, gain, sample_rate);
+        }
+        let max_boost = eq.bands.iter().copied().fold(0.0_f32, f32::max);
+        let auto_trim = if eq.auto_headroom {
+            max_boost * 0.75
+        } else {
+            0.0
+        };
+        self.preamp = 10.0_f32.powf((preamp_db - auto_trim) / 20.0);
+    }
+
+    #[inline]
+    fn process_sample(&mut self, channel: usize, sample: f32) -> f32 {
+        if !self.active || channel >= MAX_EQ_CHANNELS {
+            return sample;
+        }
+        let mut x = sample * self.preamp;
+        let ch_state = &mut self.state[channel];
+        for (band, coeffs) in self.coeffs.iter().enumerate() {
+            let z = &mut ch_state[band];
+            let y = coeffs.b0 * x + z[0];
+            z[0] = coeffs.b1 * x - coeffs.a1 * y + z[1];
+            z[1] = coeffs.b2 * x - coeffs.a2 * y;
+            x = y;
+        }
+        // Soft-knee limiter above 0.96 keeps boosted peaks clean instead of hard-clipping.
+        let ax = x.abs();
+        if ax > 0.96 {
+            let excess = ax - 0.96;
+            x = x.signum() * (0.96 + 0.04 * (excess / (0.04 + excess)));
+        }
+        x
+    }
+}
 
 #[derive(Clone)]
 pub enum EngineEvent {
@@ -138,6 +294,7 @@ struct WasapiSession {
     mix: MixFormat,
     started: bool,
     queued_generation: Option<u64>,
+    eq: EqProcessor,
 }
 
 unsafe impl Send for WasapiSession {}
@@ -216,6 +373,7 @@ impl WasapiSession {
                 mix,
                 started: false,
                 queued_generation: None,
+                eq: EqProcessor::default(),
             })
         }
     }
@@ -263,6 +421,9 @@ impl Drop for WasapiSession {
 
 pub struct AacDecoder {
     mft: IMFTransform,
+    in_sample: IMFSample,
+    in_buf: IMFMediaBuffer,
+    in_buf_cap: u32,
     out_sample: IMFSample,
     out_provides_samples: bool,
     out_buf_min_size: u32,
@@ -278,11 +439,18 @@ impl AacDecoder {
         ensure_mf()?;
         unsafe {
             let mft: IMFTransform = CoCreateInstance(&CMSAACDecMFT, None, CLSCTX_INPROC_SERVER)?;
+            let in_buf_cap = 4096u32;
+            let in_sample = MFCreateSample()?;
+            let in_buf = MFCreateMemoryBuffer(in_buf_cap)?;
+            in_sample.AddBuffer(&in_buf)?;
             let out_sample = MFCreateSample()?;
             let buf = MFCreateMemoryBuffer(65_536)?;
             out_sample.AddBuffer(&buf)?;
             Ok(Self {
                 mft,
+                in_sample,
+                in_buf,
+                in_buf_cap,
                 out_sample,
                 out_provides_samples: false,
                 out_buf_min_size: 65_536,
@@ -374,17 +542,23 @@ impl AacDecoder {
         if aac_bytes.is_empty() {
             return Ok(());
         }
+        let len = aac_bytes.len() as u32;
         unsafe {
-            let in_sample = MFCreateSample()?;
-            let in_buf = MFCreateMemoryBuffer(aac_bytes.len() as u32)?;
+            if len > self.in_buf_cap {
+                let new_cap = len.next_power_of_two().max(4096);
+                let new_buf = MFCreateMemoryBuffer(new_cap)?;
+                self.in_sample.RemoveAllBuffers()?;
+                self.in_sample.AddBuffer(&new_buf)?;
+                self.in_buf = new_buf;
+                self.in_buf_cap = new_cap;
+            }
             let mut ptr = std::ptr::null_mut();
-            in_buf.Lock(&mut ptr, None, None)?;
+            self.in_buf.Lock(&mut ptr, None, None)?;
             std::ptr::copy_nonoverlapping(aac_bytes.as_ptr(), ptr, aac_bytes.len());
-            in_buf.Unlock()?;
-            in_buf.SetCurrentLength(aac_bytes.len() as u32)?;
-            in_sample.AddBuffer(&in_buf)?;
+            self.in_buf.Unlock()?;
+            self.in_buf.SetCurrentLength(len)?;
 
-            self.mft.ProcessInput(0, &in_sample, 0)?;
+            self.mft.ProcessInput(0, &self.in_sample, 0)?;
             self.pull_outputs(out_pcm)?;
         }
         Ok(())
@@ -513,7 +687,8 @@ impl Resampler {
     }
 
     pub fn process(&mut self, src: &[f32], out: &mut Vec<f32>) {
-        let src_frames = src.len() / self.src_ch as usize;
+        let src_ch = self.src_ch as usize;
+        let src_frames = src.len() / src_ch;
         if src_frames == 0 {
             return;
         }
@@ -521,9 +696,19 @@ impl Resampler {
             out.extend_from_slice(src);
             return;
         }
+        let expected_out_frames =
+            ((src_frames as f64 * self.dst_rate as f64 / self.src_rate as f64).ceil() as usize) + 2;
+        out.reserve(expected_out_frames * self.dst_ch as usize);
         if self.src_rate == self.dst_rate {
-            for f in 0..src_frames {
-                Self::push_dst(out, self.dst_ch, Self::sample_stereo(src, self.src_ch, f));
+            if self.src_ch == 1 && self.dst_ch == 2 {
+                for &s in src {
+                    out.push(s);
+                    out.push(s);
+                }
+            } else {
+                for f in 0..src_frames {
+                    Self::push_dst(out, self.dst_ch, Self::sample_stereo(src, self.src_ch, f));
+                }
             }
             return;
         }
@@ -533,6 +718,29 @@ impl Resampler {
             self.prev = Self::sample_stereo(src, self.src_ch, 0);
             self.has_prev = true;
             self.phase = 0.0;
+        }
+
+        if self.src_ch == 2 && self.dst_ch == 2 {
+            let last_idx = src_frames - 1;
+            while self.phase < src_frames as f64 {
+                let idx = self.phase.floor() as isize;
+                let frac = (self.phase - idx as f64) as f32;
+                let a = if idx <= 0 {
+                    self.prev
+                } else {
+                    let base = ((idx as usize - 1).min(last_idx)) * 2;
+                    [src[base], src[base + 1]]
+                };
+                let b_base = ((idx.max(0) as usize).min(last_idx)) * 2;
+                let b = [src[b_base], src[b_base + 1]];
+                out.push(a[0] + (b[0] - a[0]) * frac);
+                out.push(a[1] + (b[1] - a[1]) * frac);
+                self.phase += step;
+            }
+            let tail = last_idx * 2;
+            self.prev = [src[tail], src[tail + 1]];
+            self.phase -= src_frames as f64;
+            return;
         }
 
         while self.phase < src_frames as f64 {
@@ -694,6 +902,50 @@ impl WavReader {
     }
 }
 
+pub struct StreamCache {
+    buf: Vec<u8>,
+    offset: u64,
+}
+
+impl StreamCache {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(64 * 1024),
+            offset: 0,
+        }
+    }
+
+    fn read_slice(
+        &mut self,
+        stream: &Arc<ActiveStream>,
+        pos: u64,
+        want: usize,
+        aborted: &AtomicBool,
+    ) -> Result<&[u8]> {
+        let end = self.offset + self.buf.len() as u64;
+        if pos >= self.offset && pos.saturating_add(want as u64) <= end {
+            let rel = (pos - self.offset) as usize;
+            return Ok(&self.buf[rel..rel + want]);
+        }
+        self.buf.clear();
+        self.offset = pos;
+        let fetch_target = want.max(64 * 1024);
+        while self.buf.len() < fetch_target {
+            let read_pos = pos + self.buf.len() as u64;
+            let n = stream.read_into(read_pos, fetch_target - self.buf.len(), aborted, &mut self.buf)?;
+            if n == 0 {
+                break;
+            }
+            if self.buf.len() >= want {
+                // Keep whatever contiguous chunk `read_into` delivered without forcing extra waits.
+                break;
+            }
+        }
+        let avail = self.buf.len().min(want);
+        Ok(&self.buf[..avail])
+    }
+}
+
 pub enum TrackDecoder {
     Wav {
         reader: WavReader,
@@ -710,7 +962,7 @@ pub enum TrackDecoder {
         file_cursor: u64,
         pending_samples: VecDeque<FragmentSample>,
         raw_pcm: Vec<f32>,
-        bytes: Vec<u8>,
+        cache: StreamCache,
         priming_remaining: u32,
         skip_until_secs: Option<f64>,
         aborted: Arc<AtomicBool>,
@@ -825,7 +1077,7 @@ impl TrackDecoder {
             file_cursor: box_cursor,
             pending_samples: VecDeque::new(),
             raw_pcm: Vec::with_capacity(4096),
-            bytes,
+            cache: StreamCache::new(),
             skip_until_secs: None,
             aborted,
         })
@@ -899,7 +1151,7 @@ impl TrackDecoder {
                 file_cursor,
                 pending_samples,
                 raw_pcm,
-                bytes,
+                cache,
                 priming_remaining,
                 skip_until_secs,
                 aborted,
@@ -908,18 +1160,17 @@ impl TrackDecoder {
                 raw_pcm.clear();
                 loop {
                     while let Some(sample) = pending_samples.pop_front() {
-                        read_at_least(
+                        let sample_bytes = cache.read_slice(
                             stream,
                             sample.file_offset,
                             sample.size as usize,
                             aborted,
-                            bytes,
                         )?;
-                        if bytes.is_empty() {
+                        if sample_bytes.is_empty() {
                             break;
                         }
                         let sample_pts_secs = sample.pts_ticks as f64 / moov.timescale as f64;
-                        aac.decode_frame(bytes, raw_pcm)?;
+                        aac.decode_frame(sample_bytes, raw_pcm)?;
                         if !raw_pcm.is_empty() {
                             if let Some(target) = *skip_until_secs
                                 && sample_pts_secs + 0.03 < target
@@ -955,8 +1206,9 @@ impl TrackDecoder {
                             }
                             return Ok(false);
                         }
-                        read_at_least(stream, *file_cursor, 16, aborted, bytes)?;
-                        let Some((hdr, sz)) = parse_box_header(bytes) else {
+                        let box_start = *file_cursor;
+                        let hdr_bytes = cache.read_slice(stream, box_start, 16, aborted)?;
+                        let Some((hdr, sz)) = parse_box_header(hdr_bytes) else {
                             let _ = aac.drain(raw_pcm);
                             if !raw_pcm.is_empty() {
                                 resampler.process(raw_pcm, out_mix_pcm);
@@ -964,20 +1216,24 @@ impl TrackDecoder {
                             }
                             return Ok(false);
                         };
-                        let box_start = *file_cursor;
+                        let is_moof = &hdr_bytes[4..8] == b"moof";
                         let box_end = box_start + sz as u64;
-                        if &bytes[4..8] == b"moof" {
-                            read_at_least(stream, box_start, sz, aborted, bytes)?;
-                            let moof_info = parse_moof_and_mdat(
-                                bytes.get(hdr..).context("Incomplete MP4 moof")?,
-                                box_start,
-                                box_end,
-                                moov.default_sample_duration,
-                                moov.default_sample_size,
-                            )?;
-                            read_at_least(stream, box_end, 16, aborted, bytes)?;
-                            *file_cursor = match parse_box_header(bytes) {
-                                Some((_, size)) if &bytes[4..8] == b"mdat" => box_end + size as u64,
+                        if is_moof {
+                            let moof_info = {
+                                let moof_bytes = cache.read_slice(stream, box_start, sz, aborted)?;
+                                parse_moof_and_mdat(
+                                    moof_bytes.get(hdr..).context("Incomplete MP4 moof")?,
+                                    box_start,
+                                    box_end,
+                                    moov.default_sample_duration,
+                                    moov.default_sample_size,
+                                )?
+                            };
+                            let mdat_hdr = cache.read_slice(stream, box_end, 16, aborted)?;
+                            *file_cursor = match parse_box_header(mdat_hdr) {
+                                Some((_, size)) if &mdat_hdr[4..8] == b"mdat" => {
+                                    box_end + size as u64
+                                }
                                 _ => box_end,
                             };
                             pending_samples.extend(moof_info.samples);
@@ -1014,6 +1270,7 @@ pub struct PreparedAudio {
     pub title: Option<String>,
     pub artist: Option<String>,
     pub duration: f64,
+    pub loudness_db: Option<f32>,
     pub lead_pcm: Vec<f32>,
     pub start_secs: f64,
     pub decoder: TrackDecoder,
@@ -1055,6 +1312,7 @@ impl PreparedAudio {
             title: None,
             artist: None,
             duration,
+            loudness_db: None,
             lead_pcm,
             start_secs: actual_start,
             decoder,
@@ -1100,6 +1358,7 @@ impl PreparedAudio {
             title,
             artist,
             duration,
+            loudness_db: None,
             lead_pcm,
             start_secs: actual_start,
             decoder,
@@ -1127,6 +1386,31 @@ struct RingState {
     keep_output_until: Option<Instant>,
     quit: bool,
     level: Arc<AtomicU32>,
+    eq: EqualizerPreferences,
+    eq_version: u64,
+}
+
+enum DecodeJob {
+    Prepared {
+        decoder: TrackDecoder,
+        generation: u64,
+        abort: Arc<AtomicBool>,
+    },
+    ColdMp4 {
+        stream: Arc<ActiveStream>,
+        warm_aac: Option<AacDecoder>,
+        generation: u64,
+        start_secs: f64,
+        meta_duration: Option<f64>,
+        abort: Arc<AtomicBool>,
+    },
+    ColdWav {
+        path: PathBuf,
+        generation: u64,
+        start_secs: f64,
+        abort: Arc<AtomicBool>,
+    },
+    Quit,
 }
 
 pub struct AudioEngine {
@@ -1137,6 +1421,8 @@ pub struct AudioEngine {
     active_gen: Arc<AtomicU64>,
     feeder_abort: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     feeder_stream: Arc<Mutex<Option<Arc<ActiveStream>>>>,
+    decode_tx: Sender<DecodeJob>,
+    decode_handle: Option<JoinHandle<()>>,
     render_handle: Option<JoinHandle<()>>,
     level: Arc<AtomicU32>,
 }
@@ -1170,6 +1456,8 @@ impl AudioEngine {
                 keep_output_until: None,
                 quit: false,
                 level: level.clone(),
+                eq: EqualizerPreferences::default(),
+                eq_version: 0,
             }),
             Condvar::new(),
         ));
@@ -1276,6 +1564,161 @@ impl AudioEngine {
                 }
             })?;
 
+        let (decode_tx, decode_rx) = std::sync::mpsc::channel::<DecodeJob>();
+        let decode_sh = Arc::clone(&shared);
+        let decode_reply = tx.clone();
+        let decode_gen = Arc::clone(&active_gen);
+        let decode_handle = thread::Builder::new()
+            .name("sona-decode".into())
+            .spawn(move || {
+                ensure_com_mta();
+                while let Ok(job) = decode_rx.recv() {
+                    match job {
+                        DecodeJob::Quit => break,
+                        DecodeJob::Prepared {
+                            decoder,
+                            generation,
+                            abort,
+                        } => {
+                            run_feeder_loop(
+                                decoder,
+                                generation,
+                                abort,
+                                Arc::clone(&decode_sh),
+                                decode_reply.clone(),
+                                Arc::clone(&decode_gen),
+                                mix,
+                            );
+                        }
+                        DecodeJob::ColdMp4 {
+                            stream,
+                            warm_aac,
+                            generation,
+                            start_secs,
+                            meta_duration,
+                            abort,
+                        } => {
+                            if abort.load(Ordering::Relaxed)
+                                || decode_gen.load(Ordering::Acquire) != generation
+                            {
+                                continue;
+                            }
+                            let mut decoder =
+                                match TrackDecoder::open_mp4(stream, warm_aac, mix, Arc::clone(&abort)) {
+                                    Ok(d) => d,
+                                    Err(e) => {
+                                        if !abort.load(Ordering::Relaxed)
+                                            && decode_gen.load(Ordering::Acquire) == generation
+                                        {
+                                            let _ = decode_reply.send(Message::Engine(
+                                                generation,
+                                                EngineEvent::Failed(format!("{e:#}")),
+                                            ));
+                                        }
+                                        continue;
+                                    }
+                                };
+                            if start_secs > 0.0
+                                && let Ok(actual) = decoder.seek(start_secs)
+                            {
+                                let mut g = decode_sh.0.lock().unwrap();
+                                if g.generation == generation {
+                                    g.seek_base_secs = actual;
+                                }
+                            }
+                            let dur = if decoder.duration() > 0.0 {
+                                Some(decoder.duration())
+                            } else {
+                                meta_duration
+                            };
+                            if let Some(d) = dur {
+                                let mut g = decode_sh.0.lock().unwrap();
+                                if g.generation == generation {
+                                    g.duration_secs = d;
+                                }
+                            }
+                            if !abort.load(Ordering::Relaxed)
+                                && decode_gen.load(Ordering::Acquire) == generation
+                            {
+                                let _ = decode_reply.send(Message::Engine(
+                                    generation,
+                                    EngineEvent::Opened { duration: dur },
+                                ));
+                            }
+                            run_feeder_loop(
+                                decoder,
+                                generation,
+                                abort,
+                                Arc::clone(&decode_sh),
+                                decode_reply.clone(),
+                                Arc::clone(&decode_gen),
+                                mix,
+                            );
+                        }
+                        DecodeJob::ColdWav {
+                            path,
+                            generation,
+                            start_secs,
+                            abort,
+                        } => {
+                            if abort.load(Ordering::Relaxed)
+                                || decode_gen.load(Ordering::Acquire) != generation
+                            {
+                                continue;
+                            }
+                            let mut decoder = match TrackDecoder::open_wav(&path, mix) {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    if !abort.load(Ordering::Relaxed)
+                                        && decode_gen.load(Ordering::Acquire) == generation
+                                    {
+                                        let _ = decode_reply.send(Message::Engine(
+                                            generation,
+                                            EngineEvent::Failed(format!("{e:#}")),
+                                        ));
+                                    }
+                                    continue;
+                                }
+                            };
+                            if start_secs > 0.0
+                                && let Ok(actual) = decoder.seek(start_secs)
+                            {
+                                let mut g = decode_sh.0.lock().unwrap();
+                                if g.generation == generation {
+                                    g.seek_base_secs = actual;
+                                }
+                            }
+                            let dur = decoder.duration();
+                            {
+                                let mut g = decode_sh.0.lock().unwrap();
+                                if g.generation == generation {
+                                    g.duration_secs = dur;
+                                }
+                            }
+                            if !abort.load(Ordering::Relaxed)
+                                && decode_gen.load(Ordering::Acquire) == generation
+                            {
+                                let _ = decode_reply.send(Message::Engine(
+                                    generation,
+                                    EngineEvent::Opened {
+                                        duration: (dur > 0.0).then_some(dur),
+                                    },
+                                ));
+                            }
+                            run_feeder_loop(
+                                decoder,
+                                generation,
+                                abort,
+                                Arc::clone(&decode_sh),
+                                decode_reply.clone(),
+                                Arc::clone(&decode_gen),
+                                mix,
+                            );
+                        }
+                    }
+                }
+            })?;
+
         Ok(Self {
             mix,
             warm_aac: Mutex::new(warm_aac),
@@ -1284,6 +1727,8 @@ impl AudioEngine {
             active_gen,
             feeder_abort: Arc::new(Mutex::new(None)),
             feeder_stream: Arc::new(Mutex::new(None)),
+            decode_tx,
+            decode_handle: Some(decode_handle),
             render_handle: Some(render_handle),
             level,
         })
@@ -1349,7 +1794,13 @@ impl AudioEngine {
 
     pub fn set_volume(&self, v: f64) {
         let mut g = self.shared.0.lock().unwrap();
-        g.volume = v.clamp(0.0, 1.0) as f32;
+        g.volume = v.clamp(0.0, 2.0) as f32;
+    }
+
+    pub fn set_equalizer(&self, eq: EqualizerPreferences) {
+        let mut g = self.shared.0.lock().unwrap();
+        g.eq = eq;
+        g.eq_version = g.eq_version.wrapping_add(1);
     }
 
     pub fn pause(&self) {
@@ -1413,7 +1864,7 @@ impl AudioEngine {
             g.generation = generation;
             let old_pcm = std::mem::replace(&mut g.pcm, VecDeque::from(prepared.lead_pcm));
             g.playing = autoplay;
-            g.volume = volume.clamp(0.0, 1.0) as f32;
+            g.volume = volume.clamp(0.0, 2.0) as f32;
             g.seek_base_secs = prepared.start_secs;
             g.rendered_frames = 0;
             g.duration_secs = prepared.duration;
@@ -1435,7 +1886,11 @@ impl AudioEngine {
             },
         ));
 
-        self.spawn_feeder(prepared.decoder, generation, abort);
+        let _ = self.decode_tx.send(DecodeJob::Prepared {
+            decoder: prepared.decoder,
+            generation,
+            abort,
+        });
     }
 
     /// Cold-start streaming directly from `ActiveStream` or WAV path, pushing the very first
@@ -1459,7 +1914,7 @@ impl AudioEngine {
             g.generation = generation;
             g.pcm.clear();
             g.playing = true;
-            g.volume = volume.clamp(0.0, 1.0) as f32;
+            g.volume = volume.clamp(0.0, 2.0) as f32;
             g.seek_base_secs = start_secs.max(0.0);
             g.rendered_frames = 0;
             g.duration_secs = meta_duration.unwrap_or(0.0);
@@ -1473,58 +1928,14 @@ impl AudioEngine {
         }
 
         let warm_aac = self.take_warm_aac();
-        let mix = self.mix;
-        let sh = Arc::clone(&self.shared);
-        let tx = self.tx.clone();
-        let active_gen = Arc::clone(&self.active_gen);
-        let _ = thread::Builder::new()
-            .name("sona-decode".into())
-            .spawn(move || {
-                ensure_com_mta();
-                let mut decoder =
-                    match TrackDecoder::open_mp4(stream, warm_aac, mix, Arc::clone(&abort)) {
-                        Ok(d) => d,
-                        Err(e) => {
-                            if !abort.load(Ordering::Relaxed)
-                                && active_gen.load(Ordering::Acquire) == generation
-                            {
-                                let _ = tx.send(Message::Engine(
-                                    generation,
-                                    EngineEvent::Failed(format!("{e:#}")),
-                                ));
-                            }
-                            return;
-                        }
-                    };
-                if start_secs > 0.0
-                    && let Ok(actual) = decoder.seek(start_secs)
-                {
-                    let mut g = sh.0.lock().unwrap();
-                    if g.generation == generation {
-                        g.seek_base_secs = actual;
-                    }
-                }
-                let dur = if decoder.duration() > 0.0 {
-                    Some(decoder.duration())
-                } else {
-                    meta_duration
-                };
-                if let Some(d) = dur {
-                    let mut g = sh.0.lock().unwrap();
-                    if g.generation == generation {
-                        g.duration_secs = d;
-                    }
-                }
-                if !abort.load(Ordering::Relaxed)
-                    && active_gen.load(Ordering::Acquire) == generation
-                {
-                    let _ = tx.send(Message::Engine(
-                        generation,
-                        EngineEvent::Opened { duration: dur },
-                    ));
-                }
-                run_feeder_loop(decoder, generation, abort, sh, tx, active_gen, mix);
-            });
+        let _ = self.decode_tx.send(DecodeJob::ColdMp4 {
+            stream,
+            warm_aac,
+            generation,
+            start_secs,
+            meta_duration,
+            abort,
+        });
     }
 
     pub fn start_cold_wav(&self, path: PathBuf, generation: u64, volume: f64, start_secs: f64) {
@@ -1538,7 +1949,7 @@ impl AudioEngine {
             g.generation = generation;
             g.pcm.clear();
             g.playing = true;
-            g.volume = volume.clamp(0.0, 1.0) as f32;
+            g.volume = volume.clamp(0.0, 2.0) as f32;
             g.seek_base_secs = start_secs.max(0.0);
             g.rendered_frames = 0;
             g.duration_secs = 0.0;
@@ -1551,68 +1962,12 @@ impl AudioEngine {
             self.shared.1.notify_all();
         }
 
-        let mix = self.mix;
-        let sh = Arc::clone(&self.shared);
-        let tx = self.tx.clone();
-        let active_gen = Arc::clone(&self.active_gen);
-        let _ = thread::Builder::new()
-            .name("sona-decode".into())
-            .spawn(move || {
-                ensure_com_mta();
-                let mut decoder = match TrackDecoder::open_wav(&path, mix) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        if !abort.load(Ordering::Relaxed)
-                            && active_gen.load(Ordering::Acquire) == generation
-                        {
-                            let _ = tx.send(Message::Engine(
-                                generation,
-                                EngineEvent::Failed(format!("{e:#}")),
-                            ));
-                        }
-                        return;
-                    }
-                };
-                if start_secs > 0.0
-                    && let Ok(actual) = decoder.seek(start_secs)
-                {
-                    let mut g = sh.0.lock().unwrap();
-                    if g.generation == generation {
-                        g.seek_base_secs = actual;
-                    }
-                }
-                let dur = decoder.duration();
-                {
-                    let mut g = sh.0.lock().unwrap();
-                    if g.generation == generation {
-                        g.duration_secs = dur;
-                    }
-                }
-                if !abort.load(Ordering::Relaxed)
-                    && active_gen.load(Ordering::Acquire) == generation
-                {
-                    let _ = tx.send(Message::Engine(
-                        generation,
-                        EngineEvent::Opened {
-                            duration: (dur > 0.0).then_some(dur),
-                        },
-                    ));
-                }
-                run_feeder_loop(decoder, generation, abort, sh, tx, active_gen, mix);
-            });
-    }
-
-    fn spawn_feeder(&self, decoder: TrackDecoder, generation: u64, abort: Arc<AtomicBool>) {
-        let sh = Arc::clone(&self.shared);
-        let tx = self.tx.clone();
-        let active_gen = Arc::clone(&self.active_gen);
-        let mix = self.mix;
-        let _ = thread::Builder::new()
-            .name("sona-decode".into())
-            .spawn(move || {
-                ensure_com_mta();
-                run_feeder_loop(decoder, generation, abort, sh, tx, active_gen, mix);
-            });
+        let _ = self.decode_tx.send(DecodeJob::ColdWav {
+            path,
+            generation,
+            start_secs,
+            abort,
+        });
     }
 }
 
@@ -1623,6 +1978,10 @@ impl Drop for AudioEngine {
             let mut g = self.shared.0.lock().unwrap();
             g.quit = true;
             self.shared.1.notify_all();
+        }
+        let _ = self.decode_tx.send(DecodeJob::Quit);
+        if let Some(h) = self.decode_handle.take() {
+            let _ = h.join();
         }
         if let Some(h) = self.render_handle.take() {
             let _ = h.join();
@@ -1639,10 +1998,12 @@ fn run_feeder_loop(
     active_gen: Arc<AtomicU64>,
     mix: MixFormat,
 ) {
+    const BATCH_FLOATS: usize = 8192;
     let high_water_floats = (mix.sample_rate as usize * 3 / 2) * mix.channels as usize;
-    let mut tmp = Vec::with_capacity(8192);
+    let mut tmp = Vec::with_capacity(BATCH_FLOATS + 4096);
     let mut tempo = crate::mixes::TempoAnalysis::new(mix.sample_rate, mix.channels);
     let mut refilling = true;
+    let mut need_immediate = true;
     'feed: loop {
         if abort.load(Ordering::Relaxed) || active_gen.load(Ordering::Acquire) != generation {
             break;
@@ -1656,6 +2017,7 @@ fn run_feeder_loop(
                 }
                 if let Some(target) = g.seek_request.take() {
                     refilling = true;
+                    need_immediate = true;
                     break Some(target);
                 }
                 if !g.eof
@@ -1663,6 +2025,9 @@ fn run_feeder_loop(
                         || (refilling && g.pcm.len() < high_water_floats))
                 {
                     refilling = true;
+                    if g.pcm.is_empty() {
+                        need_immediate = true;
+                    }
                     break None;
                 }
                 refilling = false;
@@ -1681,6 +2046,7 @@ fn run_feeder_loop(
                         g.eof = false;
                         g.ended_notified = false;
                     }
+                    drop(g);
                     let _ = tx.send(Message::Engine(generation, EngineEvent::Seeked(actual)));
                 }
                 Err(e) => {
@@ -1694,42 +2060,66 @@ fn run_feeder_loop(
         }
 
         tmp.clear();
-        match decoder.decode_next(&mut tmp) {
-            Ok(true) => {
-                if let Some(bpm) = tempo.observe(&tmp) {
-                    let _ = tx.send(Message::Engine(generation, EngineEvent::Tempo(bpm)));
-                }
-                let mut g = sh.0.lock().unwrap();
-                if g.generation != generation {
-                    break;
-                }
-                // Drop stale samples if a seek arrived while decode_next was running.
-                if g.seek_request.is_none() {
-                    let needs_audio = g.playing && g.pcm.is_empty();
-                    g.pcm.extend(tmp.iter().copied());
-                    g.seeking = false;
-                    if needs_audio && !g.pcm.is_empty() {
-                        sh.1.notify_all();
+        let target_batch = if need_immediate { 1 } else { BATCH_FLOATS };
+        let mut hit_eof = false;
+        let mut decode_err = None;
+        loop {
+            if abort.load(Ordering::Relaxed) || active_gen.load(Ordering::Acquire) != generation {
+                break 'feed;
+            }
+            match decoder.decode_next(&mut tmp) {
+                Ok(true) => {
+                    if tmp.len() >= target_batch {
+                        break;
                     }
                 }
+                Ok(false) => {
+                    hit_eof = true;
+                    break;
+                }
+                Err(e) => {
+                    decode_err = Some(e);
+                    break;
+                }
             }
-            Ok(false) => {
-                let mut g = sh.0.lock().unwrap();
-                if g.generation == generation && g.seek_request.is_none() {
+        }
+        if let Some(e) = decode_err {
+            if !abort.load(Ordering::Relaxed)
+                && active_gen.load(Ordering::Acquire) == generation
+            {
+                let _ = tx.send(Message::Engine(
+                    generation,
+                    EngineEvent::Failed(format!("{e:#}")),
+                ));
+            }
+            break;
+        }
+        if !tmp.is_empty() {
+            need_immediate = false;
+            if let Some(bpm) = tempo.observe(&tmp) {
+                let _ = tx.send(Message::Engine(generation, EngineEvent::Tempo(bpm)));
+            }
+            let mut g = sh.0.lock().unwrap();
+            if g.generation != generation {
+                break;
+            }
+            // Drop stale samples if a seek arrived while decode_next was running.
+            if g.seek_request.is_none() {
+                let needs_audio = g.playing && g.pcm.is_empty();
+                g.pcm.extend(tmp.iter().copied());
+                g.seeking = false;
+                if hit_eof {
                     g.eof = true;
+                }
+                if (needs_audio && !g.pcm.is_empty()) || hit_eof {
                     sh.1.notify_all();
                 }
             }
-            Err(e) => {
-                if !abort.load(Ordering::Relaxed)
-                    && active_gen.load(Ordering::Acquire) == generation
-                {
-                    let _ = tx.send(Message::Engine(
-                        generation,
-                        EngineEvent::Failed(format!("{e:#}")),
-                    ));
-                }
-                break;
+        } else if hit_eof {
+            let mut g = sh.0.lock().unwrap();
+            if g.generation == generation && g.seek_request.is_none() {
+                g.eof = true;
+                sh.1.notify_all();
             }
         }
     }
@@ -1747,92 +2137,143 @@ fn fill_wasapi_buffer(
     }
 
     let ch = sess.mix.channels as usize;
-    let mut g = sh.0.lock().unwrap();
-    if !g.playing {
-        g.level.store(0, Ordering::Relaxed);
-        if g.keep_output_until
-            .is_some_and(|until| Instant::now() < until)
-        {
-            sess.queue_silence(avail_frames);
+    let mut notify_event: Option<(u64, EngineEvent)> = None;
+    {
+        let mut g = sh.0.lock().unwrap();
+        if !g.playing {
+            g.level.store(0, Ordering::Relaxed);
+            if g.keep_output_until
+                .is_some_and(|until| Instant::now() < until)
+            {
+                sess.queue_silence(avail_frames);
+            }
+            return;
         }
-        return;
-    }
 
-    let generation = g.generation;
-    let avail_pcm_frames = g.pcm.len() / ch;
-    let take_frames = avail_frames.min(avail_pcm_frames as u32);
-    let vol = g.volume;
+        let generation = g.generation;
+        let avail_pcm_frames = g.pcm.len() / ch;
+        let take_frames = avail_frames.min(avail_pcm_frames as u32);
+        let vol = g.volume;
+        if sess.queued_generation != Some(generation) || g.seeking {
+            sess.eq.reset();
+        }
+        if sess.eq.version != g.eq_version {
+            sess.eq
+                .update(&g.eq, sess.mix.sample_rate as f32, g.eq_version);
+        }
 
-    if take_frames > 0 {
-        let energy_samples = g
-            .pcm
-            .iter()
-            .take(take_frames as usize * ch)
-            .step_by(ch.saturating_mul(8).max(1));
-        let mut energy = 0.;
-        let mut count = 0;
-        for sample in energy_samples {
-            energy += sample * sample;
-            count += 1;
-        }
-        if count > 0 {
-            let measured = ((energy / count as f32).sqrt() * 2.5).clamp(0., 1.);
-            let previous = f32::from_bits(g.level.load(Ordering::Relaxed));
-            g.level.store(
-                (measured * 0.55 + previous * 0.45).to_bits(),
-                Ordering::Relaxed,
-            );
-        }
-        let take_floats = take_frames as usize * ch;
-        unsafe {
-            if let Ok(ptr) = sess.render.GetBuffer(take_frames) {
-                let (first, second) = g.pcm.as_slices();
-                let first = &first[..first.len().min(take_floats)];
-                let second = &second[..take_floats - first.len()];
-                if sess.mix.is_float && sess.mix.bits_per_sample == 32 {
-                    let dst = std::slice::from_raw_parts_mut(ptr as *mut f32, take_floats);
-                    if vol == 1. {
-                        let (head, tail) = dst.split_at_mut(first.len());
-                        head.copy_from_slice(first);
-                        tail.copy_from_slice(second);
-                    } else {
-                        for (dst, sample) in dst.iter_mut().zip(first.iter().chain(second)) {
-                            *dst = sample * vol;
-                        }
+        if take_frames > 0 {
+            let take_floats = take_frames as usize * ch;
+            let step = ch.saturating_mul(8).max(1);
+            let (first, second) = g.pcm.as_slices();
+            let first = &first[..first.len().min(take_floats)];
+            let second = &second[..take_floats - first.len()];
+
+            let mut energy = 0.0f32;
+            let mut count = 0usize;
+            for &sample in first.iter().step_by(step) {
+                energy += sample * sample;
+                count += 1;
+            }
+            if !second.is_empty() {
+                let skip = (step - (first.len() % step)) % step;
+                if skip < second.len() {
+                    for &sample in second[skip..].iter().step_by(step) {
+                        energy += sample * sample;
+                        count += 1;
                     }
-                } else if sess.mix.bits_per_sample == 16 {
-                    let dst = std::slice::from_raw_parts_mut(ptr as *mut i16, take_floats);
-                    for (dst, sample) in dst.iter_mut().zip(first.iter().chain(second)) {
-                        let sample = (sample * vol).clamp(-1.0, 1.0);
-                        *dst = (sample * 32767.0) as i16;
-                    }
-                }
-                let before = g.pcm.len();
-                g.pcm.drain(..take_floats);
-                let _ = sess.render.ReleaseBuffer(take_frames, 0);
-                sess.queued_generation = Some(generation);
-                g.rendered_frames += take_frames as u64;
-                if !g.started_notified {
-                    g.started_notified = true;
-                    let _ = tx.send(Message::Engine(generation, EngineEvent::Playing));
-                }
-                if before > g.refill_at && g.pcm.len() <= g.refill_at {
-                    sh.1.notify_all();
                 }
             }
+            if count > 0 {
+                let measured = ((energy / count as f32).sqrt() * 2.5).clamp(0., 1.);
+                let previous = f32::from_bits(g.level.load(Ordering::Relaxed));
+                g.level.store(
+                    (measured * 0.55 + previous * 0.45).to_bits(),
+                    Ordering::Relaxed,
+                );
+            }
+            unsafe {
+                if let Ok(ptr) = sess.render.GetBuffer(take_frames) {
+                    if sess.mix.is_float && sess.mix.bits_per_sample == 32 {
+                        let dst = std::slice::from_raw_parts_mut(ptr as *mut f32, take_floats);
+                        if sess.eq.active {
+                            let eq = &mut sess.eq;
+                            for (i, (d, &s)) in
+                                dst.iter_mut().zip(first.iter().chain(second)).enumerate()
+                            {
+                                let processed = eq.process_sample(i % ch, s) * vol;
+                                *d = if vol > 1.0 {
+                                    processed.clamp(-1.0, 1.0)
+                                } else {
+                                    processed
+                                };
+                            }
+                        } else if vol == 1. {
+                            let (head, tail) = dst.split_at_mut(first.len());
+                            head.copy_from_slice(first);
+                            tail.copy_from_slice(second);
+                        } else if vol > 1. {
+                            let (head, tail) = dst.split_at_mut(first.len());
+                            for (d, &s) in head.iter_mut().zip(first) {
+                                *d = (s * vol).clamp(-1.0, 1.0);
+                            }
+                            for (d, &s) in tail.iter_mut().zip(second) {
+                                *d = (s * vol).clamp(-1.0, 1.0);
+                            }
+                        } else {
+                            let (head, tail) = dst.split_at_mut(first.len());
+                            for (d, &s) in head.iter_mut().zip(first) {
+                                *d = s * vol;
+                            }
+                            for (d, &s) in tail.iter_mut().zip(second) {
+                                *d = s * vol;
+                            }
+                        }
+                    } else if sess.mix.bits_per_sample == 16 {
+                        let dst = std::slice::from_raw_parts_mut(ptr as *mut i16, take_floats);
+                        let eq = &mut sess.eq;
+                        for (i, (dst, &sample)) in
+                            dst.iter_mut().zip(first.iter().chain(second)).enumerate()
+                        {
+                            let s = if eq.active {
+                                eq.process_sample(i % ch, sample)
+                            } else {
+                                sample
+                            };
+                            let sample = (s * vol).clamp(-1.0, 1.0);
+                            *dst = (sample * 32767.0) as i16;
+                        }
+                    }
+                    let before = g.pcm.len();
+                    g.pcm.drain(..take_floats);
+                    let _ = sess.render.ReleaseBuffer(take_frames, 0);
+                    sess.queued_generation = Some(generation);
+                    g.rendered_frames += take_frames as u64;
+                    if !g.started_notified {
+                        g.started_notified = true;
+                        notify_event = Some((generation, EngineEvent::Playing));
+                    }
+                    if before > g.refill_at && g.pcm.len() <= g.refill_at {
+                        sh.1.notify_all();
+                    }
+                }
+            }
+        } else if g.eof && padding == 0 && !g.ended_notified {
+            g.ended_notified = true;
+            g.playing = false;
+            g.keep_output_until = Some(Instant::now() + OUTPUT_KEEPALIVE);
+            notify_event = Some((generation, EngineEvent::Ended));
+        } else if !g.eof {
+            g.level.store(0, Ordering::Relaxed);
+            if g.started_notified && !g.seeking {
+                g.started_notified = false;
+                notify_event = Some((generation, EngineEvent::Buffering));
+            }
+            sess.queue_silence(avail_frames);
         }
-    } else if g.eof && padding == 0 && !g.ended_notified {
-        g.ended_notified = true;
-        g.playing = false;
-        g.keep_output_until = Some(Instant::now() + OUTPUT_KEEPALIVE);
-        let _ = tx.send(Message::Engine(generation, EngineEvent::Ended));
-    } else if !g.eof {
-        g.level.store(0, Ordering::Relaxed);
-        if g.started_notified && !g.seeking {
-            g.started_notified = false;
-            let _ = tx.send(Message::Engine(generation, EngineEvent::Buffering));
-        }
-        sess.queue_silence(avail_frames);
+    }
+    if let Some((generation, event)) = notify_event {
+        let _ = tx.send(Message::Engine(generation, event));
     }
 }
 
@@ -1871,5 +2312,37 @@ mod tests {
         r.process(&input, &mut out);
         // 160 frames at 16k -> ~480 stereo frames -> ~960 floats
         assert!(out.len() >= 950 && out.len() <= 970, "got {}", out.len());
+    }
+
+    #[test]
+    fn equalizer_biquad_boosts_and_attenuates_target_band() {
+        let eq = EqualizerPreferences {
+            enabled: true,
+            preset: crate::library::EqPreset::BassBoost,
+            bands: [6.0, 0.0, 0.0, 0.0, 0.0, -6.0],
+            preamp_db: 0.0,
+            auto_headroom: false,
+        };
+        let sub = eq_magnitude_db(&eq, 25.0, 48_000.0);
+        let low = eq_magnitude_db(&eq, 60.0, 48_000.0);
+        let mid = eq_magnitude_db(&eq, 1000.0, 48_000.0);
+        let high = eq_magnitude_db(&eq, 15_000.0, 48_000.0);
+        assert!(sub > 5.0, "25Hz low-shelf boost should be near +6dB, got {sub}");
+        assert!(low > 2.5, "60Hz shelf corner should be ~+3dB, got {low}");
+        assert!(mid.abs() < 1.0, "1kHz should remain near 0 dB, got {mid}");
+        assert!(high < -2.5, "15kHz high-shelf cut should be ~-3dB, got {high}");
+
+        let mut proc = EqProcessor::default();
+        proc.update(&eq, 48_000.0, 1);
+        assert!(proc.active);
+        let mut max_out = 0.0_f32;
+        for i in 0..4800 {
+            let x = 0.2 * (std::f32::consts::TAU * 30.0 * i as f32 / 48_000.0).sin();
+            let y = proc.process_sample(0, x);
+            if i > 2400 {
+                max_out = max_out.max(y.abs());
+            }
+        }
+        assert!(max_out > 0.34 && max_out <= 1.0, "max_out={max_out}");
     }
 }

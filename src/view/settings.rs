@@ -1,5 +1,7 @@
 use super::*;
-use crate::library::{SidebarItem, SidebarPreferences};
+use crate::library::{
+    EQ_FREQS, EQ_LABELS, EqPreset, EqualizerPreferences, SidebarItem, SidebarPreferences,
+};
 
 const RAIL_WIDTH: f32 = 61.;
 const COLLAPSE_AT: f32 = 138.;
@@ -128,43 +130,6 @@ pub(super) fn settings_card(
         .child(body)
 }
 
-fn setting_tile(title: &'static str, description: &'static str, control: impl IntoElement) -> Div {
-    div()
-        .px(px(14.))
-        .py(px(11.))
-        .rounded(px(9.))
-        .bg(rgb(0x181823))
-        .border_1()
-        .border_color(rgba(0xffffff0e))
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(160.))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(TEXT))
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(TEXT_MUTED))
-                        .child(description),
-                ),
-        )
-        .child(control)
-}
-
 impl Desk {
     pub(super) fn clamp_sidebar_width(width: f32, window: &Window) -> f32 {
         if width < COLLAPSE_AT {
@@ -238,6 +203,7 @@ impl Desk {
                 self.sidebar_motion = None;
             } else {
                 window.request_animation_frame();
+                self.raf_requested = true;
             }
         }
     }
@@ -665,103 +631,234 @@ impl Desk {
     }
 
     pub(super) fn render_settings(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let tabs = div()
-            .mx_6()
-            .flex()
-            .items_center()
-            .justify_between()
-            .flex_wrap()
-            .gap_3()
-            .child(
-                div()
-                    .p(px(4.))
-                    .rounded(px(10.))
-                    .bg(rgb(0x13131c))
-                    .border_1()
-                    .border_color(rgb(BORDER_PANEL))
-                    .flex()
-                    .gap_1()
-                    .child(
+        let sections = [
+            (
+                SettingsSection::Audio,
+                "audio",
+                "Audio & EQ",
+                "Equalizer, loudness, playback",
+                Icon::Speaker(false),
+            ),
+            (
+                SettingsSection::Appearance,
+                "appearance",
+                "Appearance",
+                "Workspace & sidebar items",
+                Icon::Sidebar,
+            ),
+            (
+                SettingsSection::Lyrics,
+                "lyrics",
+                "Lyrics Theater",
+                "Theme presets & backdrop",
+                Icon::Lyrics,
+            ),
+            (
+                SettingsSection::Integrations,
+                "integrations",
+                "Integrations",
+                "Discord Rich Presence",
+                Icon::Bell,
+            ),
+            (
+                SettingsSection::Shortcuts,
+                "shortcuts",
+                "Shortcuts",
+                "Keyboard reference",
+                Icon::Forward,
+            ),
+        ];
+
+        let active_section = self.settings_section;
+        let eq_active = self.library.data.playback.equalizer.enabled;
+        let content_width =
+            f32::from(window.viewport_size().width) / UI_SCALE - self.sidebar_width(window);
+        let split_layout = content_width >= 780.;
+        let wide_inner = content_width >= 1060.;
+
+        let nav_rail = if split_layout {
+            div()
+                .w(px(228.))
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .children(sections.into_iter().enumerate().map(
+                    |(idx, (section, id, title, desc, icon))| {
+                        let selected = active_section == section;
                         div()
-                            .id("settings-library-tab")
-                            .px(px(14.))
-                            .py(px(7.))
-                            .rounded(px(7.))
-                            .cursor_pointer()
+                            .id(SharedString::from(format!("settings-nav-{id}")))
+                            .relative()
+                            .px(px(12.))
+                            .py(px(10.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(rgba(if selected { 0xd8d0ff28 } else { 0x00000000 }))
+                            .bg(rgb(if selected { 0x191827 } else { 0x0d0e14 }))
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .bg(rgb(if !self.settings_lyrics { 0x262436 } else { 0x13131c }))
-                            .text_color(rgb(if !self.settings_lyrics { TEXT } else { TEXT_MUTED }))
-                            .hover(|el| el.text_color(rgb(TEXT)))
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                if s.settings_lyrics {
-                                    s.settings_lyrics = false;
-                                    s.settings_tab_changed =
-                                        Some((std::time::Instant::now(), -1));
+                            .gap(px(10.))
+                            .cursor_pointer()
+                            .hover(|s| {
+                                if selected {
+                                    s.bg(rgb(0x1d1b2d))
+                                } else {
+                                    s.bg(rgb(0x14141e))
+                                }
+                            })
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if s.settings_section != section {
+                                    let prev_idx = match s.settings_section {
+                                        SettingsSection::Audio => 0,
+                                        SettingsSection::Appearance => 1,
+                                        SettingsSection::Lyrics => 2,
+                                        SettingsSection::Integrations => 3,
+                                        SettingsSection::Shortcuts => 4,
+                                    };
+                                    s.settings_section = section;
+                                    s.settings_tab_changed = Some((
+                                        std::time::Instant::now(),
+                                        if idx > prev_idx { 1 } else { -1 },
+                                    ));
                                     s.scroll.set_offset(point(px(0.), px(0.)));
                                     cx.notify();
                                 }
                             }))
-                            .child(draw_icon(
-                                Icon::Settings,
-                                15.,
-                                rgb(if !self.settings_lyrics { ACCENT } else { TEXT_MUTED }).into(),
-                            ))
-                            .child("General & sidebar"),
-                    )
-                    .child(
-                        div()
-                            .id("settings-lyrics-tab")
-                            .px(px(14.))
-                            .py(px(7.))
-                            .rounded(px(7.))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .bg(rgb(if self.settings_lyrics { 0x262436 } else { 0x13131c }))
-                            .text_color(rgb(if self.settings_lyrics { TEXT } else { TEXT_MUTED }))
-                            .hover(|el| el.text_color(rgb(TEXT)))
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                if !s.settings_lyrics {
-                                    s.settings_lyrics = true;
-                                    s.settings_tab_changed =
-                                        Some((std::time::Instant::now(), 1));
-                                    s.scroll.set_offset(point(px(0.), px(0.)));
-                                    cx.notify();
-                                }
-                            }))
-                            .child(draw_icon(
-                                Icon::Lyrics,
-                                15.,
-                                rgb(if self.settings_lyrics { ACCENT } else { TEXT_MUTED }).into(),
-                            ))
-                            .child("Lyrics theater"),
-                    ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(TEXT_MUTED))
-                    .child("Changes save automatically"),
-            );
-        let wide = f32::from(window.viewport_size().width) / UI_SCALE - self.sidebar_width(window)
-            >= 860.;
-        let mut panel = div().relative().child(if self.settings_lyrics {
-            self.render_lyrics_settings(wide, cx)
+                            .when(selected, |el| {
+                                el.child(
+                                    div()
+                                        .w(px(3.))
+                                        .h(px(20.))
+                                        .rounded_full()
+                                        .bg(rgb(ACCENT)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .size(even_px(28.))
+                                    .rounded(px(8.))
+                                    .bg(rgb(if selected { 0x26223a } else { 0x161622 }))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(draw_icon(
+                                        icon,
+                                        14.,
+                                        rgb(if selected { ACCENT } else { TEXT_MUTED }).into(),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(if selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(rgb(if selected { TEXT } else { TEXT_HEADING }))
+                                            .truncate()
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(text_px(11.))
+                                            .text_color(rgb(TEXT_DIM))
+                                            .truncate()
+                                            .child(desc),
+                                    ),
+                            )
+                            .when(section == SettingsSection::Audio && eq_active, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded_full()
+                                        .bg(rgba(0xd8d0ff22))
+                                        .text_size(text_px(10.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(ACCENT))
+                                        .child("EQ"),
+                                )
+                            })
+                    },
+                ))
         } else {
-            self.render_sidebar_settings(wide, cx)
-        });
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.))
+                .children(sections.into_iter().enumerate().map(
+                    |(idx, (section, id, title, _, icon))| {
+                        let selected = active_section == section;
+                        div()
+                            .id(SharedString::from(format!("settings-pill-{id}")))
+                            .px(px(12.))
+                            .py(px(7.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgba(if selected { 0xd8d0ff44 } else { 0xffffff14 }))
+                            .bg(rgb(if selected { 0x221f34 } else { 0x14141f }))
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if selected { ACCENT } else { TEXT_MUTED }))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if s.settings_section != section {
+                                    let prev_idx = match s.settings_section {
+                                        SettingsSection::Audio => 0,
+                                        SettingsSection::Appearance => 1,
+                                        SettingsSection::Lyrics => 2,
+                                        SettingsSection::Integrations => 3,
+                                        SettingsSection::Shortcuts => 4,
+                                    };
+                                    s.settings_section = section;
+                                    s.settings_tab_changed = Some((
+                                        std::time::Instant::now(),
+                                        if idx > prev_idx { 1 } else { -1 },
+                                    ));
+                                    s.scroll.set_offset(point(px(0.), px(0.)));
+                                    cx.notify();
+                                }
+                            }))
+                            .child(draw_icon(
+                                icon,
+                                13.,
+                                rgb(if selected { ACCENT } else { TEXT_MUTED }).into(),
+                            ))
+                            .child(title)
+                    },
+                ))
+        };
+
+        let mut panel = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .child(match active_section {
+                SettingsSection::Audio => self.render_audio_settings(cx),
+                SettingsSection::Appearance => self.render_appearance_settings(cx),
+                SettingsSection::Lyrics => self.render_lyrics_settings_modern(wide_inner, cx),
+                SettingsSection::Integrations => self.render_integrations_settings(cx),
+                SettingsSection::Shortcuts => self.render_shortcuts_settings(),
+            });
+
         if let Some((started, dir)) = self.settings_tab_changed {
             let elapsed = started.elapsed().as_secs_f32();
-            const TAB_ANIM_SECS: f32 = 0.20;
+            const TAB_ANIM_SECS: f32 = 0.18;
             if elapsed < TAB_ANIM_SECS && !self.library.data.lyrics.reduce_motion {
                 window.request_animation_frame();
+                self.raf_requested = true;
                 let t = (elapsed / TAB_ANIM_SECS).clamp(0., 1.);
                 let ease = 1. - (1. - t).powi(3);
                 panel = panel
@@ -771,14 +868,1089 @@ impl Desk {
                 self.settings_tab_changed = None;
             }
         }
-        div()
-            .pb_6()
-            .child(self.page_heading("Settings"))
-            .child(tabs)
-            .child(panel)
+
+        let header = div()
+            .mx_6()
+            .pb_4()
+            .mb_5()
+            .border_b_1()
+            .border_color(rgba(0xffffff0f))
+            .flex()
+            .items_end()
+            .justify_between()
+            .flex_wrap()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(text_px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(ACCENT))
+                            .child("PREFERENCES"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(28.))
+                            .line_height(px(34.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(TEXT))
+                            .child("Settings"),
+                    ),
+            )
+            .child(
+                div()
+                    .px(px(10.))
+                    .py(px(5.))
+                    .rounded_full()
+                    .bg(rgb(0x14141f))
+                    .border_1()
+                    .border_color(rgba(0xffffff10))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().size(px(6.)).rounded_full().bg(rgb(0x52d68a)))
+                    .child(
+                        div()
+                            .text_size(text_px(11.5))
+                            .text_color(rgb(TEXT_MUTED))
+                            .child("Saved automatically"),
+                    ),
+            );
+
+        let body = if split_layout {
+            div()
+                .mx_6()
+                .flex()
+                .items_start()
+                .gap_6()
+                .child(nav_rail)
+                .child(div().flex_1().min_w_0().max_w(px(820.)).child(panel))
+        } else {
+            div()
+                .mx_6()
+                .flex()
+                .flex_col()
+                .gap_5()
+                .child(nav_rail)
+                .child(panel)
+        };
+
+        div().pt_1().pb_8().child(header).child(body)
     }
 
-    fn render_sidebar_settings(&mut self, wide: bool, cx: &mut Context<Self>) -> Div {
+    fn settings_section_banner(
+        &self,
+        icon: Icon,
+        title: &'static str,
+        subtitle: &'static str,
+        action: Option<AnyElement>,
+    ) -> Div {
+        div()
+            .mb_5()
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .size(even_px(38.))
+                            .rounded(px(10.))
+                            .bg(linear_gradient(
+                                135.,
+                                linear_color_stop(rgb(0x27213e), 0.),
+                                linear_color_stop(rgb(0x191826), 1.),
+                            ))
+                            .border_1()
+                            .border_color(rgba(0xd8d0ff28))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(draw_icon(icon, 18., rgb(ACCENT).into())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(TEXT))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child(subtitle),
+                            ),
+                    ),
+            )
+            .when_some(action, |el, right| el.child(right))
+    }
+
+    fn settings_group(label: &'static str, rows: Vec<AnyElement>) -> Div {
+        let len = rows.len();
+        let mut group = div()
+            .rounded(px(12.))
+            .bg(rgb(0x13131d))
+            .border_1()
+            .border_color(rgba(0xffffff10))
+            .overflow_hidden()
+            .flex()
+            .flex_col();
+        for (i, row) in rows.into_iter().enumerate() {
+            group = group.child(
+                div()
+                    .when(i + 1 < len, |el| {
+                        el.border_b_1().border_color(rgba(0xffffff0a))
+                    })
+                    .child(row),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .px(px(2.))
+                    .text_size(text_px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(TEXT_DIM))
+                    .child(label),
+            )
+            .child(group)
+    }
+
+    fn group_row(
+        title: &'static str,
+        description: impl Into<SharedString>,
+        control: impl IntoElement,
+    ) -> Div {
+        div()
+            .px(px(16.))
+            .py(px(13.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(180.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(TEXT))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(description.into()),
+                    ),
+            )
+            .child(control)
+    }
+
+    fn render_audio_settings(&mut self, cx: &mut Context<Self>) -> Div {
+        let playback_pref = self.library.data.playback;
+        let norm_enabled = playback_pref.loudness_normalization;
+        let norm_target = playback_pref.loudness_target_lufs.round() as i32;
+        let norm_boost = playback_pref.loudness_boost;
+        let norm_custom = !norm_enabled || norm_target != -14 || norm_boost;
+
+        let repeat_segment = Self::segmented_control(
+            "repeat-seg",
+            [
+                (crate::library::Repeat::Off, "Off"),
+                (crate::library::Repeat::All, "Collection"),
+                (crate::library::Repeat::One, "Song"),
+            ],
+            self.repeat,
+            |s, mode| s.set_repeat(mode),
+            cx,
+        );
+
+        let shuffle_segment = Self::segmented_control(
+            "shuffle-seg",
+            [
+                (ShuffleMode::Off, "Off"),
+                (ShuffleMode::On, "Shuffle"),
+                (ShuffleMode::Endless, "Endless"),
+            ],
+            self.shuffle,
+            |s, mode| s.set_shuffle(mode),
+            cx,
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .child(self.settings_section_banner(
+                Icon::Speaker(false),
+                "Audio & Equalizer",
+                "Shape your sound with a 6-band parametric EQ, loudness leveling, and playback defaults.",
+                None,
+            ))
+            .child(self.render_equalizer_studio(cx))
+            .child(Self::settings_group(
+                "LOUDNESS NORMALIZATION",
+                vec![
+                    Self::group_row(
+                        "Loudness normalization",
+                        "Match perceived volume across songs using YouTube loudness metadata.",
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(norm_custom, |el| {
+                                el.child(pill_btn(
+                                    "setting-loudness-reset",
+                                    "Reset",
+                                    false,
+                                    cx.listener(|s, _, _, cx| {
+                                        s.edit(|lib| {
+                                            lib.playback.loudness_normalization = true;
+                                            lib.playback.loudness_target_lufs = -14.0;
+                                            lib.playback.loudness_boost = false;
+                                            Ok(())
+                                        });
+                                        s.sync_loudness();
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
+                            .child(switch_pill(
+                                "setting-loudness-norm",
+                                norm_enabled,
+                                cx.listener(|s, _, _, cx| {
+                                    s.edit(|lib| {
+                                        lib.playback.loudness_normalization =
+                                            !lib.playback.loudness_normalization;
+                                        Ok(())
+                                    });
+                                    s.sync_loudness();
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .into_any_element(),
+                    div()
+                        .when(!norm_enabled, |el| el.opacity(0.42))
+                        .child(Self::inline_slider(
+                            "Target loudness",
+                            "Set the reference loudness ceiling (-14 LUFS matches YouTube).",
+                            norm_target,
+                            -20..=-8,
+                            1,
+                            format!("{norm_target} LUFS"),
+                            |s, v| {
+                                s.edit(|lib| {
+                                    lib.playback.loudness_target_lufs = f64::from(v.clamp(-20, -8));
+                                    Ok(())
+                                });
+                                s.sync_loudness();
+                            },
+                            cx,
+                        ))
+                        .into_any_element(),
+                    Self::group_row(
+                        "Boost quiet songs",
+                        "Gently lift quieter tracks toward the target level (up to +6 dB).",
+                        switch_pill(
+                            "setting-loudness-boost",
+                            norm_boost,
+                            cx.listener(|s, _, _, cx| {
+                                s.edit(|lib| {
+                                    lib.playback.loudness_boost = !lib.playback.loudness_boost;
+                                    Ok(())
+                                });
+                                s.sync_loudness();
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .when(!norm_enabled, |el| el.opacity(0.42))
+                    .into_any_element(),
+                ],
+            ))
+            .child(Self::settings_group(
+                "PLAYBACK DEFAULTS",
+                vec![
+                    Self::group_row(
+                        "Shuffle mode",
+                        "Off, standard shuffle, or endless session-adaptive queue.",
+                        shuffle_segment,
+                    )
+                    .into_any_element(),
+                    Self::group_row(
+                        "Repeat mode",
+                        "Repeat the current collection or active song.",
+                        repeat_segment,
+                    )
+                    .into_any_element(),
+                ],
+            ))
+    }
+
+    fn render_equalizer_studio(&self, cx: &mut Context<Self>) -> Div {
+        let eq = self.library.data.playback.equalizer;
+        let preamp_tenths = (eq.preamp_db * 2.0).round() as i32;
+        let is_default = eq == EqualizerPreferences::default();
+
+        let curve = gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                if bounds.size.width <= gpui::px(20.) || bounds.size.height <= gpui::px(20.) {
+                    return;
+                }
+                let pad_x = gpui::px(14.);
+                let pad_y = gpui::px(14.);
+                let plot_w = (bounds.size.width - pad_x * 2.).max(gpui::px(10.));
+                let plot_h = (bounds.size.height - pad_y * 2.).max(gpui::px(10.));
+                let left = bounds.origin.x + pad_x;
+                let top = bounds.origin.y + pad_y;
+                let mid_y = top + plot_h * 0.5;
+
+                // Horizontal reference gridlines at +12, +6, 0, -6, -12 dB
+                for (i, frac) in [0.0_f32, 0.25, 0.5, 0.75, 1.0].into_iter().enumerate() {
+                    let y = top + plot_h * frac;
+                    let color = if i == 2 {
+                        rgba(0xffffff24)
+                    } else {
+                        rgba(0xffffff0c)
+                    };
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(point(left, y), gpui::size(plot_w, gpui::px(1.))),
+                        color,
+                    ));
+                }
+
+                // Vertical frequency markers for the 6 bands
+                let log_min = 20.0_f32.ln();
+                let log_max = 20_000.0_f32.ln();
+                let x_for_freq = |f: f32| -> Pixels {
+                    let t = ((f.ln() - log_min) / (log_max - log_min)).clamp(0., 1.);
+                    left + plot_w * t
+                };
+                for &freq in &EQ_FREQS {
+                    let x = x_for_freq(freq);
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(point(x, top), gpui::size(gpui::px(1.), plot_h)),
+                        rgba(0xffffff0b),
+                    ));
+                }
+
+                // Compute smooth frequency-response curve
+                const SAMPLES: usize = 72;
+                let mut pts = Vec::with_capacity(SAMPLES + 1);
+                for i in 0..=SAMPLES {
+                    let t = i as f32 / SAMPLES as f32;
+                    let freq = (log_min + t * (log_max - log_min)).exp();
+                    let db = crate::engine::eq_magnitude_db(&eq, freq, 48_000.0).clamp(-15.0, 15.0);
+                    let norm_y = (0.5 - db / 26.0).clamp(0.02, 0.98);
+                    pts.push(point(left + plot_w * t, top + plot_h * norm_y));
+                }
+
+                let mut fill_path = gpui::PathBuilder::fill();
+                fill_path.move_to(point(pts[0].x, mid_y));
+                for &pt in &pts {
+                    fill_path.line_to(pt);
+                }
+                fill_path.line_to(point(pts[SAMPLES].x, mid_y));
+                fill_path.close();
+                if let Ok(path) = fill_path.build() {
+                    window.paint_path(
+                        path,
+                        rgba(if eq.enabled { 0xd8d0ff1c } else { 0xffffff09 }),
+                    );
+                }
+
+                let mut stroke_path = gpui::PathBuilder::stroke(gpui::px(2.2));
+                for (i, &pt) in pts.iter().enumerate() {
+                    if i == 0 {
+                        stroke_path.move_to(pt);
+                    } else {
+                        stroke_path.line_to(pt);
+                    }
+                }
+                if let Ok(path) = stroke_path.build() {
+                    window.paint_path(
+                        path,
+                        rgb(if eq.enabled { ACCENT } else { 0x5c5970 }),
+                    );
+                }
+
+                // Band handle dots along the curve
+                for (band, &freq) in EQ_FREQS.iter().enumerate() {
+                    let x = x_for_freq(freq);
+                    let db = if eq.enabled {
+                        (eq.bands[band] + eq.preamp_db).clamp(-15.0, 15.0)
+                    } else {
+                        0.0
+                    };
+                    let norm_y = (0.5 - db / 26.0).clamp(0.04, 0.96);
+                    let y = top + plot_h * norm_y;
+                    let dot = gpui::px(7.);
+                    window.paint_quad(gpui::quad(
+                        Bounds::new(
+                            point(x - dot * 0.5, y - dot * 0.5),
+                            gpui::size(dot, dot),
+                        ),
+                        gpui::Corners::all(dot * 0.5),
+                        rgb(if eq.enabled { TEXT } else { 0x6f6c85 }),
+                        gpui::Edges::all(gpui::px(1.5)),
+                        rgb(if eq.enabled { ACCENT } else { 0x3b384d }),
+                        gpui::BorderStyle::default(),
+                    ));
+                }
+            },
+        )
+        .w_full()
+        .h(px(142.));
+
+        let mut faders = div().flex().items_start().gap(px(8.));
+        for (band, &label) in EQ_LABELS.iter().enumerate() {
+            let gain = eq.bands[band].clamp(-12.0, 12.0);
+            let ratio = ((12.0 - gain) / 24.0).clamp(0.0, 1.0); // 0 = top (+12), 1 = bottom (-12)
+            let bounds = std::rc::Rc::new(std::cell::Cell::<Option<Bounds<Pixels>>>::new(None));
+            let measured = bounds.clone();
+            let bounds_down = bounds.clone();
+            let bounds_move = bounds.clone();
+            let dragging = std::rc::Rc::new(std::cell::Cell::new(false));
+            let drag_move = dragging.clone();
+            let drag_up = dragging.clone();
+            let drag_out = dragging.clone();
+
+            let apply_y =
+                move |s: &mut Desk, y: Pixels, bounds: &std::cell::Cell<Option<Bounds<Pixels>>>| {
+                    if let Some(b) = bounds.get() {
+                        let t = (f32::from(y - b.origin.y) / f32::from(b.size.height).max(1.))
+                            .clamp(0., 1.);
+                        let raw = 12.0 - t * 24.0;
+                        let snapped = ((raw * 2.0).round() / 2.0).clamp(-12.0, 12.0);
+                        s.edit(|lib| {
+                            lib.playback.equalizer.enabled = true;
+                            lib.playback.equalizer.preset = EqPreset::Custom;
+                            lib.playback.equalizer.bands[band] = snapped;
+                            Ok(())
+                        });
+                        s.sync_equalizer();
+                    }
+                };
+
+            let gain_text = if gain.abs() < 0.05 {
+                "0.0".to_owned()
+            } else {
+                format!("{:+.1}", gain)
+            };
+
+            faders = faders.child(
+                div()
+                    .flex_1()
+                    .min_w(px(48.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .bg(rgb(0x0f0f17))
+                    .border_1()
+                    .border_color(rgba(0xffffff09))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(text_px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if eq.enabled && gain.abs() >= 0.05 {
+                                ACCENT
+                            } else {
+                                TEXT_MUTED
+                            }))
+                            .child(format!("{gain_text} dB")),
+                    )
+                    .child(
+                        div()
+                            .id(("eq-band-slider", band))
+                            .relative()
+                            .w(px(28.))
+                            .h(px(136.))
+                            .flex()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |s, e: &gpui::MouseDownEvent, _, cx| {
+                                    dragging.set(true);
+                                    apply_y(s, e.position.y, &bounds_down);
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(
+                                move |s, e: &gpui::MouseMoveEvent, _, cx| {
+                                    if drag_move.get() {
+                                        if e.dragging() {
+                                            apply_y(s, e.position.y, &bounds_move);
+                                            cx.notify();
+                                        } else {
+                                            drag_move.set(false);
+                                        }
+                                    }
+                                },
+                            ))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(move |_, _, _, _| drag_up.set(false)),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(move |_, _, _, _| drag_out.set(false)),
+                            )
+                            .child(
+                                gpui::canvas(
+                                    move |b, _, _| measured.set(Some(b)),
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .child(
+                                gpui::canvas(
+                                    |_, _, _| {},
+                                    move |b, _, window, _| {
+                                        let track_w = px(4.);
+                                        let cx_pos = b.center().x;
+                                        let mid_y = b.origin.y + b.size.height * 0.5;
+                                        // Center 0 dB tick
+                                        window.paint_quad(gpui::fill(
+                                            Bounds::new(
+                                                point(cx_pos - px(7.), mid_y - gpui::px(0.5)),
+                                                gpui::size(px(14.), gpui::px(1.)),
+                                            ),
+                                            rgba(0xffffff28),
+                                        ));
+                                        // Track rail
+                                        window.paint_quad(gpui::quad(
+                                            Bounds::new(
+                                                point(cx_pos - track_w * 0.5, b.origin.y),
+                                                gpui::size(track_w, b.size.height),
+                                            ),
+                                            gpui::Corners::all(track_w * 0.5),
+                                            rgb(0x272638),
+                                            gpui::Edges::all(gpui::px(0.)),
+                                            gpui::transparent_black(),
+                                            gpui::BorderStyle::default(),
+                                        ));
+                                        // Bidirectional fill from 0 dB
+                                        let thumb_y = b.origin.y + b.size.height * ratio;
+                                        let fill_top = thumb_y.min(mid_y);
+                                        let fill_h = (thumb_y - mid_y).abs();
+                                        if fill_h > gpui::px(0.5) {
+                                            window.paint_quad(gpui::quad(
+                                                Bounds::new(
+                                                    point(cx_pos - track_w * 0.5, fill_top),
+                                                    gpui::size(track_w, fill_h),
+                                                ),
+                                                gpui::Corners::all(track_w * 0.5),
+                                                rgb(if eq.enabled { ACCENT } else { 0x625e78 }),
+                                                gpui::Edges::all(gpui::px(0.)),
+                                                gpui::transparent_black(),
+                                                gpui::BorderStyle::default(),
+                                            ));
+                                        }
+                                        // Thumb knob
+                                        let knob = px(13.);
+                                        window.paint_quad(gpui::quad(
+                                            Bounds::new(
+                                                point(cx_pos - knob * 0.5, thumb_y - knob * 0.5),
+                                                gpui::size(knob, knob),
+                                            ),
+                                            gpui::Corners::all(knob * 0.5),
+                                            rgb(0xffffff),
+                                            gpui::Edges::all(px(2.)),
+                                            rgb(if eq.enabled { ACCENT } else { 0x5c5970 }),
+                                            gpui::BorderStyle::default(),
+                                        ));
+                                    },
+                                )
+                                .w_full()
+                                .h_full(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("eq-band-reset", band))
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .text_size(text_px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(TEXT_MUTED))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba(0xffffff0f)).text_color(rgb(TEXT)))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.edit(|lib| {
+                                    lib.playback.equalizer.bands[band] = 0.0;
+                                    lib.playback.equalizer.preset = EqPreset::Custom;
+                                    Ok(())
+                                });
+                                s.sync_equalizer();
+                                cx.notify();
+                            }))
+                            .child(label),
+                    ),
+            );
+        }
+
+        let mut presets = div().flex().flex_wrap().gap(px(6.));
+        for preset in EqPreset::ALL {
+            let active = eq.preset == preset && (eq.enabled || preset == EqPreset::Flat);
+            presets = presets.child(
+                div()
+                    .id(SharedString::from(format!("eq-preset-{}", preset.label())))
+                    .px(px(10.))
+                    .py(px(4.5))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgba(if active { 0xd8d0ff55 } else { 0xffffff14 }))
+                    .bg(rgb(if active { 0x2a2442 } else { 0x171724 }))
+                    .text_size(text_px(11.5))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(rgb(if active { ACCENT } else { TEXT_MUTED }))
+                    .cursor_pointer()
+                    .hover(|s| {
+                        if active {
+                            s.bg(rgb(0x312a4d))
+                        } else {
+                            s.bg(rgb(0x1e1e2e)).text_color(rgb(TEXT))
+                        }
+                    })
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.edit(|lib| {
+                            lib.playback.equalizer.preset = preset;
+                            lib.playback.equalizer.bands = preset.bands();
+                            lib.playback.equalizer.enabled = preset != EqPreset::Flat;
+                            Ok(())
+                        });
+                        s.sync_equalizer();
+                        cx.notify();
+                    }))
+                    .child(preset.label()),
+            );
+        }
+
+        let status_label = if eq.enabled {
+            format!("Active · {}", eq.preset.label())
+        } else {
+            "Bypassed".to_owned()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .px(px(2.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(text_px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT_DIM))
+                            .child("EQUALIZER"),
+                    )
+                    .child(
+                        div()
+                            .text_size(text_px(11.))
+                            .text_color(rgb(if eq.enabled { ACCENT } else { TEXT_DIM }))
+                            .child(status_label),
+                    ),
+            )
+            .child(
+                div()
+                    .rounded(px(12.))
+                    .bg(rgb(0x13131d))
+                    .border_1()
+                    .border_color(rgba(0xffffff10))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        Self::group_row(
+                            "6-band parametric equalizer",
+                            "Drag sliders or pick a Spotify-style preset. Click any band label to zero it.",
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .when(!is_default, |el| {
+                                    el.child(pill_btn(
+                                        "eq-reset-all",
+                                        "Reset",
+                                        false,
+                                        cx.listener(|s, _, _, cx| {
+                                            s.edit(|lib| {
+                                                lib.playback.equalizer =
+                                                    EqualizerPreferences::default();
+                                                Ok(())
+                                            });
+                                            s.sync_equalizer();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                })
+                                .child(switch_pill(
+                                    "eq-master-toggle",
+                                    eq.enabled,
+                                    cx.listener(|s, _, _, cx| {
+                                        s.edit(|lib| {
+                                            lib.playback.equalizer.enabled =
+                                                !lib.playback.equalizer.enabled;
+                                            Ok(())
+                                        });
+                                        s.sync_equalizer();
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .border_b_1()
+                        .border_color(rgba(0xffffff0a)),
+                    )
+                    .child(
+                        div()
+                            .p(px(16.))
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .when(!eq.enabled, |el| el.opacity(0.62))
+                            .child(
+                                div()
+                                    .relative()
+                                    .rounded(px(10.))
+                                    .bg(rgb(0x0b0b12))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff0e))
+                                    .overflow_hidden()
+                                    .child(curve)
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top(px(8.))
+                                            .left(px(10.))
+                                            .text_size(text_px(10.))
+                                            .text_color(rgb(TEXT_DIM))
+                                            .child("+12 dB"),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .bottom(px(8.))
+                                            .left(px(10.))
+                                            .text_size(text_px(10.))
+                                            .text_color(rgb(TEXT_DIM))
+                                            .child("-12 dB"),
+                                    ),
+                            )
+                            .child(faders)
+                            .child(
+                                div()
+                                    .pt_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(text_px(11.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(TEXT_DIM))
+                                                    .child("PRESETS"),
+                                            )
+                                            .when(eq.preset == EqPreset::Custom, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px(px(8.))
+                                                        .py(px(2.))
+                                                        .rounded_full()
+                                                        .bg(rgba(0xd8d0ff22))
+                                                        .text_size(text_px(10.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(ACCENT))
+                                                        .child("Custom"),
+                                                )
+                                            }),
+                                    )
+                                    .child(presets),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .border_t_1()
+                            .border_color(rgba(0xffffff0a))
+                            .child(Self::inline_slider(
+                                "Preamp",
+                                "Overall input gain applied before EQ bands.",
+                                preamp_tenths,
+                                -24..=12,
+                                1,
+                                format!("{:+.1} dB", f32::from(preamp_tenths as i16) * 0.5),
+                                |s, v| {
+                                    s.edit(|lib| {
+                                        lib.playback.equalizer.preamp_db =
+                                            (v.clamp(-24, 12) as f32) * 0.5;
+                                        Ok(())
+                                    });
+                                    s.sync_equalizer();
+                                },
+                                cx,
+                            )),
+                    )
+                    .child(
+                        Self::group_row(
+                            "Auto-headroom protection",
+                            "Automatically trims gain and soft-limits peaks when boosting bands.",
+                            switch_pill(
+                                "eq-auto-headroom",
+                                eq.auto_headroom,
+                                cx.listener(|s, _, _, cx| {
+                                    s.edit(|lib| {
+                                        lib.playback.equalizer.auto_headroom =
+                                            !lib.playback.equalizer.auto_headroom;
+                                        Ok(())
+                                    });
+                                    s.sync_equalizer();
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .border_t_1()
+                        .border_color(rgba(0xffffff0a)),
+                    ),
+            )
+    }
+
+    fn inline_slider(
+        title: &'static str,
+        description: &'static str,
+        value: i32,
+        range: std::ops::RangeInclusive<i32>,
+        step: i32,
+        display: String,
+        set: impl Fn(&mut Desk, i32) + Clone + 'static,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (min, max) = range.into_inner();
+        let fraction =
+            ((value.clamp(min, max) - min) as f32 / (max - min).max(1) as f32).clamp(0., 1.);
+        let bounds = std::rc::Rc::new(std::cell::Cell::<Option<Bounds<Pixels>>>::new(None));
+        let measured = bounds.clone();
+        let bounds_down = bounds.clone();
+        let bounds_move = bounds.clone();
+        let dragging = std::rc::Rc::new(std::cell::Cell::new(false));
+        let drag_move = dragging.clone();
+        let drag_up = dragging.clone();
+        let drag_out = dragging.clone();
+        let apply_x = move |s: &mut Desk,
+                            x: Pixels,
+                            bounds: &std::cell::Cell<Option<Bounds<Pixels>>>,
+                            set: &dyn Fn(&mut Desk, i32)| {
+            if let Some(bounds) = bounds.get() {
+                let val = f64::from(min) + ratio_for_x(bounds, x) * f64::from(max - min);
+                set(
+                    s,
+                    ((val / f64::from(step)).round() as i32 * step).clamp(min, max),
+                );
+            }
+        };
+        let set_down = set.clone();
+        let set_move = set.clone();
+        let adjust = |direction: i32| {
+            let set = set.clone();
+            cx.listener(move |s, _, _, cx| {
+                set(s, (value + direction * step).clamp(min, max));
+                cx.notify();
+            })
+        };
+
+        Self::group_row(
+            title,
+            description,
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("inline-slider-{title}")))
+                        .relative()
+                        .w(px(140.))
+                        .h(px(26.))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
+                                dragging.set(true);
+                                apply_x(s, event.position.x, &bounds_down, &set_down);
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(
+                            move |s, event: &gpui::MouseMoveEvent, _, cx| {
+                                if drag_move.get() {
+                                    if event.dragging() {
+                                        apply_x(s, event.position.x, &bounds_move, &set_move);
+                                        cx.notify();
+                                    } else {
+                                        drag_move.set(false);
+                                    }
+                                }
+                            },
+                        ))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |_, _, _, _| drag_up.set(false)),
+                        )
+                        .on_mouse_up_out(
+                            MouseButton::Left,
+                            cx.listener(move |_, _, _, _| drag_out.set(false)),
+                        )
+                        .child(
+                            gpui::canvas(
+                                move |b, _, _| measured.set(Some(b)),
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(rgb(0x313042))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(fraction))
+                                        .rounded_full()
+                                        .bg(rgb(ACCENT)),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(relative(fraction))
+                                        .top(px(-4.))
+                                        .ml(px(-6.))
+                                        .size(px(12.))
+                                        .rounded_full()
+                                        .bg(rgb(0xffffff))
+                                        .border_2()
+                                        .border_color(rgb(ACCENT))
+                                        .shadow_xs(),
+                                ),
+                        ),
+                )
+                .child(pill_btn(
+                    SharedString::from(format!("inline-lower-{title}")),
+                    "−",
+                    false,
+                    adjust(-1),
+                ))
+                .child(
+                    div()
+                        .w(px(64.))
+                        .text_center()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT))
+                        .child(display),
+                )
+                .child(pill_btn(
+                    SharedString::from(format!("inline-higher-{title}")),
+                    "+",
+                    false,
+                    adjust(1),
+                )),
+        )
+    }
+
+    fn segmented_control<T: Copy + PartialEq + 'static, const N: usize>(
+        id_prefix: &'static str,
+        options: [(T, &'static str); N],
+        current: T,
+        on_select: fn(&mut Desk, T),
+        cx: &Context<Self>,
+    ) -> Div {
+        div()
+            .p(px(3.))
+            .rounded(px(8.))
+            .bg(rgb(0x0c0c13))
+            .border_1()
+            .border_color(rgba(0xffffff12))
+            .flex()
+            .gap(px(3.))
+            .children(options.into_iter().map(|(mode, label)| {
+                let active = current == mode;
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-{label}")))
+                    .px_3()
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .bg(rgb(if active { ACCENT } else { 0x0c0c13 }))
+                    .text_color(rgb(if active { 0x14121d } else { TEXT_MUTED }))
+                    .hover(|el| {
+                        if active {
+                            el.bg(rgb(ACCENT_HOVER))
+                        } else {
+                            el.bg(rgb(BG_HOVER)).text_color(rgb(TEXT))
+                        }
+                    })
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        on_select(s, mode);
+                        cx.notify();
+                    }))
+                    .child(label)
+            }))
+    }
+
+    fn render_appearance_settings(&mut self, cx: &mut Context<Self>) -> Div {
         let collapsed = self.library.data.sidebar.collapsed;
         let items = self.library.data.sidebar_items();
         let total = items.len();
@@ -792,7 +1964,55 @@ impl Desk {
             .count();
         let visible_count = total.saturating_sub(hidden_count);
 
-        let mut order = div().flex().flex_col().gap(px(5.));
+        let layout_segment = div()
+            .p(px(3.))
+            .rounded(px(8.))
+            .bg(rgb(0x0c0c13))
+            .border_1()
+            .border_color(rgba(0xffffff12))
+            .flex()
+            .gap(px(3.))
+            .child(
+                div()
+                    .id("sidebar-mode-expanded")
+                    .px_3()
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .bg(rgb(if !collapsed { ACCENT } else { 0x0c0c13 }))
+                    .text_color(rgb(if !collapsed { 0x14121d } else { TEXT_MUTED }))
+                    .on_click(cx.listener(|s, _, window, cx| {
+                        if s.library.data.sidebar.collapsed {
+                            s.toggle_sidebar(window);
+                            cx.notify();
+                        }
+                    }))
+                    .child("Expanded"),
+            )
+            .child(
+                div()
+                    .id("sidebar-mode-rail")
+                    .px_3()
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .bg(rgb(if collapsed { ACCENT } else { 0x0c0c13 }))
+                    .text_color(rgb(if collapsed { 0x14121d } else { TEXT_MUTED }))
+                    .on_click(cx.listener(|s, _, window, cx| {
+                        if !s.library.data.sidebar.collapsed {
+                            s.toggle_sidebar(window);
+                            cx.notify();
+                        }
+                    }))
+                    .child("Compact rail"),
+            );
+
+        let mut order = div().flex().flex_col();
+        let len = items.len();
         for (index, &item) in items.iter().enumerate() {
             let name = self.page_title(item.page());
             let drag = SidebarDrag {
@@ -802,12 +2022,12 @@ impl Desk {
             let shown = !self.library.data.sidebar.hidden_items.contains(&item);
             let row = div()
                 .id(("settings-sidebar-row", index))
-                .px_3()
-                .py(px(6.5))
-                .rounded(px(8.))
-                .bg(rgb(if shown { 0x191924 } else { 0x12121a }))
-                .border_1()
-                .border_color(rgba(if shown { 0xffffff10 } else { 0xffffff06 }))
+                .px(px(16.))
+                .py(px(10.))
+                .when(index + 1 < len, |el| {
+                    el.border_b_1().border_color(rgba(0xffffff0a))
+                })
+                .bg(rgb(if shown { 0x13131d } else { 0x0f0f17 }))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -830,7 +2050,7 @@ impl Desk {
                         )
                         .child(draw_icon(
                             item.icon(),
-                            16.,
+                            15.,
                             rgb(if shown { ACCENT } else { TEXT_DIM }).into(),
                         ))
                         .child(
@@ -848,9 +2068,9 @@ impl Desk {
                                 div()
                                     .px_2()
                                     .py(px(2.))
-                                    .rounded(px(4.))
-                                    .bg(rgb(0x211e2d))
-                                    .text_size(px(11.))
+                                    .rounded_full()
+                                    .bg(rgb(0x1f1d2c))
+                                    .text_size(text_px(10.5))
                                     .text_color(rgb(TEXT_DIM))
                                     .child("Hidden"),
                             )
@@ -867,233 +2087,190 @@ impl Desk {
             order = order.child(self.sidebar_drag_target(row, item, cx));
         }
 
-        let sidebar_card = settings_card(
-            "Sidebar navigation",
-            "Drag rows to reorder items or toggle switches to show and hide them.",
-            Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        div()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_full()
-                            .bg(rgb(0x1b1a28))
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(format!("{visible_count}/{total} shown")),
-                    )
-                    .when(hidden_count > 0, |el| {
-                        el.child(pill_btn(
-                            "settings-sidebar-show-all",
-                            "Show all",
-                            false,
-                            cx.listener(|s, _, _, cx| {
-                                s.edit(|lib| {
-                                    lib.sidebar.hidden_items.clear();
-                                    Ok(())
-                                });
-                                cx.notify();
-                            }),
-                        ))
-                    })
-                    .child(pill_btn(
-                        "settings-sidebar-reset",
-                        "Reset",
-                        false,
-                        cx.listener(|s, _, _, cx| {
-                            s.edit(|lib| {
-                                lib.sidebar = SidebarPreferences::default();
-                                Ok(())
-                            });
-                            cx.notify();
-                        }),
-                    ))
-                    .into_any_element(),
-            ),
-            order,
-        );
-
-        let repeat_segment = div()
-            .p(px(3.))
-            .rounded(px(8.))
-            .bg(rgb(0x111119))
-            .border_1()
-            .border_color(rgba(0xffffff12))
+        div()
             .flex()
-            .gap(px(3.))
-            .children(
-                [
-                    (crate::library::Repeat::Off, "Off"),
-                    (crate::library::Repeat::All, "Collection"),
-                    (crate::library::Repeat::One, "Song"),
-                ]
-                .into_iter()
-                .map(|(mode, label)| {
-                    let active = self.repeat == mode;
-                    div()
-                        .id(SharedString::from(format!("repeat-seg-{label}")))
-                        .px_3()
-                        .py(px(5.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .bg(rgb(if active { ACCENT } else { 0x111119 }))
-                        .text_color(rgb(if active { 0x14121d } else { TEXT_MUTED }))
-                        .hover(|el| {
-                            if active {
-                                el.bg(rgb(ACCENT_HOVER))
-                            } else {
-                                el.bg(rgb(BG_HOVER)).text_color(rgb(TEXT))
-                            }
-                        })
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            s.set_repeat(mode);
-                            cx.notify();
-                        }))
-                        .child(label)
-                }),
-            );
-
-        let layout_segment = div()
-            .p(px(3.))
-            .rounded(px(8.))
-            .bg(rgb(0x111119))
-            .border_1()
-            .border_color(rgba(0xffffff12))
-            .flex()
-            .gap(px(3.))
-            .child(
-                div()
-                    .id("sidebar-mode-expanded")
-                    .px_3()
-                    .py(px(5.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .bg(rgb(if !collapsed { ACCENT } else { 0x111119 }))
-                    .text_color(rgb(if !collapsed { 0x14121d } else { TEXT_MUTED }))
-                    .on_click(cx.listener(|s, _, window, cx| {
-                        if s.library.data.sidebar.collapsed {
-                            s.toggle_sidebar(window);
-                            cx.notify();
-                        }
-                    }))
-                    .child("Expanded"),
-            )
-            .child(
-                div()
-                    .id("sidebar-mode-rail")
-                    .px_3()
-                    .py(px(5.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .bg(rgb(if collapsed { ACCENT } else { 0x111119 }))
-                    .text_color(rgb(if collapsed { 0x14121d } else { TEXT_MUTED }))
-                    .on_click(cx.listener(|s, _, window, cx| {
-                        if !s.library.data.sidebar.collapsed {
-                            s.toggle_sidebar(window);
-                            cx.notify();
-                        }
-                    }))
-                    .child("Compact rail"),
-            );
-
-        let shuffle_segment = div()
-            .p(px(3.))
-            .rounded(px(8.))
-            .bg(rgb(0x111119))
-            .border_1()
-            .border_color(rgba(0xffffff12))
-            .flex()
-            .gap(px(3.))
-            .children(
-                [
-                    (ShuffleMode::Off, "Off"),
-                    (ShuffleMode::On, "Shuffle"),
-                    (ShuffleMode::Endless, "Endless"),
-                ]
-                .into_iter()
-                .map(|(mode, label)| {
-                    let active = self.shuffle == mode;
-                    div()
-                        .id(SharedString::from(format!("shuffle-seg-{label}")))
-                        .px_3()
-                        .py(px(5.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .bg(rgb(if active { ACCENT } else { 0x111119 }))
-                        .text_color(rgb(if active { 0x14121d } else { TEXT_MUTED }))
-                        .hover(|el| {
-                            if active {
-                                el.bg(rgb(ACCENT_HOVER))
-                            } else {
-                                el.bg(rgb(BG_HOVER)).text_color(rgb(TEXT))
-                            }
-                        })
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            s.set_shuffle(mode);
-                            cx.notify();
-                        }))
-                        .child(label)
-                }),
-            );
-
-        let playback_card = settings_card(
-            "Playback & workspace",
-            "Configure queue ordering, repeat mode, and sidebar layout.",
-            None,
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(setting_tile(
-                    "Shuffle mode",
-                    "Off, standard shuffle, or endless session-adaptive queue.",
-                    shuffle_segment,
-                ))
-                .child(setting_tile(
-                    "Repeat",
-                    "Repeat current collection or active song.",
-                    repeat_segment,
-                ))
-                .child(setting_tile(
+            .flex_col()
+            .gap_6()
+            .child(self.settings_section_banner(
+                Icon::Sidebar,
+                "Appearance & Sidebar",
+                "Customize workspace layout and organize your sidebar navigation items.",
+                None,
+            ))
+            .child(Self::settings_group(
+                "WORKSPACE",
+                vec![Self::group_row(
                     "Sidebar layout",
                     "Switch between full labels and compact icon rail.",
                     layout_segment,
-                )),
-        );
+                )
+                .into_any_element()],
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .px(px(2.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(text_px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_DIM))
+                                    .child(format!("SIDEBAR ITEMS · {visible_count}/{total} SHOWN")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(hidden_count > 0, |el| {
+                                        el.child(pill_btn(
+                                            "settings-sidebar-show-all",
+                                            "Show all",
+                                            false,
+                                            cx.listener(|s, _, _, cx| {
+                                                s.edit(|lib| {
+                                                    lib.sidebar.hidden_items.clear();
+                                                    Ok(())
+                                                });
+                                                cx.notify();
+                                            }),
+                                        ))
+                                    })
+                                    .child(pill_btn(
+                                        "settings-sidebar-reset",
+                                        "Reset",
+                                        false,
+                                        cx.listener(|s, _, _, cx| {
+                                            s.edit(|lib| {
+                                                lib.sidebar = SidebarPreferences::default();
+                                                Ok(())
+                                            });
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .rounded(px(12.))
+                            .bg(rgb(0x13131d))
+                            .border_1()
+                            .border_color(rgba(0xffffff10))
+                            .overflow_hidden()
+                            .child(order),
+                    ),
+            )
+    }
 
-        let shortcuts = [
+    fn render_lyrics_settings_modern(&self, wide: bool, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(self.settings_section_banner(
+                Icon::Lyrics,
+                "Lyrics Theater",
+                "Choose a visual preset or fine-tune backdrop shaders, blur, and lyric typography.",
+                Some(
+                    pill_btn(
+                        "theater-open-top",
+                        "Open theater",
+                        true,
+                        cx.listener(|s, _, _, cx| {
+                            s.navigate(Page::Lyrics);
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+                ),
+            ))
+            .child(self.lyrics_settings_controls(wide, false, cx))
+    }
+
+    fn render_integrations_settings(&self, cx: &mut Context<Self>) -> Div {
+        let preferences = self.library.data.discord;
+        div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .child(self.settings_section_banner(
+                Icon::Bell,
+                "Integrations",
+                "Connect Sona with external desktop services.",
+                None,
+            ))
+            .child(Self::settings_group(
+                "DISCORD RICH PRESENCE",
+                vec![
+                    Self::group_row(
+                        "Discord Rich Presence",
+                        self.discord_status_text(),
+                        switch_pill(
+                            "setting-discord-presence",
+                            preferences.enabled,
+                            cx.listener(|s, _, _, cx| {
+                                s.edit(|library| {
+                                    library.discord.enabled = !library.discord.enabled;
+                                    Ok(())
+                                });
+                                s.sync_discord(cx);
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .into_any_element(),
+                    Self::group_row(
+                        "Synced lyrics in status",
+                        "Show the active synced lyric line in your Discord activity.",
+                        switch_pill(
+                            "setting-discord-lyrics",
+                            preferences.lyrics,
+                            cx.listener(|s, _, _, cx| {
+                                s.edit(|library| {
+                                    library.discord.lyrics = !library.discord.lyrics;
+                                    Ok(())
+                                });
+                                s.sync_discord(cx);
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .when(!preferences.enabled, |el| el.opacity(0.45))
+                    .into_any_element(),
+                ],
+            ))
+    }
+
+    fn render_shortcuts_settings(&self) -> Div {
+        let playback_keys = [
             ("Play or pause", vec!["Space"]),
             ("Seek 10 seconds", vec!["←", "→"]),
             ("Previous or next track", vec!["Ctrl", "←", "→"]),
             ("Adjust volume", vec!["Ctrl", "↑", "↓"]),
             ("Mute or unmute", vec!["Ctrl", "M"]),
+        ];
+        let nav_keys = [
             ("Quick search", vec!["Ctrl", "K"]),
+            ("Create new playlist", vec!["Ctrl", "N"]),
+            ("Navigate back / forward", vec!["Alt", "←", "→"]),
             ("Lyrics theater", vec!["Ctrl", "Shift", "L"]),
             ("Toggle fullscreen", vec!["F11"]),
         ];
-        let shortcuts_card = settings_card(
-            "Keyboard shortcuts",
-            "Global controls available anywhere in Sona.",
-            None,
-            div().flex().flex_col().gap(px(6.)).children(
-                shortcuts.into_iter().map(|(label, keys)| {
+        let rows = |list: [(&'static str, Vec<&'static str>); 5]| -> Vec<AnyElement> {
+            list.into_iter()
+                .map(|(label, keys)| {
                     div()
-                        .px_3()
-                        .py(px(8.))
-                        .rounded(px(8.))
-                        .bg(rgb(0x181823))
+                        .px(px(16.))
+                        .py(px(12.))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -1106,84 +2283,26 @@ impl Desk {
                                 .gap(px(4.))
                                 .children(keys.into_iter().map(keycap)),
                         )
-                }),
-            ),
-        );
+                        .into_any_element()
+                })
+                .collect()
+        };
 
-        let right_column = div()
-            .flex_1()
-            .min_w(px(300.))
+        div()
             .flex()
             .flex_col()
-            .gap_4()
-            .child(playback_card)
-            .child(self.discord_settings(cx))
-            .child(shortcuts_card);
-
-        let container = div()
-            .mx_6()
-            .mt_5()
-            .max_w(px(1100.));
-        if wide {
-            container
-                .flex()
-                .items_start()
-                .gap_5()
-                .child(div().flex_1().min_w(px(340.)).child(sidebar_card))
-                .child(right_column)
-        } else {
-            container
-                .flex()
-                .flex_col()
-                .gap_4()
-                .child(sidebar_card)
-                .child(right_column)
-        }
-    }
-
-    fn discord_settings(&self, cx: &mut Context<Self>) -> Div {
-        let preferences = self.library.data.discord;
-        settings_card(
-            "Discord",
-            "Share what you're listening to with friends on Discord desktop.",
-            None,
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(setting_tile(
-                    "Discord Rich Presence",
-                    self.discord_status_text(),
-                    switch_pill(
-                        "setting-discord-presence",
-                        preferences.enabled,
-                        cx.listener(|s, _, _, cx| {
-                            s.edit(|library| {
-                                library.discord.enabled = !library.discord.enabled;
-                                Ok(())
-                            });
-                            s.sync_discord(cx);
-                            cx.notify();
-                        }),
-                    ),
-                ))
-                .child(setting_tile(
-                    "Synced lyrics",
-                    "Show the current synced line in your Discord activity.",
-                    switch_pill(
-                        "setting-discord-lyrics",
-                        preferences.lyrics,
-                        cx.listener(|s, _, _, cx| {
-                            s.edit(|library| {
-                                library.discord.lyrics = !library.discord.lyrics;
-                                Ok(())
-                            });
-                            s.sync_discord(cx);
-                            cx.notify();
-                        }),
-                    ),
-                )),
-        )
+            .gap_6()
+            .child(self.settings_section_banner(
+                Icon::Forward,
+                "Keyboard Shortcuts",
+                "Global controls available anywhere in Sona.",
+                None,
+            ))
+            .child(Self::settings_group("PLAYBACK CONTROLS", rows(playback_keys)))
+            .child(Self::settings_group(
+                "NAVIGATION & WINDOW",
+                rows(nav_keys),
+            ))
     }
 }
 

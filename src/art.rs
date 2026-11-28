@@ -3,7 +3,7 @@ use crate::lyrics::Blur;
 use gpui::{App, Asset, AssetSource, Context, Image, ImageFormat, RenderImage, SharedString, Window};
 use std::{
     borrow::Cow,
-    collections::VecDeque,
+    collections::HashMap,
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -52,6 +52,28 @@ pub struct TheaterArtwork {
     pub loaded: std::time::Instant,
 }
 
+static SOFT_FADE_MASK: LazyLock<Vec<f32>> = LazyLock::new(|| {
+    let mut mask = vec![0.0_f32; 144 * 144];
+    for y in 0..144 {
+        let dy = y as f32 / 71.5 - 1.;
+        let dy2 = dy * dy;
+        for x in 0..144 {
+            let dx = x as f32 / 71.5 - 1.;
+            let radius = (dx * dx + dy2).sqrt();
+            let fade = ((0.94 - radius) / 0.68).clamp(0., 1.);
+            mask[y * 144 + x] = if fade <= 0. {
+                0.
+            } else {
+                fade * fade * (3. - 2. * fade)
+            };
+        }
+    }
+    mask
+});
+
+static SOFT_LIFT_LUT: LazyLock<[u8; 256]> =
+    LazyLock::new(|| std::array::from_fn(|v| (v as f32 * 1.34 + 12.).min(255.) as u8));
+
 impl TheaterArtwork {
     pub fn new(cover: &Arc<RenderImage>, blur: Blur, amount: u16) -> Option<Self> {
         use image::{Frame, ImageBuffer, Rgba, RgbaImage, imageops};
@@ -81,66 +103,92 @@ impl TheaterArtwork {
         });
         let amount = amount.min(160);
         let strength = f32::from(amount) / 5.5;
-        let resolved = match blur {
-            _ if amount == 0 => small.clone(),
-            Blur::Gaussian => imageops::blur(&small, strength),
+        let blurred = match blur {
+            _ if amount == 0 => None,
+            Blur::Gaussian => Some(imageops::blur(&small, strength)),
             Blur::Directional => {
-                let streaks = RgbaImage::from_fn(144, 144, |x, y| {
-                    let mut sum = [0_u32; 4];
-                    for tap in -6..=6 {
-                        let step = tap as f32 * strength / 4.;
-                        let sx = (x as f32 + step).clamp(0., 143.) as u32;
-                        let sy = (y as f32 + step * 0.45).clamp(0., 143.) as u32;
-                        for (sum, value) in sum.iter_mut().zip(small.get_pixel(sx, sy).0) {
-                            *sum += u32::from(value);
+                let src = small.as_raw();
+                let mut streaks_raw = vec![0u8; 144 * 144 * 4];
+                for y in 0..144 {
+                    for x in 0..144 {
+                        let mut sum = [0_u32; 4];
+                        for tap in -6..=6 {
+                            let step = tap as f32 * strength / 4.;
+                            let sx = (x as f32 + step).clamp(0., 143.) as usize;
+                            let sy = (y as f32 + step * 0.45).clamp(0., 143.) as usize;
+                            let idx = (sy * 144 + sx) * 4;
+                            sum[0] += u32::from(src[idx]);
+                            sum[1] += u32::from(src[idx + 1]);
+                            sum[2] += u32::from(src[idx + 2]);
+                            sum[3] += u32::from(src[idx + 3]);
                         }
+                        let dst = (y * 144 + x) * 4;
+                        streaks_raw[dst] = (sum[0] / 13) as u8;
+                        streaks_raw[dst + 1] = (sum[1] / 13) as u8;
+                        streaks_raw[dst + 2] = (sum[2] / 13) as u8;
+                        streaks_raw[dst + 3] = (sum[3] / 13) as u8;
                     }
-                    Rgba(sum.map(|value| (value / 13) as u8))
-                });
-                imageops::blur(&streaks, strength / 3.)
+                }
+                let streaks = RgbaImage::from_raw(144, 144, streaks_raw).unwrap();
+                Some(imageops::blur(&streaks, strength / 3.))
             }
             Blur::Liquid => {
                 let softened = imageops::blur(&small, strength / 2.5);
+                let src = softened.as_raw();
+                let mut raw = vec![0u8; 144 * 144 * 4];
                 let x_shift: [f32; 144] =
                     std::array::from_fn(|y| strength * (y as f32 / 22.).sin());
                 let y_shift: [f32; 144] =
                     std::array::from_fn(|x| strength * (x as f32 / 24.).cos());
-                RgbaImage::from_fn(144, 144, |x, y| {
-                    let sx = (x as f32 + x_shift[y as usize]).clamp(0., 143.) as u32;
-                    let sy = (y as f32 + y_shift[x as usize]).clamp(0., 143.) as u32;
-                    *softened.get_pixel(sx, sy)
-                })
+                for y in 0..144 {
+                    let xs = x_shift[y];
+                    for x in 0..144 {
+                        let sx = (x as f32 + xs).clamp(0., 143.) as usize;
+                        let sy = (y as f32 + y_shift[x]).clamp(0., 143.) as usize;
+                        let sidx = (sy * 144 + sx) * 4;
+                        let didx = (y * 144 + x) * 4;
+                        raw[didx..didx + 4].copy_from_slice(&src[sidx..sidx + 4]);
+                    }
+                }
+                RgbaImage::from_raw(144, 144, raw)
             }
             Blur::Bloom => {
                 let mut base = imageops::blur(&small, strength * 0.4);
                 let glow = imageops::blur(&small, strength * 1.4);
-                for (pixel, glow) in base.pixels_mut().zip(glow.pixels()) {
-                    for (pixel, glow) in pixel.0[..3].iter_mut().zip(glow.0) {
-                        *pixel = (f32::from(*pixel) * 0.65 + f32::from(glow) * 0.6).min(255.) as u8;
+                for (pixel, glow) in (*base)
+                    .chunks_exact_mut(4)
+                    .zip(glow.as_raw().chunks_exact(4))
+                {
+                    for i in 0..3 {
+                        pixel[i] =
+                            (f32::from(pixel[i]) * 0.65 + f32::from(glow[i]) * 0.6).min(255.) as u8;
                     }
                 }
-                base
+                Some(base)
             }
         };
-        let soft = RgbaImage::from_fn(144, 144, |x, y| {
-            let radius = ((x as f32 / 71.5 - 1.).powi(2) + (y as f32 / 71.5 - 1.).powi(2)).sqrt();
-            let fade = ((0.94 - radius) / 0.68).clamp(0., 1.);
-            if fade <= 0. {
-                return Rgba([0, 0, 0, 0]);
-            }
-            let [b, g, r, alpha] = resolved.get_pixel(x, y).0;
-            let lift = |value: u8| (f32::from(value) * 1.34 + 12.).min(255.) as u8;
-            Rgba([
-                lift(b),
-                lift(g),
-                lift(r),
-                (f32::from(alpha) * fade * fade * (3. - 2. * fade)) as u8,
-            ])
-        });
-        let image = if amount == 0 {
-            cover.clone()
-        } else {
-            Arc::new(RenderImage::new([Frame::new(resolved)]))
+        let resolved_ref = blurred.as_ref().unwrap_or(&small);
+        let mask = &*SOFT_FADE_MASK;
+        let lut = &*SOFT_LIFT_LUT;
+        let mut soft_raw = vec![0u8; 144 * 144 * 4];
+        for ((dst, src), &smooth) in soft_raw
+            .chunks_exact_mut(4)
+            .zip(resolved_ref.as_raw().chunks_exact(4))
+            .zip(mask.iter())
+        {
+            dst[0] = lut[usize::from(src[0])];
+            dst[1] = lut[usize::from(src[1])];
+            dst[2] = lut[usize::from(src[2])];
+            dst[3] = if smooth <= 0. {
+                0
+            } else {
+                (f32::from(src[3]) * smooth) as u8
+            };
+        }
+        let soft = RgbaImage::from_raw(144, 144, soft_raw).unwrap();
+        let image = match blurred {
+            Some(resolved) => Arc::new(RenderImage::new([Frame::new(resolved)])),
+            None => cover.clone(),
         };
         Some(Self {
             id: cover.id,
@@ -157,12 +205,12 @@ impl TheaterArtwork {
 
 struct Cover;
 impl Asset for Cover {
-    type Source = String;
+    type Source = Arc<str>;
     type Output = Option<Arc<RenderImage>>;
-    fn load(key: String, cx: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
+    fn load(key: Arc<str>, cx: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
         let renderer = cx.svg_renderer();
         async move {
-            let bytes = match key.as_str() {
+            let bytes = match &*key {
                 "hJQjWKq7vrc" => include_bytes!("../assets/home/icedancer.jpg").to_vec(),
                 "kiUsJJboQNM" => include_bytes!("../assets/home/cold-visions.jpg").to_vec(),
                 "HYaNTTOn41w" => include_bytes!("../assets/home/talk-nice.jpg").to_vec(),
@@ -208,7 +256,10 @@ impl Asset for Cover {
 }
 
 #[derive(Default)]
-pub struct Covers(VecDeque<String>);
+pub struct Covers {
+    entries: HashMap<Arc<str>, u64>,
+    tick: u64,
+}
 impl Covers {
     pub fn get(
         &mut self,
@@ -235,29 +286,29 @@ impl Covers {
         if url.is_empty() {
             return None;
         }
-        self.fetch(&url.to_owned(), window, cx).flatten()
+        self.fetch(url, window, cx).flatten()
     }
 
     pub fn preload_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<crate::Desk>) {
         if !url.is_empty() {
-            self.preload(&url.to_owned(), window, cx);
+            self.preload(url, window, cx);
         }
     }
 
     pub fn preload_track(&mut self, t: &Track, window: &mut Window, cx: &mut Context<crate::Desk>) {
         let key = if t.thumbnail.is_empty() {
-            &t.id
+            t.id.as_str()
         } else {
-            &t.thumbnail
+            t.thumbnail.as_str()
         };
         if !key.is_empty() {
             self.preload(key, window, cx);
         }
     }
 
-    fn preload(&mut self, key: &String, window: &mut Window, cx: &mut Context<crate::Desk>) {
-        self.touch(key, window, cx);
-        let (task, is_first) = cx.fetch_asset::<Cover>(key);
+    fn preload(&mut self, key: &str, window: &mut Window, cx: &mut Context<crate::Desk>) {
+        let key = self.touch(key, window, cx);
+        let (task, is_first) = cx.fetch_asset::<Cover>(&key);
         if is_first {
             let desk = cx.entity_id();
             window
@@ -269,30 +320,43 @@ impl Covers {
         }
     }
 
-    fn touch(&mut self, key: &String, window: &mut Window, cx: &mut App) {
-        if let Some(index) = self.0.iter().position(|k| k == key) {
-            let cached = self.0.remove(index).unwrap();
-            self.0.push_back(cached);
-            return;
+    fn touch(&mut self, key: &str, window: &mut Window, cx: &mut App) -> Arc<str> {
+        let stamp = self.tick;
+        self.tick = self.tick.wrapping_add(1);
+        if let Some((existing, entry_stamp)) = self.entries.get_key_value(key) {
+            let cached = existing.clone();
+            let _ = entry_stamp;
+            if let Some(slot) = self.entries.get_mut(&cached) {
+                *slot = stamp;
+            }
+            return cached;
         }
-        self.0.push_back(key.clone());
-        if self.0.len() > 128 {
-            if let Some(old) = self.0.pop_front() {
+        let cached: Arc<str> = Arc::from(key);
+        self.entries.insert(cached.clone(), stamp);
+        if self.entries.len() > 128 {
+            if let Some(old) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry_stamp)| *entry_stamp)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&old);
                 if let Some(Some(image)) = window.get_asset::<Cover>(&old, cx) {
                     cx.drop_image(image, Some(window));
                 }
                 cx.remove_asset::<Cover>(&old);
             }
         }
+        cached
     }
 
     fn fetch(
         &mut self,
-        key: &String,
+        key: &str,
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Option<Arc<RenderImage>>> {
-        self.touch(key, window, cx);
-        window.use_asset::<Cover>(key, cx)
+        let key = self.touch(key, window, cx);
+        window.use_asset::<Cover>(&key, cx)
     }
 }

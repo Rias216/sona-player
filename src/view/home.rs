@@ -18,6 +18,7 @@ pub(super) enum HomeTileKind {
     PlaylistShortcut {
         id: u64,
         name: String,
+        track_count: usize,
         tracks: Vec<Track>,
     },
     NightDriveShortcut,
@@ -295,7 +296,7 @@ pub(super) fn home_play_badge(icon: Icon, group: impl Into<SharedString>, visibl
         .absolute()
         .bottom(px(7.))
         .right(px(7.))
-        .size(px(34.))
+        .size(even_px(34.))
         .rounded(px(10.))
         .bg(rgb(ACCENT))
         .shadow_md()
@@ -320,19 +321,18 @@ impl Desk {
         let mut seen_artists = HashSet::new();
         let mut seen_albums = HashSet::new();
         let mut seen_tracks = HashSet::new();
-        let mut covers = Vec::new();
-        let tracks = self.mixes[index].tracks.clone();
+        let mut covers = Vec::with_capacity(4);
+        let (tracks, cover_cache) = (&self.mixes[index].tracks, &mut self.covers);
 
-        for track in &tracks {
+        for track in tracks {
             let key = track
-                .credits()
-                .into_iter()
-                .next()
+                .credits_cow()
+                .first()
                 .map_or_else(|| track.id.clone(), |a| crate::mixes::identity(&a.name));
             if !seen_artists.insert(key) {
                 continue;
             }
-            if let Some(image) = self.covers.get(track, window, cx) {
+            if let Some(image) = cover_cache.get(track, window, cx) {
                 seen_tracks.insert(track.id.clone());
                 if !track.album.is_empty() {
                     seen_albums.insert(crate::mixes::identity(&track.album));
@@ -344,7 +344,7 @@ impl Desk {
             }
         }
         if covers.len() < 4 {
-            for track in &tracks {
+            for track in tracks {
                 if seen_tracks.contains(&track.id) {
                     continue;
                 }
@@ -356,7 +356,7 @@ impl Desk {
                 if !seen_albums.insert(album_key) {
                     continue;
                 }
-                if let Some(image) = self.covers.get(track, window, cx) {
+                if let Some(image) = cover_cache.get(track, window, cx) {
                     seen_tracks.insert(track.id.clone());
                     covers.push(Some(image));
                     if covers.len() == 4 {
@@ -366,11 +366,11 @@ impl Desk {
             }
         }
         if covers.len() < 4 {
-            for track in &tracks {
+            for track in tracks {
                 if seen_tracks.contains(&track.id) {
                     continue;
                 }
-                if let Some(image) = self.covers.get(track, window, cx) {
+                if let Some(image) = cover_cache.get(track, window, cx) {
                     seen_tracks.insert(track.id.clone());
                     covers.push(Some(image));
                     if covers.len() == 4 {
@@ -446,13 +446,13 @@ impl Desk {
                         .object_fit(ObjectFit::Cover),
                 )
         } else {
-            let station = self.stations[index].clone();
+            let (station, cover_cache) = (&self.stations[index], &mut self.covers);
             let mut seen_albums = HashSet::new();
-            let mut loaded = Vec::new();
+            let mut loaded = Vec::with_capacity(4);
             let mut fallback = Vec::new();
 
-            for track in &station {
-                let cover = self.covers.get(track, window, cx);
+            for track in station {
+                let cover = cover_cache.get(track, window, cx);
                 let album_key = if track.album.is_empty() {
                     track.id.to_lowercase()
                 } else {
@@ -705,12 +705,24 @@ impl Desk {
             .filter(|p| p.favorite)
             .chain(self.library.data.playlists.iter().filter(|p| !p.favorite))
             .take(3)
-            .map(|p| (p.id, p.name.clone(), p.tracks.clone()))
+            .map(|p| {
+                (
+                    p.id,
+                    p.name.clone(),
+                    p.tracks.len(),
+                    p.tracks.iter().take(4).cloned().collect::<Vec<_>>(),
+                )
+            })
             .collect();
-        for (id, name, tracks) in playlists {
+        for (id, name, track_count, tracks) in playlists {
             cards.push((
                 format!("shortcut-pl:{id}"),
-                HomeTileKind::PlaylistShortcut { id, name, tracks },
+                HomeTileKind::PlaylistShortcut {
+                    id,
+                    name,
+                    track_count,
+                    tracks,
+                },
             ));
         }
 
@@ -810,7 +822,7 @@ impl Desk {
         let menu_track = track.clone();
         let menu_id = track.id.clone();
         let group: SharedString = format!("home-track-{}", track.id).into();
-        let artists = Self::artist_links("home-track-artists", track.credits(), cx);
+        let artists = Self::artist_links("home-track-artists", &track.credits_cow(), cx);
         let card = if art_size.is_some() {
             artwork_tile(
                 (ElementId::from("home-track"), track.id),
@@ -950,7 +962,12 @@ impl Desk {
                 Page::Liked,
                 cx,
             ),
-            HomeTileKind::PlaylistShortcut { id, name, tracks } => {
+            HomeTileKind::PlaylistShortcut {
+                id,
+                name,
+                track_count,
+                tracks,
+            } => {
                 let covers = tracks
                     .iter()
                     .take(4)
@@ -959,7 +976,7 @@ impl Desk {
                 self.home_shortcut(
                     ("shortcut-playlist", id),
                     name,
-                    song_count(tracks.len()),
+                    song_count(track_count),
                     playlist_mosaic(covers, QUICK_ART, 7.),
                     Page::Playlist(id),
                     cx,
@@ -1041,7 +1058,7 @@ impl Desk {
                     },
                 );
                 let label = if release.is_some() {
-                    Self::artist_links("continue-album-artists", track.credits(), cx)
+                    Self::artist_links("continue-album-artists", &track.credits_cow(), cx)
                 } else {
                     div().child("Artist").into_any_element()
                 };
@@ -1107,7 +1124,7 @@ impl Desk {
         let now = Instant::now();
         let reduced = self.library.data.lyrics.reduce_motion;
 
-        let (animating, shelf_h, draw_tiles, measured_cell, static_tiles) = {
+        let (animating, shelf_h, draw_tiles, measured_cell, static_kinds) = {
             let motion = self
                 .home_motion
                 .shelves
@@ -1128,115 +1145,140 @@ impl Desk {
             };
             let target_h =
                 (row_count as f32 * row_h + row_count.saturating_sub(1) as f32 * gap).max(row_h);
-            let target_slots: Vec<TileSlot> = specs
-                .iter()
-                .enumerate()
-                .map(|(i, (key, kind))| {
-                    let col = i % columns;
-                    let row = i / columns;
-                    TileSlot {
-                        key: key.clone(),
-                        x: col as f32 * (tile_w + gap),
-                        y: row as f32 * (row_h + gap),
-                        w: tile_w,
-                        art: target_art,
-                        kind: kind.clone(),
-                    }
-                })
-                .collect();
-
-            let keys_same = motion.tiles.len() == target_slots.len()
+            let keys_same = motion.tiles.len() == specs.len()
                 && motion
                     .tiles
                     .iter()
-                    .zip(&target_slots)
-                    .all(|(a, b)| a.key == b.key);
-            if !reduced && !motion.tiles.is_empty() && (motion.columns != columns || !keys_same) {
-                let (from_h, from_map) = motion.current_poses(now);
-                let new_keys: HashSet<&str> =
-                    target_slots.iter().map(|t| t.key.as_str()).collect();
-                let mut exiting = Vec::new();
-                for (key, slot) in &from_map {
-                    if !new_keys.contains(key.as_str()) {
-                        exiting.push(slot.clone());
-                    }
-                }
-                motion.transition = Some(ShelfTransition {
-                    started: now,
-                    from_shelf_h: from_h.max(row_h),
-                    from_tiles: from_map,
-                    exiting,
-                });
-            }
-
-            motion.columns = columns;
-            motion.last_art = target_art;
-            motion.last_shelf_h = target_h;
-            motion.tiles = target_slots.clone();
-            if motion.transition.is_none() {
+                    .zip(&specs)
+                    .all(|(a, (key, _))| a.key == *key);
+            if motion.transition.is_none()
+                && !motion.tiles.is_empty()
+                && motion.columns == columns
+                && keys_same
+                && (motion.last_art - target_art).abs() < 0.01
+                && (motion.last_shelf_h - target_h).abs() < 0.01
+            {
                 motion.measured_for_art = target_art;
-            }
+                (
+                    false,
+                    target_h,
+                    Vec::new(),
+                    motion.measured_h.clone(),
+                    specs.into_iter().map(|(_, kind)| kind).collect::<Vec<_>>(),
+                )
+            } else {
+                let target_slots: Vec<TileSlot> = specs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (key, kind))| {
+                        let col = i % columns;
+                        let row = i / columns;
+                        TileSlot {
+                            key,
+                            x: col as f32 * (tile_w + gap),
+                            y: row as f32 * (row_h + gap),
+                            w: tile_w,
+                            art: target_art,
+                            kind,
+                        }
+                    })
+                    .collect();
 
-            let mut anim = None;
-            if let Some(tr) = &motion.transition {
-                let elapsed = now.duration_since(tr.started).as_secs_f32();
-                if elapsed < HOME_REFLOW_SECS {
-                    let t = (elapsed / HOME_REFLOW_SECS).clamp(0., 1.);
-                    let ease = 1. - (1. - t).powi(3);
-                    let cur_h = tr.from_shelf_h + (target_h - tr.from_shelf_h) * ease;
-                    let mut list = Vec::with_capacity(tr.exiting.len() + target_slots.len());
-                    if elapsed < HOME_EXIT_SECS {
-                        let exit_t = (elapsed / HOME_EXIT_SECS).clamp(0., 1.);
-                        let fade = (1. - exit_t).powi(2);
-                        for ex in &tr.exiting {
-                            list.push(DrawTile {
-                                x: ex.x,
-                                y: ex.y + exit_t * 6.,
-                                w: ex.w,
-                                art: ex.art,
-                                alpha: fade,
-                                kind: ex.kind.clone(),
-                            });
+                if !reduced && !motion.tiles.is_empty() && (motion.columns != columns || !keys_same)
+                {
+                    let (from_h, from_map) = motion.current_poses(now);
+                    let new_keys: HashSet<&str> =
+                        target_slots.iter().map(|t| t.key.as_str()).collect();
+                    let mut exiting = Vec::new();
+                    for (key, slot) in &from_map {
+                        if !new_keys.contains(key.as_str()) {
+                            exiting.push(slot.clone());
                         }
                     }
-                    for slot in &target_slots {
-                        if let Some(prev) = tr.from_tiles.get(&slot.key) {
-                            list.push(DrawTile {
-                                x: prev.x + (slot.x - prev.x) * ease,
-                                y: prev.y + (slot.y - prev.y) * ease,
-                                w: prev.w + (slot.w - prev.w) * ease,
-                                art: prev.art + (slot.art - prev.art) * ease,
-                                alpha: 1.,
-                                kind: slot.kind.clone(),
-                            });
-                        } else {
-                            let enter_t = ((t - 0.10) / 0.90).clamp(0., 1.);
-                            let enter_ease = 1. - (1. - enter_t).powi(3);
-                            list.push(DrawTile {
-                                x: slot.x,
-                                y: slot.y + (1. - enter_ease) * 10.,
-                                w: slot.w,
-                                art: slot.art,
-                                alpha: enter_ease,
-                                kind: slot.kind.clone(),
-                            });
-                        }
-                    }
-                    anim = Some((cur_h, list));
-                } else {
-                    motion.transition = None;
+                    motion.transition = Some(ShelfTransition {
+                        started: now,
+                        from_shelf_h: from_h.max(row_h),
+                        from_tiles: from_map,
+                        exiting,
+                    });
                 }
-            }
 
-            let cell = motion.measured_h.clone();
-            match anim {
-                Some((h, list)) => (true, h, list, cell, Vec::new()),
-                None => (false, target_h, Vec::new(), cell, target_slots),
+                motion.columns = columns;
+                motion.last_art = target_art;
+                motion.last_shelf_h = target_h;
+                motion.tiles = target_slots.clone();
+                if motion.transition.is_none() {
+                    motion.measured_for_art = target_art;
+                }
+
+                let mut anim = None;
+                if let Some(tr) = &motion.transition {
+                    let elapsed = now.duration_since(tr.started).as_secs_f32();
+                    if elapsed < HOME_REFLOW_SECS {
+                        let t = (elapsed / HOME_REFLOW_SECS).clamp(0., 1.);
+                        let ease = 1. - (1. - t).powi(3);
+                        let cur_h = tr.from_shelf_h + (target_h - tr.from_shelf_h) * ease;
+                        let mut list = Vec::with_capacity(tr.exiting.len() + target_slots.len());
+                        if elapsed < HOME_EXIT_SECS {
+                            let exit_t = (elapsed / HOME_EXIT_SECS).clamp(0., 1.);
+                            let fade = (1. - exit_t).powi(2);
+                            for ex in &tr.exiting {
+                                list.push(DrawTile {
+                                    x: ex.x,
+                                    y: ex.y + exit_t * 6.,
+                                    w: ex.w,
+                                    art: ex.art,
+                                    alpha: fade,
+                                    kind: ex.kind.clone(),
+                                });
+                            }
+                        }
+                        for slot in &target_slots {
+                            if let Some(prev) = tr.from_tiles.get(&slot.key) {
+                                list.push(DrawTile {
+                                    x: prev.x + (slot.x - prev.x) * ease,
+                                    y: prev.y + (slot.y - prev.y) * ease,
+                                    w: prev.w + (slot.w - prev.w) * ease,
+                                    art: prev.art + (slot.art - prev.art) * ease,
+                                    alpha: 1.,
+                                    kind: slot.kind.clone(),
+                                });
+                            } else {
+                                let enter_t = ((t - 0.10) / 0.90).clamp(0., 1.);
+                                let enter_ease = 1. - (1. - enter_t).powi(3);
+                                list.push(DrawTile {
+                                    x: slot.x,
+                                    y: slot.y + (1. - enter_ease) * 10.,
+                                    w: slot.w,
+                                    art: slot.art,
+                                    alpha: enter_ease,
+                                    kind: slot.kind.clone(),
+                                });
+                            }
+                        }
+                        anim = Some((cur_h, list));
+                    } else {
+                        motion.transition = None;
+                    }
+                }
+
+                let cell = motion.measured_h.clone();
+                match anim {
+                    Some((h, list)) => (true, h, list, cell, Vec::new()),
+                    None => (
+                        false,
+                        target_h,
+                        Vec::new(),
+                        cell,
+                        target_slots.into_iter().map(|slot| slot.kind).collect(),
+                    ),
+                }
             }
         };
 
         if animating {
             window.request_animation_frame();
+            self.raf_requested = true;
             let mut layer = div().relative().w_full().h(px(shelf_h)).overflow_hidden();
             for item in draw_tiles {
                 let card = self.render_home_tile(item.kind, item.art, window, cx);
@@ -1253,9 +1295,9 @@ impl Desk {
             return layer;
         }
 
-        let elements = static_tiles
+        let elements = static_kinds
             .into_iter()
-            .map(|slot| self.render_home_tile(slot.kind, slot.art, window, cx))
+            .map(|kind| self.render_home_tile(kind, target_art, window, cx))
             .collect::<Vec<_>>();
         let mut grid = shelf(elements, columns, gap);
         grid = grid.on_children_prepainted(move |children, _, _| {
@@ -1385,10 +1427,9 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> Div {
         let mut shelves = div().flex().flex_col().gap(px(22.));
-        let recent = self.library.data.recent.clone();
-        let displayed: Vec<Track> = if recent.is_empty() {
+        let displayed_ids: Vec<String> = if self.library.data.recent.is_empty() {
             let starters = self.home_tracks(&[Page::Home, Page::Featured], columns);
-            let tracks: Vec<_> = starters.iter().map(|(_, _, t)| t.clone()).collect();
+            let ids: Vec<String> = starters.iter().map(|(_, _, t)| t.id.clone()).collect();
             if !starters.is_empty() {
                 let cards = self.home_track_shelf(
                     "home-start",
@@ -1407,9 +1448,17 @@ impl Desk {
                     cx,
                 ));
             }
-            tracks
+            ids
         } else {
-            let cards = self.keep_listening(width, &recent, columns, size, window, cx);
+            let ids: Vec<String> = self
+                .library
+                .data
+                .recent
+                .iter()
+                .take(columns)
+                .map(|t| t.id.clone())
+                .collect();
+            let cards = self.keep_listening(width, columns, size, window, cx);
             shelves = shelves.when_some(cards, |shelves, cards| {
                 shelves.child(self.home_section(
                     "Keep Listening",
@@ -1419,13 +1468,13 @@ impl Desk {
                     cx,
                 ))
             });
-            recent.into_iter().take(columns).collect()
+            ids
         };
 
         let featured: Vec<_> = self
             .home_tracks(&[Page::Featured], usize::MAX)
             .into_iter()
-            .filter(|(_, _, track)| !displayed.iter().any(|shown| shown.id == track.id))
+            .filter(|(_, _, track)| !displayed_ids.iter().any(|shown_id| shown_id == &track.id))
             .take(columns)
             .collect();
         if featured.is_empty() {
@@ -1453,16 +1502,17 @@ impl Desk {
     fn keep_listening(
         &mut self,
         width: f32,
-        recent: &[Track],
         columns: usize,
         size: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let mut seen = HashSet::new();
-        let mut specs = Vec::new();
-        for track in recent {
-            let Some(artist) = track.credits().into_iter().next() else {
+        let mut specs = Vec::with_capacity(columns);
+        let recent_len = self.library.data.recent.len();
+        for i in 0..recent_len {
+            let track = &self.library.data.recent[i];
+            let Some(artist) = track.credits_cow().first().cloned() else {
                 continue;
             };
             let release = self.album_for_track(track);
@@ -1878,7 +1928,7 @@ impl Desk {
                         let release = self.album_for_track(&track);
                         let artist = track.artist.clone();
                         let subtitle =
-                            Self::artist_links("album-index-artists", track.credits(), cx);
+                            Self::artist_links("album-index-artists", &track.credits_cow(), cx);
                         surface()
                             .id(("library-group", index))
                             .h(px(74.))

@@ -54,7 +54,7 @@ pub struct ArtistRelease {
     pub thumbnail: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct RelatedArtist {
     pub browse_id: String,
     pub name: String,
@@ -95,6 +95,13 @@ impl Track {
             thumbnail: self.thumbnail.clone(),
             ..Default::default()
         })
+    }
+
+    pub fn credits_cow(&self) -> std::borrow::Cow<'_, [ArtistCredit]> {
+        if !self.artist_credits.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.artist_credits);
+        }
+        std::borrow::Cow::Owned(self.credits())
     }
 
     pub fn credits(&self) -> Vec<ArtistCredit> {

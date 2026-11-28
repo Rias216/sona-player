@@ -20,7 +20,7 @@ impl Desk {
     ) -> Div {
         let play_circle = div()
             .id("artist-play")
-            .size(px(50.))
+            .size(even_px(50.))
             .rounded_full()
             .bg(rgb(if count > 0 { ACCENT } else { 0x2e2e2e }))
             .flex()
@@ -239,44 +239,123 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(state) = self.artists.get(&key).cloned() else {
-            return div()
-                .px_6()
-                .py_8()
-                .text_sm()
-                .text_color(rgb(TEXT_MUTED))
-                .child("Select an artist to view their profile.")
-                .into_any_element();
-        };
+        let width = f32::from(window.viewport_size().width) / UI_SCALE - side_width - 48.;
+        let columns = ((width / 205.) as usize).clamp(3, 8);
+        let card_size = ((width + CARD_GAP) / columns as f32 - CARD_GAP - ART_PADDING * 2. - 2.)
+            .max(96.)
+            .round();
 
-        let profile = state.profile.as_ref();
-        let name = profile
-            .map(|p| p.name.clone())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| state.name.clone());
-        let browse_id = profile
-            .map(|p| p.browse_id.clone())
-            .or_else(|| state.browse_id.clone())
-            .unwrap_or_default();
-        let banner_url = profile.map(|p| p.banner.clone()).unwrap_or_default();
-        let avatar_url = profile
-            .map(|p| p.avatar.clone())
-            .filter(|u| !u.is_empty())
-            .unwrap_or_else(|| state.fallback_avatar.clone());
+        let (
+            name,
+            browse_id,
+            banner_url,
+            avatar_url,
+            listeners,
+            loading,
+            error,
+            track_count,
+            show_all_popular,
+            popular_tracks,
+            discog_info,
+            discography_changed,
+            related,
+            bio,
+            bio_stats,
+        ) = {
+            let Some(state) = self.artists.get(&key) else {
+                return div()
+                    .px_6()
+                    .py_8()
+                    .text_sm()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("Select an artist to view their profile.")
+                    .into_any_element();
+            };
+
+            let profile = state.profile.as_ref();
+            let name = profile
+                .map(|p| &p.name)
+                .filter(|n| !n.is_empty())
+                .unwrap_or(&state.name)
+                .clone();
+            let browse_id = profile
+                .map(|p| p.browse_id.clone())
+                .or_else(|| state.browse_id.clone())
+                .unwrap_or_default();
+            let banner_url = profile.map(|p| p.banner.clone()).unwrap_or_default();
+            let avatar_url = profile
+                .map(|p| &p.avatar)
+                .filter(|u| !u.is_empty())
+                .unwrap_or(&state.fallback_avatar)
+                .clone();
+            let listeners = profile
+                .map(|p| p.listeners.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let max_shown = if state.show_all_popular {
+                state.tracks.len().min(25)
+            } else {
+                5
+            };
+            let popular_tracks: Vec<Track> = state.tracks.iter().take(max_shown).cloned().collect();
+            let discog_info = profile.and_then(|p| {
+                let has_albums = !p.albums.is_empty();
+                let has_singles = !p.singles.is_empty();
+                (has_albums || has_singles).then(|| {
+                    let tab = if state.discography_tab == 1 && has_singles {
+                        1
+                    } else if has_albums {
+                        0
+                    } else {
+                        1
+                    };
+                    let releases: Vec<_> = if tab == 0 { &p.albums } else { &p.singles }
+                        .iter()
+                        .take(columns * 2)
+                        .cloned()
+                        .collect();
+                    (has_albums, has_singles, tab, releases)
+                })
+            });
+            let related: Vec<_> = profile
+                .map(|p| p.related.iter().take(columns).cloned().collect())
+                .unwrap_or_default();
+            let bio = profile.map(|p| p.bio.clone()).unwrap_or_default();
+            let bio_stats = profile.map(|p| p.bio_stats.clone()).unwrap_or_default();
+            (
+                name,
+                browse_id,
+                banner_url,
+                avatar_url,
+                listeners,
+                state.loading,
+                profile.is_none().then(|| state.error.clone()).flatten(),
+                state.tracks.len(),
+                state.show_all_popular,
+                popular_tracks,
+                discog_info,
+                state.discography_changed,
+                related,
+                bio,
+                bio_stats,
+            )
+        };
+        let cover_hint = if avatar_url.is_empty() {
+            banner_url.clone()
+        } else {
+            avatar_url.clone()
+        };
         let banner_img = self.covers.get_url(&banner_url, window, cx);
         let avatar_img = self.covers.get_url(&avatar_url, window, cx);
 
         let mut meta_parts = Vec::new();
-        if let Some(listeners) = profile
-            .map(|p| p.listeners.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            meta_parts.push(listeners.to_owned());
+        if let Some(listeners) = listeners {
+            meta_parts.push(listeners);
         }
-        if !state.tracks.is_empty() {
-            meta_parts.push(format!("{} popular songs", state.tracks.len()));
+        if track_count > 0 {
+            meta_parts.push(format!("{track_count} popular songs"));
         }
-        if state.loading {
+        if loading {
             meta_parts.push("Loading profile…".to_owned());
         }
         let subtitle = if meta_parts.is_empty() {
@@ -397,12 +476,8 @@ impl Desk {
             page,
             name.clone(),
             browse_id,
-            if avatar_url.is_empty() {
-                banner_url
-            } else {
-                avatar_url
-            },
-            state.tracks.len(),
+            cover_hint,
+            track_count,
             is_playing,
             is_loaded,
             following,
@@ -411,7 +486,7 @@ impl Desk {
 
         let mut body = div().flex().flex_col().pb_6().child(hero).child(actions);
 
-        if let Some(error) = state.error.filter(|_| state.profile.is_none()) {
+        if let Some(error) = error {
             body = body.child(
                 surface()
                     .mx_6()
@@ -438,30 +513,25 @@ impl Desk {
                 .child("Popular"),
         );
 
-        if state.tracks.is_empty() {
+        if popular_tracks.is_empty() {
             body = body.child(
                 surface()
                     .mx_6()
                     .p_5()
                     .text_sm()
                     .text_color(rgb(TEXT_MUTED))
-                    .child(if state.loading {
+                    .child(if loading {
                         "Loading popular songs…"
                     } else {
                         "No songs found for this artist."
                     }),
             );
         } else {
-            let max_shown = if state.show_all_popular {
-                state.tracks.len().min(25)
-            } else {
-                5
-            };
-            for (i, track) in state.tracks.iter().take(max_shown).cloned().enumerate() {
+            for (i, track) in popular_tracks.into_iter().enumerate() {
                 body = body.child(self.render_track_row(i, track, compact, window, cx));
             }
-            if state.tracks.len() > 5 {
-                let expanded = state.show_all_popular;
+            if track_count > 5 {
+                let expanded = show_all_popular;
                 body = body.child(
                     div().px_6().pt_2().flex().child(
                         div()
@@ -486,29 +556,7 @@ impl Desk {
             }
         }
 
-        // Discography (Albums / Singles & EPs) & Related artists
-        let width = f32::from(window.viewport_size().width) / UI_SCALE - side_width - 48.;
-        let columns = ((width / 205.) as usize).clamp(3, 8);
-        let card_size = ((width + CARD_GAP) / columns as f32 - CARD_GAP - ART_PADDING * 2. - 2.)
-            .max(96.)
-            .round();
-
-        if let Some(profile) = profile.cloned() {
-            let has_albums = !profile.albums.is_empty();
-            let has_singles = !profile.singles.is_empty();
-            if has_albums || has_singles {
-                let tab = if state.discography_tab == 1 && has_singles {
-                    1
-                } else if has_albums {
-                    0
-                } else {
-                    1
-                };
-                let releases = if tab == 0 {
-                    profile.albums
-                } else {
-                    profile.singles
-                };
+        if let Some((has_albums, has_singles, tab, releases)) = discog_info {
                 let mut tabs = div().flex().items_center().gap_2();
                 if has_albums {
                     tabs = tabs.child(pill_btn(
@@ -544,7 +592,6 @@ impl Desk {
                 }
                 let cards: Vec<_> = releases
                     .into_iter()
-                    .take(columns * 2)
                     .enumerate()
                     .map(|(slot, release)| {
                         self.render_artist_release_card(
@@ -559,11 +606,12 @@ impl Desk {
                     .collect();
 
                 let mut discog_shelf = div().relative().child(shelf(cards, columns, CARD_GAP));
-                if let Some((started, dir)) = state.discography_changed {
+                if let Some((started, dir)) = discography_changed {
                     let elapsed = started.elapsed().as_secs_f32();
                     const TAB_ANIM_SECS: f32 = 0.20;
                     if elapsed < TAB_ANIM_SECS && !self.library.data.lyrics.reduce_motion {
                         window.request_animation_frame();
+                        self.raf_requested = true;
                         let t = (elapsed / TAB_ANIM_SECS).clamp(0., 1.);
                         let ease = 1. - (1. - t).powi(3);
                         discog_shelf = discog_shelf
@@ -597,13 +645,11 @@ impl Desk {
                         )
                         .child(discog_shelf),
                 );
-            }
+        }
 
-            if !profile.related.is_empty() {
-                let cards: Vec<_> = profile
-                    .related
+        if !related.is_empty() {
+                let cards: Vec<_> = related
                     .into_iter()
-                    .take(columns)
                     .enumerate()
                     .map(|(slot, rel)| {
                         self.render_related_artist_card(slot, rel, card_size, window, cx)
@@ -625,9 +671,9 @@ impl Desk {
                         )
                         .child(shelf(cards, columns, CARD_GAP)),
                 );
-            }
+        }
 
-            if !profile.bio.is_empty() {
+        if !bio.is_empty() {
                 body = body.child(
                     surface()
                         .mx_6()
@@ -648,12 +694,12 @@ impl Desk {
                                         .text_color(rgb(TEXT_HEADING))
                                         .child("About"),
                                 )
-                                .when(!profile.bio_stats.is_empty(), |el| {
+                                .when(!bio_stats.is_empty(), |el| {
                                     el.child(
                                         div()
                                             .text_xs()
                                             .text_color(rgb(TEXT_MUTED))
-                                            .child(profile.bio_stats),
+                                            .child(bio_stats),
                                     )
                                 }),
                         )
@@ -662,10 +708,9 @@ impl Desk {
                                 .text_sm()
                                 .line_height(text_px(21.))
                                 .text_color(rgb(TEXT_MUTED))
-                                .child(profile.bio),
+                                .child(bio),
                         ),
                 );
-            }
         }
 
         body.into_any_element()
@@ -678,40 +723,59 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(state) = self.albums.get(&key).cloned() else {
-            return div()
-                .px_6()
-                .py_8()
-                .text_sm()
-                .text_color(rgb(TEXT_MUTED))
-                .child("Album unavailable.")
-                .into_any_element();
+        let (cover_url, title, subtitle, loading, error, tracks, artist_links_el, artist_empty) = {
+            let Some(state) = self.albums.get(&key) else {
+                return div()
+                    .px_6()
+                    .py_8()
+                    .text_sm()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child("Album unavailable.")
+                    .into_any_element();
+            };
+            let artist_links_el = if !state.artist_credits.is_empty() {
+                (!state.artist_credits.is_empty())
+                    .then(|| Self::artist_links("album-artists", &state.artist_credits, cx))
+            } else if !state.artist.is_empty() {
+                let credits = Track {
+                    artist: state.artist.clone(),
+                    ..Default::default()
+                }
+                .credits();
+                (!credits.is_empty()).then(|| Self::artist_links("album-artists", &credits, cx))
+            } else {
+                None
+            };
+            (
+                state.cover.clone(),
+                state.title.clone(),
+                state.subtitle.clone(),
+                state.loading,
+                state.error.clone(),
+                state.tracks.clone(),
+                artist_links_el,
+                state.artist.is_empty(),
+            )
         };
 
         let art_sz = if compact { 128. } else { 172. };
-        let cover_img = self.covers.get_url(&state.cover, window, cx);
+        let cover_img = self.covers.get_url(&cover_url, window, cx);
         let art_el = cover_tile(cover_img, art_sz, 8.).shadow_2xl();
         let page = Page::Album(key);
-        let count = state.tracks.len();
+        let count = tracks.len();
         let is_playing = self.state.playing && self.context == page;
         let is_loaded = self.state.track.is_some() && self.context == page;
 
         let mut meta = Vec::new();
-        if !state.subtitle.is_empty() {
-            meta.push(state.subtitle.clone());
+        if !subtitle.is_empty() {
+            meta.push(subtitle);
         }
         if count > 0 {
             meta.push(song_count(count));
-        } else if state.loading {
+        } else if loading {
             meta.push("Loading tracks…".into());
         }
         let meta_line = meta.join(" · ");
-        let credits = Track {
-            artist: state.artist.clone(),
-            artist_credits: state.artist_credits.clone(),
-            ..Default::default()
-        }
-        .credits();
 
         let hero = div()
             .mx_6()
@@ -756,24 +820,20 @@ impl Desk {
                                     .line_height(px(if compact { 32. } else { 44. }))
                                     .font_weight(FontWeight::BOLD)
                                     .truncate()
-                                    .child(state.title.clone()),
+                                    .child(title),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .when(!credits.is_empty(), |el| {
+                                    .when_some(artist_links_el, |el, links| {
                                         el.child(
                                             div()
                                                 .text_sm()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(TEXT))
-                                                .child(Self::artist_links(
-                                                    "album-artists",
-                                                    credits,
-                                                    cx,
-                                                )),
+                                                .child(links),
                                         )
                                     })
                                     .when(!meta_line.is_empty(), |el| {
@@ -782,7 +842,7 @@ impl Desk {
                                                 .text_sm()
                                                 .text_color(rgb(TEXT_MUTED))
                                                 .truncate()
-                                                .child(if state.artist.is_empty() {
+                                                .child(if artist_empty {
                                                     meta_line
                                                 } else {
                                                     format!("· {meta_line}")
@@ -854,16 +914,16 @@ impl Desk {
             );
 
         let mut body = div().flex().flex_col().pb_6().child(hero);
-        if state.tracks.is_empty() {
+        if tracks.is_empty() {
             body = body.child(
                 surface()
                     .mx_6()
                     .p_6()
                     .text_sm()
                     .text_color(rgb(TEXT_MUTED))
-                    .child(if let Some(error) = state.error {
+                    .child(if let Some(error) = error {
                         format!("Could not load album tracks ({error}).")
-                    } else if state.loading {
+                    } else if loading {
                         "Loading album tracks…".into()
                     } else {
                         "No tracks found for this album.".into()
@@ -871,7 +931,7 @@ impl Desk {
             );
         } else {
             body = body.child(self.render_table_header(compact));
-            for (index, track) in state.tracks.into_iter().enumerate() {
+            for (index, track) in tracks.into_iter().enumerate() {
                 body = body.child(self.render_track_row(index, track, compact, window, cx));
             }
         }

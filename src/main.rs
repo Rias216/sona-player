@@ -21,7 +21,8 @@ use catalog::{
 };
 use gpui::{prelude::*, *};
 use library::{
-    Collection, FollowedArtist, Library, PlaybackPreferences, Repeat, ResumePoint, ShuffleMode,
+    Collection, FollowedArtist, Library, PlaybackPreferences, Repeat, ResumePoint,
+    SearchHistoryEntry, ShuffleMode,
 };
 use player::{Event, Message, State};
 use serde_json::json;
@@ -34,6 +35,15 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsSection {
+    Audio,
+    Appearance,
+    Lyrics,
+    Integrations,
+    Shortcuts,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -231,6 +241,7 @@ struct Desk {
     featured: Vec<Track>,
     starters: Vec<Track>,
     mixes: [mixes::Mix; 3],
+    daily_day: u64,
     mix_discovery: mixes::MixDiscovery,
     mix_jobs: async_channel::Sender<mixes::MixJob>,
     stations: [Vec<Track>; 3],
@@ -243,7 +254,9 @@ struct Desk {
     found: Vec<Track>,
     found_artists: Vec<RelatedArtist>,
     library: Collection,
+    liked_ids: HashSet<String>,
     artists: HashMap<u64, ArtistPageState>,
+    album_lookup: HashMap<String, Vec<(String, String, ArtistRelease)>>,
     albums: HashMap<u64, AlbumPageState>,
     catalog: Catalog,
     events_tx: async_channel::Sender<Event>,
@@ -266,6 +279,10 @@ struct Desk {
     search_selection: Option<usize>,
     search_scroll: ScrollHandle,
     search_bounds: Cell<Option<Bounds<Pixels>>>,
+    search_motion: Option<(Instant, bool)>,
+    search_results_at: Option<Instant>,
+    search_pending_since: Option<Instant>,
+    progress_display: Option<(String, f32, Instant)>,
     request: u64,
     notice: String,
     feedback: String,
@@ -273,6 +290,7 @@ struct Desk {
     state: State,
     updated: Instant,
     tick: Option<(Instant, Task<()>)>,
+    raf_requested: bool,
     covers: art::Covers,
     scroll: ScrollHandle,
     track_rows_top: Option<Pixels>,
@@ -291,7 +309,7 @@ struct Desk {
     discord_status: discord::Status,
     discord_lyric_tick: Option<Task<()>>,
     theater: lyrics::TheaterState,
-    settings_lyrics: bool,
+    settings_section: SettingsSection,
     show_remaining: bool,
     last_preload: Option<String>,
     last_warm: Option<String>,
@@ -440,14 +458,20 @@ impl Desk {
         self.dialog = None;
         if !self.editing_search {
             self.editing_search = true;
+            self.search_motion = (!self.library.data.lyrics.reduce_motion)
+                .then(|| (Instant::now(), true));
             if !self.search_pending && !self.found.is_empty() {
                 self.warm_search_results();
             }
         }
     }
     fn close_search(&mut self) {
-        if self.editing_search && self.page != Page::Search {
-            let _ = self.player.send(Message::WarmSearch(Vec::new()));
+        if self.editing_search {
+            if self.page != Page::Search {
+                let _ = self.player.send(Message::WarmSearch(Vec::new()));
+            }
+            self.search_motion = (!self.library.data.lyrics.reduce_motion)
+                .then(|| (Instant::now(), false));
         }
         self.editing_search = false;
         self.search_input.selected = false;
@@ -707,19 +731,17 @@ impl Desk {
         if track.album.is_empty() {
             return None;
         }
-        let artists = track.credits();
-        self.artists
-            .values()
-            .filter_map(|entry| entry.profile.as_ref())
-            .filter(|profile| {
+        let candidates = self.album_lookup.get(&track.album.to_ascii_lowercase())?;
+        let artists = track.credits_cow();
+        candidates
+            .iter()
+            .find(|(browse_id, artist_name, _)| {
                 artists.iter().any(|artist| {
-                    (!artist.browse_id.is_empty() && artist.browse_id == profile.browse_id)
-                        || artist.name.eq_ignore_ascii_case(&profile.name)
+                    (!artist.browse_id.is_empty() && artist.browse_id == *browse_id)
+                        || artist.name.eq_ignore_ascii_case(artist_name)
                 })
             })
-            .flat_map(|profile| profile.albums.iter().chain(&profile.singles))
-            .find(|release| release.title.eq_ignore_ascii_case(&track.album))
-            .cloned()
+            .map(|(_, _, release)| release.clone())
     }
     fn open_album(&mut self, release: ArtistRelease, artist_name: String, cx: &mut Context<Self>) {
         if let Some(key) = self.prepare_album(release, artist_name, true) {
@@ -842,6 +864,29 @@ impl Desk {
                     profile.albums.iter().take(4).cloned().collect()
                 } else {
                     profile.albums.iter().take(2).cloned().collect()
+                };
+                for release in profile.albums.iter().chain(&profile.singles) {
+                    if release.title.is_empty() {
+                        continue;
+                    }
+                    let bucket = self
+                        .album_lookup
+                        .entry(release.title.to_ascii_lowercase())
+                        .or_default();
+                    if !bucket.iter().any(|(bid, pname, existing)| {
+                        existing.browse_id == release.browse_id
+                            && (*bid == profile.browse_id
+                                || pname.eq_ignore_ascii_case(&profile.name))
+                    }) {
+                        bucket.push((
+                            profile.browse_id.clone(),
+                            profile.name.clone(),
+                            release.clone(),
+                        ));
+                    }
+                }
+                let Some(entry) = self.artists.get_mut(&key) else {
+                    return;
                 };
                 entry.profile = Some(profile);
                 entry.error = None;
@@ -1103,13 +1148,6 @@ impl Desk {
         let active_id = current_override
             .map(str::to_owned)
             .or_else(|| self.state.track.as_ref().map(|t| t.id.clone()));
-        let mut extra = Vec::new();
-        for mix in &self.mixes {
-            extra.extend(mix.tracks.iter().cloned());
-        }
-        for station in &self.stations {
-            extra.extend(station.iter().cloned());
-        }
         self.upcoming = mixes::build_endless_queue(
             &self.session_taste,
             &self.library.data,
@@ -1117,7 +1155,8 @@ impl Desk {
             &self.playback_cycle,
             &self.starters,
             &self.featured,
-            &extra,
+            &self.mixes,
+            &self.stations,
             active_id.as_deref(),
             &self.queue,
             18,
@@ -1278,12 +1317,29 @@ impl Desk {
         }
         let _ = self.player.send(Message::Volume(self.volume));
     }
+    fn sync_loudness(&self) {
+        let playback = self.library.data.playback;
+        let _ = self.player.send(Message::Loudness {
+            enabled: playback.loudness_normalization,
+            target_lufs: playback.loudness_target_lufs,
+            boost_quiet: playback.loudness_boost,
+        });
+    }
+
+    fn sync_equalizer(&self) {
+        let _ = self
+            .player
+            .send(Message::Equalizer(self.library.data.playback.equalizer));
+    }
+
     fn save_playback_preferences(&mut self) {
+        let current = self.library.data.playback;
         let preferences = PlaybackPreferences {
             volume: self.volume,
             audible_volume: self.audible_volume,
             shuffle: self.shuffle,
             repeat: self.repeat,
+            ..current
         };
         self.edit(|library| {
             library.playback = preferences;
@@ -1367,7 +1423,12 @@ impl Desk {
         }
     }
     fn like(&mut self, t: Track) {
-        let now_liked = !self.library.data.liked.iter().any(|s| s.id == t.id);
+        let now_liked = if self.liked_ids.remove(&t.id) {
+            false
+        } else {
+            self.liked_ids.insert(t.id.clone());
+            true
+        };
         let t_saved = t.clone();
         self.edit(move |lib| {
             if let Some(i) = lib.liked.iter().position(|s| s.id == t_saved.id) {
@@ -1501,13 +1562,17 @@ impl Desk {
             self.found.clear();
             self.found_artists.clear();
             self.notice.clear();
+            self.search_pending_since = None;
+            self.search_results_at = None;
             self.search_scroll.set_offset(point(px(0.), px(0.)));
             if self.page == Page::Search {
                 self.scroll.set_offset(point(px(0.), px(0.)));
             }
         } else if immediate {
+            self.search_pending_since.get_or_insert_with(Instant::now);
             self.dispatch_search();
         } else {
+            self.search_pending_since.get_or_insert_with(Instant::now);
             self.notice = "Searching…".into();
             let request = self.request;
             self.search_debounce = Some(cx.spawn(async move |weak, cx| {
@@ -1527,16 +1592,51 @@ impl Desk {
             .search
             .force_send(Some((self.request, self.search_query.clone())));
     }
+    fn record_search_entry(&mut self, entry: SearchHistoryEntry) {
+        self.edit(move |library| {
+            library::push_search_history(&mut library.search_history, entry);
+            Ok(())
+        });
+    }
+
+    fn record_search_history(&mut self, query: &str) {
+        self.record_search_entry(SearchHistoryEntry {
+            query: query.to_owned(),
+            track: None,
+            artist: None,
+        });
+    }
+
+    fn remove_search_history(&mut self, index: usize) {
+        self.edit(move |library| {
+            if index < library.search_history.len() {
+                library.search_history.remove(index);
+            }
+            Ok(())
+        });
+    }
+
+    fn clear_search_history(&mut self) {
+        self.edit(|library| {
+            library.search_history.clear();
+            Ok(())
+        });
+    }
+
     fn submit(&mut self, cx: &mut Context<Self>) {
-        if self.search_input.value.trim().is_empty() {
+        let query = self.search_input.value.trim().to_owned();
+        if query.is_empty() {
             return;
         }
+        self.record_search_history(&query);
         self.navigate(Page::Search);
         self.update_search(true, cx);
     }
     fn apply_search_results(&mut self, result: Result<SearchResults>) {
         self.search_pending = false;
+        self.search_pending_since = None;
         self.search_selection = None;
+        self.search_results_at = (!self.library.data.lyrics.reduce_motion).then(Instant::now);
         self.search_scroll.set_offset(point(px(0.), px(0.)));
         self.hover_warm = None;
         match result {
@@ -1647,16 +1747,27 @@ impl Desk {
             match k.key.as_str() {
                 "enter" => {
                     if let Some(index) = self.search_selection {
+                        let query = self.search_query.clone();
                         let artist_count = self.found_artists.len().min(3);
                         if index < artist_count {
                             let artist = self.found_artists[index].clone();
+                            self.record_search_entry(SearchHistoryEntry {
+                                query,
+                                track: None,
+                                artist: Some(artist.clone()),
+                            });
                             self.open_artist(
                                 artist.name,
                                 Some(artist.browse_id),
                                 Some(artist.thumbnail),
                                 cx,
                             );
-                        } else {
+                        } else if let Some(track) = self.found.get(index - artist_count).cloned() {
+                            self.record_search_entry(SearchHistoryEntry {
+                                query,
+                                track: Some(track),
+                                artist: None,
+                            });
                             self.play_from(Page::Search, index - artist_count);
                         }
                     } else {
@@ -1951,6 +2062,19 @@ fn main() -> Result<()> {
     if playback.volume != 1. {
         let _ = player.send(Message::Volume(playback.volume.clamp(0., 1.)));
     }
+    if !playback.loudness_normalization
+        || playback.loudness_target_lufs != -14.0
+        || playback.loudness_boost
+    {
+        let _ = player.send(Message::Loudness {
+            enabled: playback.loudness_normalization,
+            target_lufs: playback.loudness_target_lufs,
+            boost_quiet: playback.loudness_boost,
+        });
+    }
+    if playback.equalizer.enabled {
+        let _ = player.send(Message::Equalizer(playback.equalizer));
+    }
     if let Some(first) = featured.first().cloned() {
         let _ = player.send(Message::WarmTrack(first));
     }
@@ -2187,6 +2311,8 @@ fn main() -> Result<()> {
                 if benchmark {
                     println!("{}", json!({"event":"ready","pid":std::process::id()}));
                 }
+                let daily_day = library.data.daily.day;
+                let liked_ids = library.data.liked.iter().map(|t| t.id.clone()).collect();
                 let mut desk = Desk {
                     focus,
                     page: Page::Home,
@@ -2199,6 +2325,7 @@ fn main() -> Result<()> {
                     featured,
                     starters,
                     mixes,
+                    daily_day,
                     mix_discovery,
                     mix_jobs: mixes::workers(app_catalog.clone(), ui_events_tx.clone()),
                     stations,
@@ -2211,7 +2338,9 @@ fn main() -> Result<()> {
                     found: vec![],
                     found_artists: vec![],
                     library,
+                    liked_ids,
                     artists: HashMap::new(),
+                    album_lookup: HashMap::new(),
                     albums: HashMap::new(),
                     catalog: app_catalog.clone(),
                     events_tx: ui_events_tx.clone(),
@@ -2234,6 +2363,10 @@ fn main() -> Result<()> {
                     search_selection: None,
                     search_scroll: ScrollHandle::new(),
                     search_bounds: Cell::new(None),
+                    search_motion: None,
+                    search_results_at: None,
+                    search_pending_since: None,
+                    progress_display: None,
                     request: 0,
                     notice: String::new(),
                     feedback: String::new(),
@@ -2241,6 +2374,7 @@ fn main() -> Result<()> {
                     state: State::default(),
                     updated: Instant::now(),
                     tick: None,
+                    raf_requested: false,
                     covers: Default::default(),
                     scroll: ScrollHandle::new(),
                     track_rows_top: None,
@@ -2259,7 +2393,7 @@ fn main() -> Result<()> {
                     discord_status: Default::default(),
                     discord_lyric_tick: None,
                     theater: Default::default(),
-                    settings_lyrics: false,
+                    settings_section: SettingsSection::Audio,
                     show_remaining: false,
                     last_preload: None,
                     last_warm: None,

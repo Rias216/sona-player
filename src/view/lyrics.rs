@@ -1,5 +1,7 @@
 use super::*;
-use crate::lyrics::{Background, Blur, Look, Morph, Scene, ShapedLyric, Version};
+use crate::lyrics::{
+    Background, Blur, Look, Morph, PrecomputedGlyph, PrecomputedLyric, Scene, ShapedLyric, Version,
+};
 use gpui::{Canvas, LineLayout, TextRun};
 use std::{f32::consts::TAU, time::Instant};
 use unicode_linebreak::linebreaks;
@@ -193,12 +195,38 @@ impl TheaterWords {
                 rebalance_lyric_end(&text, width, font_size, spacing, &mut lines, &shape);
             }
         }
-        std::rc::Rc::new(lines)
+        let mut row_baselines = Vec::with_capacity(lines.len());
+        let mut glyphs = Vec::with_capacity(text.len());
+        for (row, (_, line)) in lines.iter().enumerate() {
+            row_baselines.push((line.ascent - line.descent) * 0.5);
+            let mut previous = None;
+            let mut tracking = -spacing;
+            let row = row as u16;
+            for run in &line.runs {
+                for glyph in &run.glyphs {
+                    if previous != Some(glyph.index) {
+                        tracking += spacing;
+                        previous = Some(glyph.index);
+                    }
+                    glyphs.push(PrecomputedGlyph {
+                        row,
+                        x: glyph.position.x + tracking,
+                        font_id: run.font_id,
+                        glyph_id: glyph.id,
+                        is_emoji: glyph.is_emoji,
+                    });
+                }
+            }
+        }
+        std::rc::Rc::new(PrecomputedLyric {
+            line_count: lines.len(),
+            row_baselines,
+            glyphs,
+        })
     }
 
-    fn render(self, lines: ShapedLyric) -> Canvas<()> {
-        let spacing = self.font_size * -0.01;
-        let height = self.line_height * lines.len();
+    fn render(self, lyric: ShapedLyric) -> Canvas<()> {
+        let height = self.line_height * lyric.line_count;
         canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
@@ -211,50 +239,51 @@ impl TheaterWords {
                 let color = window.text_style().color;
                 let mut paint = |dx, dy, color, effect: bool| {
                     let origin = bounds.origin + point(gpui::px(dx), self.shift + gpui::px(dy));
-                    for (row, (_, line)) in lines.iter().enumerate() {
-                        let baseline = origin.y
-                            + self.line_height * row
-                            + (self.line_height + line.ascent - line.descent) / 2.;
-                        let mut previous = None;
-                        let mut tracking = -spacing;
-                        for run in &line.runs {
-                            for glyph in &run.glyphs {
-                                if previous != Some(glyph.index) {
-                                    tracking += spacing;
-                                    previous = Some(glyph.index);
-                                }
-                                let origin =
-                                    point(origin.x + glyph.position.x + tracking, baseline);
-                                if glyph.is_emoji {
-                                    if !effect {
-                                        let _ = window.paint_emoji(
-                                            origin,
-                                            run.font_id,
-                                            glyph.id,
-                                            self.font_size,
-                                        );
-                                    }
-                                } else {
-                                    let _ = window.paint_glyph(
-                                        origin,
-                                        run.font_id,
-                                        glyph.id,
-                                        self.font_size,
-                                        color,
-                                    );
-                                }
+                    let mut cached_row = u16::MAX;
+                    let mut baseline = gpui::px(0.);
+                    for glyph in &lyric.glyphs {
+                        if glyph.row != cached_row {
+                            cached_row = glyph.row;
+                            let row_idx = usize::from(cached_row);
+                            baseline = origin.y
+                                + self.line_height * row_idx
+                                + self.line_height * 0.5
+                                + lyric.row_baselines[row_idx];
+                        }
+                        let pos = point(origin.x + glyph.x, baseline);
+                        if glyph.is_emoji {
+                            if !effect {
+                                let _ = window.paint_emoji(
+                                    pos,
+                                    glyph.font_id,
+                                    glyph.glyph_id,
+                                    self.font_size,
+                                );
                             }
+                        } else {
+                            let _ = window.paint_glyph(
+                                pos,
+                                glyph.font_id,
+                                glyph.glyph_id,
+                                self.font_size,
+                                color,
+                            );
                         }
                     }
                 };
                 let shadow = self.inactive + (1. - self.inactive) * self.emphasis;
-                for (x, y) in [(-1.4, 1.8), (0., 2.8), (1.4, 1.8), (0., -0.5)] {
-                    paint(x, y, alpha_color(0, shadow * 0.20).into(), true);
+                let shadow_alpha = shadow * 0.34;
+                if (shadow_alpha * 255.).round() > 0. {
+                    let shadow_color: gpui::Hsla = alpha_color(0, shadow_alpha).into();
+                    paint(0., 2.0, shadow_color, true);
                 }
-                if self.glow > 0. {
-                    let glow = self.glow * shadow * 0.03;
-                    for (x, y) in [(-3., 0.), (3., 0.), (0., -3.), (0., 3.)] {
-                        paint(x, y, alpha_color(0xffffff, glow).into(), true);
+                if self.glow > 0. && self.emphasis > 0.02 {
+                    let glow_alpha = self.glow * shadow * 0.055;
+                    if (glow_alpha * 255.).round() > 0. {
+                        let glow_color: gpui::Hsla = alpha_color(0xffffff, glow_alpha).into();
+                        for (x, y) in [(-2.2, 0.), (2.2, 0.)] {
+                            paint(x, y, glow_color, true);
+                        }
                     }
                 }
                 paint(0., 0., color, false);
@@ -281,14 +310,14 @@ fn theater_button(
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .h(px(30.))
+        .h(even_px(28.))
         .px_3()
         .rounded_full()
         .border_1()
         .border_color(if active {
-            rgba(0xf9f7ffff)
+            alpha_color(ACCENT, 0.55)
         } else {
-            rgba(0xffffff1a)
+            alpha_color(0xffffff, 0.08)
         })
         .flex()
         .items_center()
@@ -296,26 +325,95 @@ fn theater_button(
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .bg(if active {
-            rgba(0xf9f7ffff)
+            alpha_color(ACCENT, 0.22)
         } else {
-            rgba(0xffffff14)
+            alpha_color(0xffffff, 0.06)
         })
-        .text_color(if active { rgb(0x141318) } else { rgb(TEXT) })
+        .text_color(if active { rgb(TEXT) } else { alpha_color(0xf4f2ff, 0.80) })
         .hover(|el| {
             el.bg(if active {
-                rgba(0xffffffe6)
+                alpha_color(ACCENT, 0.30)
             } else {
-                rgba(0xffffff26)
+                alpha_color(0xffffff, 0.12)
             })
             .border_color(if active {
-                rgba(0xffffffe6)
+                alpha_color(ACCENT, 0.72)
             } else {
-                rgba(0xffffff2e)
+                alpha_color(0xffffff, 0.16)
             })
+            .text_color(rgb(TEXT))
         })
         .cursor_pointer()
         .on_click(click)
         .child(name.into())
+}
+
+fn theater_bar_button(
+    id: impl Into<ElementId>,
+    active: bool,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(even_px(26.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .bg(if active {
+            alpha_color(ACCENT, 0.22)
+        } else {
+            alpha_color(0x000000, 0.0)
+        })
+        .hover(|el| {
+            el.bg(if active {
+                alpha_color(ACCENT, 0.30)
+            } else {
+                alpha_color(0xffffff, 0.10)
+            })
+        })
+        .cursor_pointer()
+        .on_click(click)
+}
+
+fn theater_bar_pill(
+    id: impl Into<ElementId>,
+    name: impl Into<SharedString>,
+    active: bool,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    theater_bar_button(id, active, click)
+        .px(px(10.))
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(if active {
+            rgb(TEXT)
+        } else {
+            alpha_color(0xf4f2ff, 0.74)
+        })
+        .hover(|el| el.text_color(rgb(TEXT)))
+        .child(name.into())
+}
+
+fn theater_bar_icon(
+    id: impl Into<ElementId>,
+    kind: Icon,
+    sz: f32,
+    active: bool,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    theater_bar_button(id, active, click)
+        .w(even_px(26.))
+        .child(draw_icon(
+            kind,
+            sz,
+            if active {
+                rgb(ACCENT).into()
+            } else {
+                alpha_color(0xf4f2ff, 0.76).into()
+            },
+        ))
 }
 
 fn theater_icon_button(
@@ -327,18 +425,18 @@ fn theater_icon_button(
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .size(px(30.))
+        .size(even_px(32.))
         .rounded_full()
         .border_1()
         .border_color(if active {
-            rgba(0xd8d0ff66)
+            alpha_color(ACCENT, 0.50)
         } else {
-            rgba(0xffffff1a)
+            alpha_color(0xffffff, 0.07)
         })
         .bg(if active {
-            rgba(0xd8d0ff28)
+            alpha_color(ACCENT, 0.20)
         } else {
-            rgba(0xffffff14)
+            alpha_color(0x090810, 0.34)
         })
         .flex()
         .items_center()
@@ -347,20 +445,24 @@ fn theater_icon_button(
         .cursor_pointer()
         .hover(|el| {
             el.bg(if active {
-                rgba(0xd8d0ff38)
+                alpha_color(ACCENT, 0.28)
             } else {
-                rgba(0xffffff26)
+                alpha_color(0x090810, 0.52)
             })
             .border_color(if active {
-                rgba(0xd8d0ff88)
+                alpha_color(ACCENT, 0.68)
             } else {
-                rgba(0xffffff2e)
+                alpha_color(0xffffff, 0.14)
             })
         })
         .child(draw_icon(
             kind,
             sz,
-            rgb(if active { ACCENT } else { TEXT }).into(),
+            if active {
+                rgb(ACCENT).into()
+            } else {
+                alpha_color(0xf4f2ff, 0.78).into()
+            },
         ))
         .on_click(click)
 }
@@ -472,7 +574,7 @@ fn settings_row(label: &'static str) -> Div {
         .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label))
 }
 
-fn set_number(
+pub(super) fn set_number(
     label: &'static str,
     value: i32,
     range: std::ops::RangeInclusive<i32>,
@@ -628,15 +730,12 @@ impl Desk {
         });
     }
 
-    pub(super) fn render_lyrics_settings(&self, wide: bool, cx: &mut Context<Self>) -> Div {
-        div()
-            .mx_6()
-            .mt_5()
-            .max_w(px(1100.))
-            .child(self.lyrics_settings_controls(wide, false, cx))
-    }
-
-    fn lyrics_settings_controls(&self, wide: bool, popup: bool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn lyrics_settings_controls(
+        &self,
+        wide: bool,
+        popup: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let prefs = &self.library.data.lyrics;
         let look = prefs.look;
         let preset = Look::presets()
@@ -1198,6 +1297,7 @@ fn backdrop(
             .top(relative(y + dy))
             .w(relative(width * (1. + pulse * 0.06)))
             .h(relative(height * (1. + pulse * 0.06)))
+            .rounded(px(round))
             .overflow_hidden()
             .opacity((alpha * opacity).clamp(0., 1.))
             .when_some(artwork, |el, art| {
@@ -1210,15 +1310,11 @@ fn backdrop(
                 };
                 el.child(
                     img(source.clone())
-                        .when(soft_layers, |el| {
-                            el.absolute()
-                                .left(relative(-0.02))
-                                .top(relative(-0.02))
-                                .w(relative(1.04))
-                                .h(relative(1.04))
-                        })
-                        .when(!soft_layers, |el| el.size_full())
-                        .rounded(px(round))
+                        .absolute()
+                        .left(relative(-0.02))
+                        .top(relative(-0.02))
+                        .w(relative(1.04))
+                        .h(relative(1.04))
                         .object_fit(if soft_layers {
                             ObjectFit::Fill
                         } else {
@@ -1227,7 +1323,7 @@ fn backdrop(
                 )
             })
             .when(artwork.is_none() && !soft_layers, |el| {
-                el.rounded(px(round)).bg(rgb(colors[slot % 3]))
+                el.bg(rgb(colors[slot % 3]))
             })
     };
     let mut layer = div()
@@ -1240,8 +1336,10 @@ fn backdrop(
             el.child(
                 img(image.clone())
                     .absolute()
-                    .inset_0()
-                    .size_full()
+                    .left(relative(-0.02))
+                    .top(relative(-0.02))
+                    .w(relative(1.04))
+                    .h(relative(1.04))
                     .object_fit(ObjectFit::Cover)
                     .opacity(opacity * if preview { 0.9 } else { 0.48 }),
             )
@@ -1453,8 +1551,8 @@ impl Desk {
         if let Some(width) = bar_width {
             let duration = self.state.duration;
             if self.drag_seek.is_none() && elapsed < duration && width > 0. {
-                // Keep progress movement within half a physical pixel between frames.
-                delay = delay.min(duration / (2. * f64::from(width)));
+                // Keep progress bar movement smooth across all track lengths.
+                delay = delay.min(0.025);
             }
             Duration::from_secs_f64(delay.clamp(0.016, 1.))
         } else {
@@ -1543,7 +1641,7 @@ impl Desk {
     ) -> AnyElement {
         let now = Instant::now();
         let look = self.library.data.lyrics.look;
-        let reduced = self.library.data.lyrics.reduce_motion || !window.is_window_active();
+        let reduced = self.library.data.lyrics.reduce_motion;
         let track = self.state.track.clone();
         let id = track.as_ref().map_or("", |track| track.id.as_str());
         let version = track.as_ref().and_then(|track| self.lyrics_version(track));
@@ -1645,6 +1743,7 @@ impl Desk {
         };
         if entrance < 1. || (cover.is_some() && art_visibility < 1.) || morphing || reactive {
             window.request_animation_frame();
+            self.raf_requested = true;
         }
         let mut interaction = [0., 0.];
         let bounds = self.theater.scroll.bounds();
@@ -1683,10 +1782,20 @@ impl Desk {
             .overflow_hidden()
             .bg(rgb(0x111018))
             .child(scene);
-        let mut actions = div().flex_shrink_0().flex().items_center().gap_1p5();
+        let mut actions = div()
+            .flex_shrink_0()
+            .h(even_px(32.))
+            .px(px(3.))
+            .rounded_full()
+            .bg(alpha_color(0x090810, 0.34))
+            .border_1()
+            .border_color(alpha_color(0xffffff, 0.07))
+            .flex()
+            .items_center()
+            .gap(px(2.));
         if let Some(track) = &track {
             actions = actions
-                .child(theater_button(
+                .child(theater_bar_pill(
                     "theater-versions",
                     "Versions",
                     self.theater.versions_open,
@@ -1699,7 +1808,7 @@ impl Desk {
                 .when(
                     version.as_ref().is_some_and(|version| version.synced()),
                     |el| {
-                        el.child(theater_button(
+                        el.child(theater_bar_pill(
                             "theater-sync",
                             "Timing",
                             self.theater.timing,
@@ -1714,7 +1823,14 @@ impl Desk {
                         ))
                     },
                 )
-                .child(theater_icon_button(
+                .child(
+                    div()
+                        .w(px(1.))
+                        .h(px(14.))
+                        .mx(px(2.))
+                        .bg(alpha_color(0xffffff, 0.09)),
+                )
+                .child(theater_bar_icon(
                     "theater-refresh",
                     Icon::Repeat,
                     14.,
@@ -1739,7 +1855,7 @@ impl Desk {
             .child(theater_icon_button(
                 "theater-back",
                 Icon::Close,
-                15.,
+                14.,
                 false,
                 cx.listener(|s, _, _, cx| {
                     s.toggle_lyrics();
@@ -1748,20 +1864,20 @@ impl Desk {
             ))
             .child(
                 actions
-                    .child(theater_icon_button(
+                    .child(theater_bar_icon(
                         "theater-fullscreen",
                         Icon::Maximize(window.is_fullscreen()),
-                        15.,
+                        14.,
                         window.is_fullscreen(),
                         cx.listener(|_, _, window, cx| {
                             window.toggle_fullscreen();
                             cx.notify();
                         }),
                     ))
-                    .child(theater_icon_button(
+                    .child(theater_bar_icon(
                         "theater-settings",
                         Icon::Settings,
-                        16.,
+                        15.,
                         self.theater.settings_open,
                         cx.listener(|s, _, _, cx| {
                             s.toggle_lyrics_settings();
@@ -1905,6 +2021,7 @@ impl Desk {
         }
         if !layout_is_stable {
             window.request_animation_frame();
+            self.raf_requested = true;
         }
         let previous = self.theater.active;
         let resume_follow = self
@@ -1954,9 +2071,11 @@ impl Desk {
                 ));
             } else {
                 window.request_animation_frame();
+                self.raf_requested = true;
             }
             if slide < 1. || highlight < 1. || boundary < 1. {
                 window.request_animation_frame();
+                self.raf_requested = true;
             }
         }
         let inset_for = |index: usize, minimum: f32| {
@@ -1988,6 +2107,7 @@ impl Desk {
                 .is_some_and(|bounds| (bounds.size.height - bottom_padding).abs() > gpui::px(1.))
         {
             window.request_animation_frame();
+            self.raf_requested = true;
         }
         let before = usize::from(look.lines_before.min(12));
         let after = usize::from(look.lines_after.min(12));
@@ -2089,14 +2209,13 @@ impl Desk {
                     .px(gpui::px(8.))
                     .rounded(gpui::px(3.))
                     .text_color(alpha_color(0xffffff, alpha))
-                    .bg(if selected {
-                        rgba(0xffffff24).into()
-                    } else {
-                        linear_gradient(
+                    .when(selected, |el| el.bg(rgba(0xffffff24)))
+                    .when(!selected && shade > 0.001, |el| {
+                        el.bg(linear_gradient(
                             90.,
                             linear_color_stop(alpha_color(0, shade), 0.),
                             linear_color_stop(rgba(0x00000000), if queued { 0.76 } else { 0.82 }),
-                        )
+                        ))
                     })
                     .opacity(fade)
                     .when_some(line.time.filter(|_| fade > 0.01), |el, time| {

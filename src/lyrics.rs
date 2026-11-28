@@ -233,7 +233,7 @@ impl Look {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub look: Look,
@@ -244,7 +244,7 @@ pub struct Preferences {
     pub tracks: Vec<TrackPreferences>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct TrackPreferences {
     pub id: String,
     pub offset_ms: Option<i32>,
@@ -448,7 +448,21 @@ pub struct TheaterState {
     pub artwork_task: Option<((gpui::ImageId, Blur, u16), gpui::Task<()>)>,
 }
 
-pub type ShapedLyric = std::rc::Rc<Vec<(usize, Arc<gpui::LineLayout>)>>;
+pub struct PrecomputedGlyph {
+    pub row: u16,
+    pub x: gpui::Pixels,
+    pub font_id: gpui::FontId,
+    pub glyph_id: gpui::GlyphId,
+    pub is_emoji: bool,
+}
+
+pub struct PrecomputedLyric {
+    pub line_count: usize,
+    pub row_baselines: Vec<gpui::Pixels>,
+    pub glyphs: Vec<PrecomputedGlyph>,
+}
+
+pub type ShapedLyric = std::rc::Rc<PrecomputedLyric>;
 
 impl Desk {
     pub fn toggle_lyrics(&mut self) {

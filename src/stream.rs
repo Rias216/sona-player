@@ -1,4 +1,4 @@
-use crate::net::{ChannelReader, NetClient, StreamResponse};
+use crate::net::{NetClient, StreamResponse};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use m3u8_rs::AlternativeMediaType;
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,7 @@ const INITIAL_FETCH_SIZE: usize = 256 * 1024;
 const WARM_FETCH_SIZE: usize = 64 * 1024;
 const CHUNK_SIZE: usize = 256 * 1024;
 const TAIL_PREFETCH_SIZE: usize = 32 * 1024;
-const STREAM_READ_STEP: usize = 16 * 1024;
+const LOCAL_READ_AHEAD: usize = 64 * 1024;
 const LOOKAHEAD_THRESHOLD: u64 = 192 * 1024;
 const MAX_ACTIVE_CACHE_BYTES: usize = 6 * 1024 * 1024;
 const MAX_IDLE_CACHE_BYTES: usize = 3 * 1024 * 1024;
@@ -60,6 +60,7 @@ pub struct Stream {
     pub title: Option<String>,
     pub artist: Option<String>,
     pub duration: Option<f64>,
+    pub loudness_db: Option<f32>,
     pub token: Option<u64>,
     pub from_cache: bool,
     pub timing: Option<ResolveTiming>,
@@ -142,11 +143,11 @@ fn url_expire_unix(url: &Url) -> Option<u64> {
         .and_then(|(_, v)| v.parse::<u64>().ok())
 }
 
-fn range_total(response: &StreamResponse, start: u64, end: u64) -> Option<u64> {
-    if response.status != 206 {
+fn range_total_parts(status: u16, content_range: Option<&str>, start: u64, end: u64) -> Option<u64> {
+    if status != 206 {
         return None;
     }
-    let (span, total) = response.content_range.as_deref()?.strip_prefix("bytes ")?.split_once('/')?;
+    let (span, total) = content_range?.strip_prefix("bytes ")?.split_once('/')?;
     let (first, last) = span.split_once('-')?;
     let total: u64 = total.parse().ok()?;
     let last: u64 = last.parse().ok()?;
@@ -154,6 +155,65 @@ fn range_total(response: &StreamResponse, start: u64, end: u64) -> Option<u64> {
         Some(total)
     } else {
         None
+    }
+}
+
+fn range_total(response: &StreamResponse, start: u64, end: u64) -> Option<u64> {
+    range_total_parts(
+        response.status,
+        response.content_range.as_deref(),
+        start,
+        end,
+    )
+}
+
+struct LocalReader {
+    file: fs::File,
+    buf: Vec<u8>,
+    buf_start: u64,
+    buf_len: usize,
+}
+
+impl LocalReader {
+    fn new(file: fs::File) -> Self {
+        Self {
+            file,
+            buf: vec![0u8; LOCAL_READ_AHEAD],
+            buf_start: 0,
+            buf_len: 0,
+        }
+    }
+
+    fn read_into(&mut self, pos: u64, max_len: usize, total: u64, out: &mut Vec<u8>) -> Result<usize> {
+        let want = ((total - pos).min(max_len as u64)) as usize;
+        if want == 0 {
+            return Ok(0);
+        }
+        let buf_end = self.buf_start + self.buf_len as u64;
+        if pos >= self.buf_start && pos < buf_end {
+            let off = (pos - self.buf_start) as usize;
+            let take = (self.buf_len - off).min(want);
+            out.extend_from_slice(&self.buf[off..off + take]);
+            return Ok(take);
+        }
+        if want >= self.buf.len() {
+            self.file.seek(SeekFrom::Start(pos))?;
+            let start = out.len();
+            out.resize(start + want, 0);
+            if let Err(error) = self.file.read_exact(&mut out[start..]) {
+                out.truncate(start);
+                return Err(error.into());
+            }
+            return Ok(want);
+        }
+        self.file.seek(SeekFrom::Start(pos))?;
+        let to_read = ((total - pos) as usize).min(self.buf.len());
+        self.file.read_exact(&mut self.buf[..to_read])?;
+        self.buf_start = pos;
+        self.buf_len = to_read;
+        let take = to_read.min(want);
+        out.extend_from_slice(&self.buf[..take]);
+        Ok(take)
     }
 }
 
@@ -181,11 +241,12 @@ struct StreamState {
 
 pub struct ActiveStream {
     url: String,
-    local_file: Option<Mutex<fs::File>>,
+    local_file: Option<Mutex<LocalReader>>,
     expires_at: Option<u64>,
     total: u64,
     net: NetClient,
     pub(crate) aborted: AtomicBool,
+    abort_notify: tokio::sync::Notify,
     prefetch_enabled: AtomicBool,
     url_expired: AtomicBool,
     active_sessions: AtomicUsize,
@@ -219,6 +280,7 @@ impl ActiveStream {
             total,
             net,
             aborted: AtomicBool::new(false),
+            abort_notify: tokio::sync::Notify::new(),
             prefetch_enabled: AtomicBool::new(true),
             url_expired: AtomicBool::new(false),
             active_sessions: AtomicUsize::new(0),
@@ -259,6 +321,9 @@ impl ActiveStream {
     pub fn wake_waiters(&self) {
         self.cvar.notify_all();
         self.tail.1.notify_all();
+        if self.aborted.load(Ordering::Relaxed) {
+            self.abort_notify.notify_waiters();
+        }
     }
 
     pub fn strip_edts_seg0(&self) {
@@ -310,7 +375,12 @@ impl ActiveStream {
         }
     }
 
-    fn stream_into_segment(self: &Arc<Self>, seg_start: u64, seg_end: u64, is_prefetch: bool) {
+    async fn stream_into_segment_async(
+        self: &Arc<Self>,
+        seg_start: u64,
+        seg_end: u64,
+        is_prefetch: bool,
+    ) {
         let mut succeeded = false;
         let mut got_auth_err = false;
         'attempts: for attempt in 0..2 {
@@ -330,7 +400,11 @@ impl ActiveStream {
                 succeeded = true;
                 break;
             }
-            let resp = match self.net.get_stream(&self.url, Some((fetch_from, seg_end))) {
+            let open_res = tokio::select! {
+                _ = self.abort_notify.notified() => break 'attempts,
+                res = self.net.open_async_stream(&self.url, Some((fetch_from, seg_end))) => res,
+            };
+            let mut stream = match open_res {
                 Ok(r) => r,
                 Err(e) => {
                     let msg = e.to_string();
@@ -344,33 +418,42 @@ impl ActiveStream {
                     break;
                 }
             };
-            if range_total(&resp, fetch_from, seg_end) != Some(self.total)
-                && !(fetch_from == 0 && resp.status == 200)
+            if range_total_parts(
+                stream.status,
+                stream.content_range.as_deref(),
+                fetch_from,
+                seg_end,
+            ) != Some(self.total)
+                && !(fetch_from == 0 && stream.status == 200)
             {
                 continue;
             }
-            let mut reader = resp.reader;
-            let mut buf = [0u8; STREAM_READ_STEP];
             let mut written = current_len;
             let expected_len = seg_end - seg_start + 1;
             while written < expected_len {
                 if self.aborted.load(Ordering::Relaxed) {
                     break 'attempts;
                 }
-                let want = ((expected_len - written) as usize).min(buf.len());
-                match reader.read(&mut buf[..want]) {
-                    Ok(0) => continue 'attempts,
-                    Ok(n) => {
-                        let mut guard = self.state.lock().unwrap();
-                        if let Some(seg) = guard
-                            .segments
-                            .iter_mut()
-                            .find(|s| s.start == seg_start && s.expected_end == seg_end)
-                        {
-                            seg.data.extend_from_slice(&buf[..n]);
+                let next = tokio::select! {
+                    _ = self.abort_notify.notified() => break 'attempts,
+                    res = stream.next_chunk() => res,
+                };
+                match next {
+                    Ok(None) => continue 'attempts,
+                    Ok(Some(chunk)) => {
+                        let take = ((expected_len - written) as usize).min(chunk.len());
+                        if take > 0 {
+                            let mut guard = self.state.lock().unwrap();
+                            if let Some(seg) = guard
+                                .segments
+                                .iter_mut()
+                                .find(|s| s.start == seg_start && s.expected_end == seg_end)
+                            {
+                                seg.data.extend_from_slice(&chunk[..take]);
+                            }
+                            written += take as u64;
+                            self.cvar.notify_all();
                         }
-                        written += n as u64;
-                        self.cvar.notify_all();
                     }
                     Err(_) if attempt == 0 => continue 'attempts,
                     Err(_) => break 'attempts,
@@ -404,41 +487,67 @@ impl ActiveStream {
         self.trim_cache(MAX_ACTIVE_CACHE_BYTES);
     }
 
-    fn drain_initial_reader(
+    async fn drain_initial_reader_async(
         self: &Arc<Self>,
-        mut reader: ChannelReader,
+        cur: bytes::Bytes,
+        pos: usize,
+        mut rx: tokio::sync::mpsc::Receiver<Result<bytes::Bytes>>,
         seg_end: u64,
         mut already: u64,
     ) {
-        let mut buf = [0u8; STREAM_READ_STEP];
         let expected_len = seg_end + 1;
         let mut ok = true;
+        if pos < cur.len() && already < expected_len {
+            let take = ((expected_len - already) as usize).min(cur.len() - pos);
+            if take > 0 {
+                let mut guard = self.state.lock().unwrap();
+                if let Some(seg) = guard
+                    .segments
+                    .iter_mut()
+                    .find(|s| s.start == 0 && s.expected_end == seg_end)
+                {
+                    seg.data.extend_from_slice(&cur[pos..pos + take]);
+                }
+                already += take as u64;
+                self.cvar.notify_all();
+            }
+        }
         while already < expected_len {
             if self.aborted.load(Ordering::Relaxed) {
                 ok = false;
                 break;
             }
-            let want = ((expected_len - already) as usize).min(buf.len());
-            match reader.read(&mut buf[..want]) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let mut guard = self.state.lock().unwrap();
-                    if let Some(seg) = guard
-                        .segments
-                        .iter_mut()
-                        .find(|s| s.start == 0 && s.expected_end == seg_end)
-                    {
-                        seg.data.extend_from_slice(&buf[..n]);
-                    }
-                    already += n as u64;
-                    self.cvar.notify_all();
-                }
-                Err(_) => {
+            let msg = tokio::select! {
+                _ = self.abort_notify.notified() => {
                     ok = false;
                     break;
                 }
+                msg = rx.recv() => msg,
+            };
+            match msg {
+                Some(Ok(chunk)) => {
+                    let take = ((expected_len - already) as usize).min(chunk.len());
+                    if take > 0 {
+                        let mut guard = self.state.lock().unwrap();
+                        if let Some(seg) = guard
+                            .segments
+                            .iter_mut()
+                            .find(|s| s.start == 0 && s.expected_end == seg_end)
+                        {
+                            seg.data.extend_from_slice(&chunk[..take]);
+                        }
+                        already += take as u64;
+                        self.cvar.notify_all();
+                    }
+                }
+                Some(Err(_)) => {
+                    ok = false;
+                    break;
+                }
+                None => break,
             }
         }
+        drop(rx);
         if ok && already == expected_len {
             let mut guard = self.state.lock().unwrap();
             if let Some(seg) = guard
@@ -451,7 +560,7 @@ impl ActiveStream {
             self.cvar.notify_all();
         } else if !self.aborted.load(Ordering::Relaxed) {
             // Seamlessly resume the remaining tail of segment 0 via Range request.
-            self.stream_into_segment(0, seg_end, false);
+            self.stream_into_segment_async(0, seg_end, false).await;
         } else {
             let mut guard = self.state.lock().unwrap();
             if let Some(seg) = guard
@@ -501,7 +610,10 @@ impl ActiveStream {
             guard.in_flight_prefetches += 1;
         }
         let this = Arc::clone(self);
-        thread::spawn(move || this.stream_into_segment(pos, seg_end, is_prefetch));
+        self.net.spawn(async move {
+            this.stream_into_segment_async(pos, seg_end, is_prefetch)
+                .await;
+        });
         true
     }
 
@@ -521,16 +633,8 @@ impl ActiveStream {
                 !conn_aborted.load(Ordering::Relaxed) && !self.aborted.load(Ordering::Relaxed),
                 "Stream aborted"
             );
-            let mut file = file.lock().unwrap();
-            file.seek(SeekFrom::Start(pos))?;
-            let len = (self.total - pos).min(max_len as u64) as usize;
-            let start = out.len();
-            out.resize(start + len, 0);
-            if let Err(error) = file.read_exact(&mut out[start..]) {
-                out.truncate(start);
-                return Err(error.into());
-            }
-            return Ok(len);
+            let mut reader = file.lock().unwrap();
+            return reader.read_into(pos, max_len, self.total, out);
         }
 
         // Fast path: check pinned tail buffer if reading near the end of the file.
@@ -835,6 +939,7 @@ struct CachedTrack {
     title: Option<String>,
     artist: Option<String>,
     duration: Option<f64>,
+    loudness_db: Option<f32>,
     expires_at: Option<u64>,
     timing: Option<ResolveTiming>,
 }
@@ -879,6 +984,8 @@ struct StartupMetadata {
     title: Option<String>,
     artist: Option<String>,
     duration: Option<f64>,
+    #[serde(default)]
+    loudness_db: Option<f32>,
     total: u64,
 }
 
@@ -906,21 +1013,40 @@ fn spawn_tail_fetch(
     tail_end: u64,
     tail_slot: Arc<(Mutex<TailState>, Condvar)>,
 ) {
-    thread::spawn(move || {
+    let spawner = net.clone();
+    spawner.spawn(async move {
         let mut fetched = None;
+        let expected_len = (tail_end - tail_start + 1) as usize;
         for attempt in 0..2 {
-            match net.get_stream(&url, Some((tail_start, tail_end))) {
-                Ok(resp) if range_total(&resp, tail_start, tail_end) == Some(tail_end + 1) => {
-                    let mut data = Vec::with_capacity((tail_end - tail_start + 1) as usize);
-                    if resp
-                        .reader
-                        .take(tail_end - tail_start + 1)
-                        .read_to_end(&mut data)
-                        .is_ok()
-                        && data.len() as u64 == tail_end - tail_start + 1
-                    {
+            match net.open_async_stream(&url, Some((tail_start, tail_end))).await {
+                Ok(mut stream)
+                    if range_total_parts(
+                        stream.status,
+                        stream.content_range.as_deref(),
+                        tail_start,
+                        tail_end,
+                    ) == Some(tail_end + 1) =>
+                {
+                    let mut data = Vec::with_capacity(expected_len);
+                    while data.len() < expected_len {
+                        match stream.next_chunk().await {
+                            Ok(Some(chunk)) => {
+                                let take = (expected_len - data.len()).min(chunk.len());
+                                data.extend_from_slice(&chunk[..take]);
+                            }
+                            Ok(None) => break,
+                            Err(_) => {
+                                data.clear();
+                                break;
+                            }
+                        }
+                    }
+                    if data.len() == expected_len {
                         fetched = Some(data);
                         break;
+                    }
+                    if attempt == 0 {
+                        continue;
                     }
                 }
                 Err(_) if attempt == 0 => continue,
@@ -1071,6 +1197,7 @@ impl Resolver {
             title: meta.title,
             artist: meta.artist,
             duration: meta.duration,
+            loudness_db: meta.loudness_db,
             expires_at: Some(expires_at),
             timing: None,
         })
@@ -1107,12 +1234,12 @@ impl Resolver {
 
         let mut entries: Vec<_> = fs::read_dir(dir)?.filter_map(|file| {
             let file = file.ok()?;
-            let path = file.path();
-            if path == self.startup_path(file.file_name().to_str()?.strip_suffix(".bin")?)? {
-                Some((file.metadata().ok()?.modified().ok()?, path))
-            } else {
-                None
+            let name = file.file_name();
+            let stem = name.to_str()?.strip_suffix(".bin")?;
+            if stem.len() != 11 || !stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                return None;
             }
+            Some((file.metadata().ok()?.modified().ok()?, file.path()))
         }).collect();
         entries.sort_unstable();
         let excess = entries.len().saturating_sub(STARTUP_CACHE_TRACKS);
@@ -1206,6 +1333,7 @@ impl Resolver {
             title: None,
             artist: None,
             duration: None,
+            loudness_db: None,
             token: None,
             from_cache: false,
             timing: None,
@@ -1279,15 +1407,25 @@ impl Resolver {
         if !initial_done || startup.is_some() {
             let worker_stream = Arc::clone(&active);
             let resolver = self.clone();
-            thread::spawn(move || {
-                if !initial_done {
-                    worker_stream.drain_initial_reader(reader, initial_expected_end, prefix_len);
-                }
-                if let Some((id, mut meta)) = startup {
-                    meta.total = total;
+            if !initial_done {
+                let (cur, pos, rx) = reader.into_async();
+                self.core.net.spawn(async move {
+                    worker_stream
+                        .drain_initial_reader_async(cur, pos, rx, initial_expected_end, prefix_len)
+                        .await;
+                    if let Some((id, mut meta)) = startup {
+                        meta.total = total;
+                        tokio::task::spawn_blocking(move || {
+                            let _ = resolver.startup_put(&id, meta, &worker_stream);
+                        });
+                    }
+                });
+            } else if let Some((id, mut meta)) = startup {
+                meta.total = total;
+                self.core.net.spawn_blocking(move || {
                     let _ = resolver.startup_put(&id, meta, &worker_stream);
-                }
-            });
+                });
+            }
         }
         Ok((active, cdn_hdr_ms, moov_ms, cdn_host))
     }
@@ -1311,6 +1449,7 @@ impl Resolver {
             title: entry.title.clone(),
             artist: entry.artist.clone(),
             duration: entry.duration,
+            loudness_db: entry.loudness_db,
             token: None,
             from_cache,
             timing: entry.timing.clone(),
@@ -1350,7 +1489,7 @@ impl Resolver {
         let t_api = Instant::now();
         let reply = self.post_raw(
             "player",
-            "playabilityStatus(status,reason),streamingData(adaptiveFormats(mimeType,url,bitrate,contentLength,audioTrack,isDrc,drmFamilies),hlsManifestUrl),videoDetails(videoId,title,author,lengthSeconds)",
+            "playabilityStatus(status,reason),streamingData(adaptiveFormats(mimeType,url,bitrate,contentLength,audioTrack,isDrc,drmFamilies),hlsManifestUrl),videoDetails(videoId,title,author,lengthSeconds),playerConfig(audioConfig(loudnessDb))",
             json!({"videoId": id}),
             Some(&visitor),
         )?;
@@ -1404,6 +1543,10 @@ impl Resolver {
             .as_str()
             .and_then(|s| s.parse::<u64>().ok())
             .map(|s| s as f64);
+        let loudness_db = reply["playerConfig"]["audioConfig"]["loudnessDb"]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .map(|v| v as f32);
 
         let entry = if let Some((_, url, clen)) = direct {
             let expires_at = url_expire_unix(&url);
@@ -1413,6 +1556,7 @@ impl Resolver {
                 title: title.clone(),
                 artist: artist.clone(),
                 duration,
+                loudness_db,
                 total: 0,
             }));
             let (active, cdn_hdr_ms, moov_ms, cdn_host) = self.open_proxied(url, clen, initial_fetch, startup)?;
@@ -1425,6 +1569,7 @@ impl Resolver {
                 title,
                 artist,
                 duration,
+                loudness_db,
                 expires_at,
                 timing: Some(ResolveTiming {
                     api_ms,
@@ -1450,6 +1595,7 @@ impl Resolver {
                 title,
                 artist,
                 duration,
+                loudness_db,
                 expires_at,
                 timing: None,
             }
@@ -1582,7 +1728,7 @@ impl Resolver {
         );
         Arc::get_mut(&mut stream)
             .expect("new stream is unshared")
-            .local_file = Some(Mutex::new(file));
+            .local_file = Some(Mutex::new(LocalReader::new(file)));
         Ok(stream)
     }
 }
@@ -1676,6 +1822,7 @@ mod tests {
             title: Some("Title".into()),
             artist: Some("Artist".into()),
             duration: Some(120.0),
+            loudness_db: None,
             expires_at: Some(9_999_999_999),
             timing: None,
         };
@@ -1694,6 +1841,7 @@ mod tests {
             title: None,
             artist: None,
             duration: None,
+            loudness_db: None,
             expires_at: Some(1),
             timing: None,
         };
