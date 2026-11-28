@@ -52,6 +52,7 @@ use windows::{
                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
                 CoTaskMemFree,
             },
+            LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
             Threading::{
                 AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
                 GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
@@ -231,11 +232,40 @@ pub enum EngineEvent {
     Failed(String),
 }
 
+fn media_foundation_available() -> bool {
+    // mfplat.dll is delay-loaded so that the application can start on Windows
+    // N editions without the Media Feature Pack.  Load it from System32 before
+    // the first MF call: if it is missing we return a normal error instead of
+    // triggering the delay-load failure exception.
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| unsafe {
+        LoadLibraryExW(w!("mfplat.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).is_ok()
+    })
+}
+
+/// Exercise the actual OS decoder, rather than only checking DLL presence.
+pub(crate) fn check_media_foundation() -> Result<()> {
+    let mut decoder = AacDecoder::prewarm()?;
+    decoder
+        .configure(44_100, 2, &[0x12, 0x10])
+        .context("configuring Windows AAC-LC decoder")?;
+    Ok(())
+}
+
 fn ensure_mf() -> Result<()> {
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
-    let res = INIT.get_or_init(|| unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        MFStartup(MF_VERSION, MFSTARTUP_LITE).map_err(|e| format!("MFStartup failed: {e}"))
+    let res = INIT.get_or_init(|| {
+        if !media_foundation_available() {
+            return Err(
+                "Windows Media Foundation is not installed. Install the Media Feature Pack \
+                 (Windows N editions) or use a Windows edition that includes Media Foundation."
+                    .to_string(),
+            );
+        }
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            MFStartup(MF_VERSION, MFSTARTUP_LITE).map_err(|e| format!("MFStartup failed: {e}"))
+        }
     });
     match res {
         Ok(()) => Ok(()),
@@ -1606,21 +1636,25 @@ impl AudioEngine {
                             {
                                 continue;
                             }
-                            let mut decoder =
-                                match TrackDecoder::open_mp4(stream, warm_aac, mix, Arc::clone(&abort)) {
-                                    Ok(d) => d,
-                                    Err(e) => {
-                                        if !abort.load(Ordering::Relaxed)
-                                            && decode_gen.load(Ordering::Acquire) == generation
-                                        {
-                                            let _ = decode_reply.send(Message::Engine(
-                                                generation,
-                                                EngineEvent::Failed(format!("{e:#}")),
-                                            ));
-                                        }
-                                        continue;
+                            let mut decoder = match TrackDecoder::open_mp4(
+                                stream,
+                                warm_aac,
+                                mix,
+                                Arc::clone(&abort),
+                            ) {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    if !abort.load(Ordering::Relaxed)
+                                        && decode_gen.load(Ordering::Acquire) == generation
+                                    {
+                                        let _ = decode_reply.send(Message::Engine(
+                                            generation,
+                                            EngineEvent::Failed(format!("{e:#}")),
+                                        ));
                                     }
-                                };
+                                    continue;
+                                }
+                            };
                             if start_secs > 0.0
                                 && let Ok(actual) = decoder.seek(start_secs)
                             {

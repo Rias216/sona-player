@@ -131,6 +131,7 @@ impl TheaterWords {
         weight: FontWeight,
         window: &Window,
     ) -> ShapedLyric {
+        profile_scope!("shape_lyric");
         let text = text.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
         let mut font = gpui::font("Roboto");
         font.weight = weight;
@@ -230,6 +231,7 @@ impl TheaterWords {
         canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
+                profile_scope!("paint_lyric");
                 let mask = window.content_mask().bounds;
                 if bounds.bottom() + gpui::px(10.) < mask.top()
                     || bounds.top() - gpui::px(10.) > mask.bottom()
@@ -1250,6 +1252,7 @@ fn backdrop(
     pulse: f32,
     preview: bool,
 ) -> Div {
+    profile_scope!("build_backdrop");
     let palette = artwork.map_or([0x4e385e, 0x263a60, 0x4c2234], |artwork| artwork.colors);
     let colors = match look.scene {
         Scene::Artwork => palette,
@@ -1428,6 +1431,22 @@ impl Desk {
         }
     }
 
+    pub(crate) fn toggle_lyric_timing(&mut self) {
+        self.theater.timing = !self.theater.timing;
+        self.theater.selected = self.theater.active;
+        self.theater.offset_input = None;
+        self.theater.previous = None;
+        self.theater.follow_from = gpui::px(0.);
+        self.theater.follow_offset = gpui::px(0.);
+        self.theater.changed = Some(Instant::now());
+        if self.theater.timing {
+            let focus = self.theater.active.unwrap_or_default();
+            self.theater
+                .scroll
+                .scroll_to_top_of_item(focus.saturating_sub(2) + 1);
+        }
+    }
+
     fn lyrics_settings_dropdown(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         div()
             .id("theater-appearance-panel")
@@ -1554,8 +1573,7 @@ impl Desk {
         if let Some(width) = bar_width {
             let duration = self.state.duration;
             if self.drag_seek.is_none() && elapsed < duration && width > 0. {
-                // Keep progress bar movement smooth across all track lengths.
-                delay = delay.min(0.025);
+                delay = delay.min(duration * f64::from(PROGRESS_PIXEL_STEP) / f64::from(width));
             }
             Duration::from_secs_f64(delay.clamp(0.016, 1.))
         } else {
@@ -1657,10 +1675,11 @@ impl Desk {
             self.theater.active = None;
             self.theater.previous = None;
             self.theater.selected = None;
-            self.theater.from_offset = None;
-            self.theater.manual_follow_until = None;
+            self.theater.changed = None;
+            self.theater.follow_from = gpui::px(0.);
+            self.theater.follow_offset = gpui::px(0.);
             self.theater.scroll = gpui::ScrollHandle::new();
-            self.theater.measured_layout = None;
+            self.theater.shaped_layout = None;
             if track_changed {
                 self.theater.phase = 0.;
                 self.theater.offset_input = None;
@@ -1816,11 +1835,7 @@ impl Desk {
                             "Timing",
                             self.theater.timing,
                             cx.listener(|s, _, _, cx| {
-                                s.theater.timing = !s.theater.timing;
-                                s.theater.selected = s.theater.active;
-                                s.theater.offset_input = None;
-                                s.theater.from_offset = Some(s.theater.scroll.offset().y);
-                                s.theater.changed = Some(Instant::now());
+                                s.toggle_lyric_timing();
                                 cx.notify();
                             }),
                         ))
@@ -1990,8 +2005,7 @@ impl Desk {
         let current = version.active_line(time);
         let before_first = synced && current.is_none();
         let focus = current.unwrap_or_default();
-        let viewport = self.theater.scroll.bounds();
-        let viewport_height = viewport.size.height;
+        let follow = synced && !correction;
         let (font_size, inset_start, inset_end, pane_width) =
             self.theater_text_metrics(window, synced);
         let font_size = gpui::px(font_size);
@@ -2002,269 +2016,247 @@ impl Desk {
         } else {
             FontWeight::MEDIUM
         };
-        let layout = (
-            gpui::px(pane_width - inset_start - inset_end),
-            viewport_height,
-            font_size,
-            correction,
-        );
-        let previous_layout = self.theater.measured_layout.replace(layout);
-        let same_version = self
-            .theater
-            .shaped_version
-            .as_ref()
-            .is_some_and(|previous| Arc::ptr_eq(previous, version));
-        let layout_is_stable = same_version && previous_layout == Some(layout);
-        if !same_version || previous_layout.is_none_or(|old| (old.0, old.2) != (layout.0, layout.2))
-        {
+        let width = gpui::px(pane_width - inset_start - inset_end - 16.);
+        let layout = (width, font_size);
+        let geometry_changed = self.theater.shaped_layout != Some(layout)
+            || self
+                .theater
+                .shaped_version
+                .as_ref()
+                .is_none_or(|previous| !Arc::ptr_eq(previous, version));
+        if geometry_changed {
+            self.theater.shaped_layout = Some(layout);
             self.theater.shaped_version = Some(Arc::clone(version));
             self.theater.shaped_lines.clear();
-            self.theater
-                .shaped_lines
-                .resize_with(version.lines.len(), || None);
+            self.theater.follow_from = gpui::px(0.);
+            self.theater.follow_offset = gpui::px(0.);
         }
-        if !layout_is_stable {
-            window.request_animation_frame();
-            self.raf_requested = true;
-        }
-        let previous = self.theater.active;
-        let resume_follow = self
-            .theater
-            .manual_follow_until
-            .is_some_and(|until| until <= Instant::now());
-        if resume_follow {
-            self.theater.manual_follow_until = None;
-        }
-        if previous != current || self.theater.changed.is_none() || resume_follow {
-            self.theater.previous = previous;
+        let changed = self.theater.active != current || self.theater.changed.is_none();
+        if changed {
+            self.theater.previous = self.theater.active;
             self.theater.active = current;
             self.theater.changed = Some(Instant::now());
-            self.theater.from_offset = Some(self.theater.scroll.offset().y);
         }
         let switched = self.theater.changed.unwrap();
         if reduced && let Some(settled) = Instant::now().checked_sub(Duration::from_millis(1200)) {
             // Refocusing during a background lyric change should not replay its animation.
             self.theater.changed = Some(switched.min(settled));
         }
-        let off = self
-            .theater
-            .manual_follow_until
-            .is_some_and(|until| until > Instant::now());
-        let highlight = if reduced {
+        let before = usize::from(look.lines_before.min(12));
+        let after = usize::from(look.lines_after.min(12));
+        let nearby_lines = |center: usize| {
+            center.saturating_sub(before)..(center + after + 1).min(version.lines.len())
+        };
+        let previous = self.theater.previous;
+        let previous_focus = previous.unwrap_or(focus);
+        let showing = nearby_lines(focus);
+        let outgoing = nearby_lines(previous_focus);
+        // A seek beyond the current lyric window can center the new line immediately.
+        let distant = follow && (showing.start > outgoing.end || outgoing.start > showing.end);
+        let stationary = reduced || distant;
+        let highlight = if stationary {
             1.
         } else {
             progress(switched, look.highlight_ms.min(800))
         };
-        let slide = if reduced {
+        let slide = if stationary {
             1.
         } else {
             progress(switched, look.scroll_ms.min(1200))
         };
-        let boundary = if reduced {
+        let boundary = if stationary {
             1.
         } else {
             progress(switched, look.highlight_ms.min(800) + 20)
         };
-        if synced && !correction && !off {
-            if let Some(bounds) = self.theater.scroll.bounds_for_item(focus + 1) {
-                let destination = viewport.center().y - bounds.center().y;
-                let origin = self.theater.from_offset.unwrap_or(destination);
-                self.theater.scroll.set_offset(point(
-                    px(0.),
-                    (origin + (destination - origin) * slide).min(px(0.)),
-                ));
-            } else {
-                window.request_animation_frame();
-                self.raf_requested = true;
-            }
-            if slide < 1. || highlight < 1. || boundary < 1. {
-                window.request_animation_frame();
-                self.raf_requested = true;
-            }
-        }
-        let inset_for = |index: usize, minimum: f32| {
-            let height = self
-                .theater
-                .scroll
-                .bounds_for_item(index)
-                .map_or(line_height + row_padding * 2., |bounds| bounds.size.height);
-            ((viewport_height - height) / 2.)
-                .round()
-                .max(gpui::px(minimum))
-        };
-        let (top_padding, bottom_padding) = if correction {
-            (gpui::px(12.), gpui::px(12.))
-        } else if synced {
-            (inset_for(1, 20.), inset_for(version.lines.len(), 32.))
-        } else {
-            (gpui::px(32.), gpui::px(56.))
-        };
-        if self
-            .theater
-            .scroll
-            .bounds_for_item(0)
-            .is_some_and(|bounds| (bounds.size.height - top_padding).abs() > gpui::px(1.))
-            || self
-                .theater
-                .scroll
-                .bounds_for_item(version.lines.len() + 1)
-                .is_some_and(|bounds| (bounds.size.height - bottom_padding).abs() > gpui::px(1.))
+        if follow
+            && !self.raf_requested
+            && (slide < 1. || highlight < 1. || (boundary < 1. && previous_focus != focus))
         {
             window.request_animation_frame();
             self.raf_requested = true;
         }
-        let before = usize::from(look.lines_before.min(12));
-        let after = usize::from(look.lines_after.min(12));
-        let visible = |idx: usize, center: usize| {
-            idx >= center.saturating_sub(before) && idx <= center + after
-        };
         let inactive = (f32::from(look.inactive_opacity.min(100)) * 0.62).round() / 100.;
         let glow = if look.ambient_text {
             f32::from(look.glow.min(200)) / 100.
         } else {
             0.
         };
-        let follow = synced && !correction && !off;
-        div()
+        let view = div()
             .id("theater-lines")
             .track_scroll(&self.theater.scroll)
+            .relative()
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .pl(gpui::px(inset_start))
-            .pr(gpui::px(inset_end))
-            .opacity(0.55 + entrance * 0.45)
-            .on_scroll_wheel(cx.listener(|s, _, _, cx| {
-                if !s.theater.timing {
-                    s.theater.manual_follow_until = Some(Instant::now() + Duration::from_secs(5));
-                    cx.notify();
-                }
+            .opacity(0.55 + entrance * 0.45);
+        let selected_line = self.theater.selected;
+        let mut shape = |index: usize| -> ShapedLyric {
+            std::rc::Rc::clone(self.theater.shaped_lines.entry(index).or_insert_with(|| {
+                let text = &version.lines[index].text;
+                TheaterWords::shape(
+                    if text.is_empty() { "♪" } else { text },
+                    width,
+                    font_size,
+                    font_weight,
+                    window,
+                )
             }))
-            .child(div().h(top_padding).flex_shrink_0())
-            .children(version.lines.iter().enumerate().map(|(index, line)| {
-                let active = current == Some(index);
-                let selected = correction && self.theater.selected == Some(index);
-                let queued = before_first && index == 0;
-                let previous_focus = self.theater.previous.unwrap_or_default();
-                let fade = if follow {
-                    match (visible(index, previous_focus), visible(index, focus)) {
-                        (true, true) => 1.,
-                        (true, false) => 1. - boundary,
-                        (false, true) => boundary,
-                        (false, false) => 0.,
-                    }
+        };
+        let row_height = |lines: &ShapedLyric| line_height * lines.line_count + row_padding * 2.;
+        let render_line = |index: usize, fade: f32, lines: ShapedLyric| {
+            profile_scope!("lyric_row");
+            let line = &version.lines[index];
+            let active = current == Some(index);
+            let selected = correction && selected_line == Some(index);
+            let queued = before_first && index == 0;
+            let emphasis = if active {
+                highlight
+            } else if previous == Some(index) {
+                1. - highlight
+            } else {
+                0.
+            };
+            let alpha = if !synced {
+                0.78
+            } else if queued {
+                0.82
+            } else {
+                inactive + (1. - inactive) * emphasis
+            };
+            let shade = if queued { 0.065 } else { 0.10 * emphasis };
+            let shift = if follow && fade < 1. {
+                if index < focus {
+                    -7. * (1. - fade)
                 } else {
-                    1.
-                };
-                if fade == 0.
-                    && layout_is_stable
-                    && let Some(bounds) = self.theater.scroll.bounds_for_item(index + 1)
-                {
-                    return div()
-                        .h(bounds.size.height)
-                        .flex_shrink_0()
-                        .into_any_element();
+                    7. * (1. - fade)
                 }
-                let emphasis = if active {
-                    highlight
-                } else if self.theater.previous == Some(index) {
-                    1. - highlight
-                } else {
-                    0.
-                };
-                let alpha = if !synced {
-                    0.78
-                } else if queued {
-                    0.82
-                } else {
-                    inactive + (1. - inactive) * emphasis
-                };
-                let text = if line.text.is_empty() {
-                    "♪"
-                } else {
-                    &line.text
-                };
-                let lines = self.theater.shaped_lines[index].get_or_insert_with(|| {
-                    TheaterWords::shape(
-                        text,
-                        layout.0 - gpui::px(16.),
-                        font_size,
-                        font_weight,
-                        window,
-                    )
-                });
-                let shade = if queued { 0.065 } else { 0.10 * emphasis };
-                let shift = if follow && fade < 1. {
-                    if index < focus {
-                        -7. * (1. - fade)
-                    } else {
-                        7. * (1. - fade)
-                    }
-                } else {
-                    0.
-                };
-                div()
-                    .id(("lyric-line", index))
-                    .relative()
-                    .flex_shrink_0()
-                    .py(row_padding)
-                    .px(gpui::px(8.))
-                    .rounded(gpui::px(3.))
-                    .text_color(alpha_color(0xffffff, alpha))
-                    .when(selected, |el| el.bg(rgba(0xffffff24)))
-                    .when(!selected && shade > 0.001, |el| {
-                        el.bg(linear_gradient(
-                            90.,
-                            linear_color_stop(alpha_color(0, shade), 0.),
-                            linear_color_stop(rgba(0x00000000), if queued { 0.76 } else { 0.82 }),
-                        ))
-                    })
-                    .opacity(fade)
-                    .when_some(line.time.filter(|_| fade > 0.01), |el, time| {
-                        el.cursor_pointer()
-                            .when(!active || correction, |el| {
-                                el.hover(|el| {
-                                    el.bg(if correction {
-                                        rgba(0xffffff21)
-                                    } else {
-                                        rgba(0xffffff0e)
-                                    })
-                                    .text_color(alpha_color(
-                                        0xffffff,
-                                        if correction { 1. } else { 0.82 },
-                                    ))
-                                })
-                            })
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                if s.theater.timing {
-                                    s.theater.selected = Some(index);
+            } else {
+                0.
+            };
+            div()
+                .id(("lyric-line", index))
+                .relative()
+                .flex_shrink_0()
+                .py(row_padding)
+                .px(gpui::px(8.))
+                .rounded(gpui::px(3.))
+                .text_color(alpha_color(0xffffff, alpha))
+                .when(selected, |el| el.bg(rgba(0xffffff24)))
+                .when(!selected && shade > 0.001, |el| {
+                    el.bg(linear_gradient(
+                        90.,
+                        linear_color_stop(alpha_color(0, shade), 0.),
+                        linear_color_stop(rgba(0x00000000), if queued { 0.76 } else { 0.82 }),
+                    ))
+                })
+                .opacity(fade)
+                .when_some(line.time.filter(|_| fade > 0.01), |el, time| {
+                    el.cursor_pointer()
+                        .when(!active || correction, |el| {
+                            el.hover(|el| {
+                                el.bg(if correction {
+                                    rgba(0xffffff21)
                                 } else {
-                                    let target =
-                                        (time + timing_offset).clamp(0., s.state.duration.max(0.));
-                                    s.state.position = target;
-                                    s.updated = Instant::now();
-                                    s.theater.manual_follow_until = None;
-                                    let _ = s.player.send(Message::SeekTo(target));
-                                }
-                                cx.notify();
-                            }))
-                    })
-                    .child(
-                        TheaterWords {
-                            font_size,
-                            line_height,
-                            shift: gpui::px(shift),
-                            emphasis,
-                            inactive,
-                            glow,
-                        }
-                        .render(std::rc::Rc::clone(lines)),
-                    )
-                    .into_any_element()
-            }))
-            .child(div().h(bottom_padding).flex_shrink_0())
+                                    rgba(0xffffff0e)
+                                })
+                                .text_color(alpha_color(
+                                    0xffffff,
+                                    if correction { 1. } else { 0.82 },
+                                ))
+                            })
+                        })
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if s.theater.timing {
+                                s.theater.selected = Some(index);
+                            } else {
+                                let target =
+                                    (time + timing_offset).clamp(0., s.state.duration.max(0.));
+                                s.state.position = target;
+                                s.updated = Instant::now();
+                                let _ = s.player.send(Message::SeekTo(target));
+                            }
+                            cx.notify();
+                        }))
+                })
+                .child(
+                    TheaterWords {
+                        font_size,
+                        line_height,
+                        shift: gpui::px(shift),
+                        emphasis,
+                        inactive,
+                        glow,
+                    }
+                    .render(lines),
+                )
+                .into_any_element()
+        };
+
+        if !follow {
+            let (top, bottom) = if correction { (12., 12.) } else { (32., 56.) };
+            return view
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .pl(gpui::px(inset_start))
+                .pr(gpui::px(inset_end))
+                .child(div().h(gpui::px(top)).flex_shrink_0())
+                .children(
+                    (0..version.lines.len()).map(|index| render_line(index, 1., shape(index))),
+                )
+                .child(div().h(gpui::px(bottom)).flex_shrink_0());
+        }
+
+        // Keep the outgoing rows alive through the fade, with the lyric window
+        // positioned relative to the current line rather than the entire song.
+        let range = if boundary < 1. {
+            showing.start.min(outgoing.start)..showing.end.max(outgoing.end)
+        } else {
+            showing.clone()
+        };
+        let mut group = div().relative().w_full().flex().flex_col();
+        let mut height = gpui::px(0.);
+        let mut center = gpui::px(0.);
+        let mut previous_center = None;
+        for index in range {
+            let shaped = shape(index);
+            let row = row_height(&shaped);
+            if index == focus {
+                center = height + row * 0.5;
+            }
+            if index == previous_focus {
+                previous_center = Some(height + row * 0.5);
+            }
+            let fade = match (outgoing.contains(&index), showing.contains(&index)) {
+                (true, true) => 1.,
+                (true, false) => 1. - boundary,
+                (false, true) => boundary,
+                (false, false) => 0.,
+            };
+            group = group.child(if fade > 0. {
+                render_line(index, fade, shaped)
+            } else {
+                div().h(row).flex_shrink_0().into_any_element()
+            });
+            height += row;
+        }
+        if changed {
+            self.theater.follow_from = previous_center
+                .filter(|_| !stationary && !geometry_changed)
+                .map_or(gpui::px(0.), |last| {
+                    self.theater.follow_offset + center - last
+                });
+        }
+        self.theater.follow_offset = self.theater.follow_from * (1. - slide);
+        view.overflow_hidden().child(
+            div()
+                .absolute()
+                .top(relative(0.5))
+                .left(gpui::px(inset_start))
+                .right(gpui::px(inset_end))
+                .h(gpui::px(0.))
+                .child(group.top(self.theater.follow_offset - center)),
+        )
     }
 
     fn lyrics_timing_toolbar(

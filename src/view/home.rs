@@ -1,5 +1,5 @@
 use super::*;
-use crate::catalog::ArtistRelease;
+use crate::{catalog::ArtistRelease, library::Library};
 use std::{
     cell::Cell,
     collections::{BTreeMap, HashMap, HashSet},
@@ -9,6 +9,80 @@ use std::{
 
 const HOME_REFLOW_SECS: f32 = 0.26;
 const HOME_EXIT_SECS: f32 = 0.20;
+
+#[derive(Default)]
+pub(crate) struct LibraryIndex {
+    artists: Option<Rc<[ArtistEntry]>>,
+    albums: Option<Rc<[Track]>>,
+}
+
+struct ArtistEntry {
+    name: String,
+    browse_id: Option<String>,
+    avatar_url: String,
+    cover_track: Option<Track>,
+    followed: bool,
+}
+
+fn saved_tracks(library: &Library) -> impl Iterator<Item = &Track> {
+    library.liked.iter().chain(
+        library
+            .playlists
+            .iter()
+            .flat_map(|playlist| &playlist.tracks),
+    )
+}
+
+fn index_artists(library: &Library) -> Rc<[ArtistEntry]> {
+    let mut entries = BTreeMap::new();
+    for followed in &library.followed_artists {
+        let key = followed.name.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            entries.insert(
+                key,
+                ArtistEntry {
+                    name: followed.name.clone(),
+                    browse_id: (!followed.browse_id.is_empty()).then(|| followed.browse_id.clone()),
+                    avatar_url: followed.thumbnail.clone(),
+                    cover_track: None,
+                    followed: true,
+                },
+            );
+        }
+    }
+    for track in saved_tracks(library).chain(&library.recent) {
+        for credit in track.credits_cow().iter() {
+            let key = crate::mixes::identity(&credit.name);
+            let entry = entries.entry(key).or_insert_with(|| ArtistEntry {
+                name: credit.name.clone(),
+                browse_id: None,
+                avatar_url: String::new(),
+                cover_track: None,
+                followed: false,
+            });
+            if entry.browse_id.is_none() && !credit.browse_id.is_empty() {
+                entry.browse_id = Some(credit.browse_id.clone());
+            }
+            if entry.cover_track.is_none() {
+                entry.cover_track = Some(track.clone());
+            }
+        }
+    }
+    entries.into_values().collect()
+}
+
+fn index_albums(library: &Library) -> Rc<[Track]> {
+    let mut groups = BTreeMap::new();
+    for track in saved_tracks(library).filter(|track| !track.album.is_empty()) {
+        groups
+            .entry((
+                crate::mixes::identity(&track.album),
+                crate::mixes::identity(&track.artist),
+            ))
+            .or_insert(track);
+    }
+    groups.into_values().cloned().collect()
+}
 
 #[derive(Clone)]
 pub(super) enum HomeTileKind {
@@ -1053,7 +1127,11 @@ impl Desk {
                         artwork_image(
                             cover,
                             art_size,
-                            if release.is_some() { 7. } else { art_size * 0.5 },
+                            if release.is_some() {
+                                7.
+                            } else {
+                                art_size * 0.5
+                            },
                         )
                     },
                 );
@@ -1431,15 +1509,8 @@ impl Desk {
             let starters = self.home_tracks(&[Page::Home, Page::Featured], columns);
             let ids: Vec<String> = starters.iter().map(|(_, _, t)| t.id.clone()).collect();
             if !starters.is_empty() {
-                let cards = self.home_track_shelf(
-                    "home-start",
-                    width,
-                    starters,
-                    columns,
-                    size,
-                    window,
-                    cx,
-                );
+                let cards =
+                    self.home_track_shelf("home-start", width, starters, columns, size, window, cx);
                 shelves = shelves.child(self.home_section(
                     "Start Listening",
                     "explore-all",
@@ -1578,13 +1649,8 @@ impl Desk {
             window,
             cx,
         );
-        let listening = self.home_listening_shelves(
-            width,
-            track_columns,
-            card_size(track_columns),
-            window,
-            cx,
-        );
+        let listening =
+            self.home_listening_shelves(width, track_columns, card_size(track_columns), window, cx);
         let sections = div()
             .px(px(inset))
             .pt(px(10.))
@@ -1755,63 +1821,11 @@ impl Desk {
                 body = body.child(self.mix_cards(compact, self.page == Page::Radio, window, cx))
             }
             Page::Artists => {
-                struct ArtistEntry {
-                    name: String,
-                    browse_id: Option<String>,
-                    avatar_url: String,
-                    cover_track: Option<Track>,
-                    followed: bool,
-                }
-                let mut entries: BTreeMap<String, ArtistEntry> = BTreeMap::new();
-                for followed in &self.library.data.followed_artists {
-                    let key = followed.name.trim().to_ascii_lowercase();
-                    if !key.is_empty() {
-                        entries.insert(
-                            key,
-                            ArtistEntry {
-                                name: followed.name.clone(),
-                                browse_id: (!followed.browse_id.is_empty())
-                                    .then(|| followed.browse_id.clone()),
-                                avatar_url: followed.thumbnail.clone(),
-                                cover_track: None,
-                                followed: true,
-                            },
-                        );
-                    }
-                }
-                for track in self
-                    .library
-                    .data
-                    .liked
-                    .iter()
-                    .chain(
-                        self.library
-                            .data
-                            .playlists
-                            .iter()
-                            .flat_map(|playlist| &playlist.tracks),
-                    )
-                    .chain(&self.library.data.recent)
-                {
-                    for credit in track.credits() {
-                        let key = crate::mixes::identity(&credit.name);
-                        let id = (!credit.browse_id.is_empty()).then_some(credit.browse_id);
-                        let entry = entries.entry(key).or_insert_with(|| ArtistEntry {
-                            name: credit.name,
-                            browse_id: id.clone(),
-                            avatar_url: String::new(),
-                            cover_track: Some(track.clone()),
-                            followed: false,
-                        });
-                        if entry.browse_id.is_none() {
-                            entry.browse_id = id;
-                        }
-                        if entry.cover_track.is_none() {
-                            entry.cover_track = Some(track.clone());
-                        }
-                    }
-                }
-
+                let entries = Rc::clone(
+                    self.library_index
+                        .artists
+                        .get_or_insert_with(|| index_artists(&self.library.data)),
+                );
                 if entries.is_empty() {
                     body =
                         body.child(surface().p_6().text_color(rgb(TEXT_MUTED)).child(
@@ -1819,7 +1833,7 @@ impl Desk {
                         ));
                 } else {
                     let cards: Vec<_> = entries
-                        .into_values()
+                        .iter()
                         .enumerate()
                         .map(|(index, item)| {
                             let img_src = self
@@ -1858,7 +1872,7 @@ impl Desk {
                             let open_name = item.name.clone();
                             let open_id = item.browse_id.clone();
                             let open_avatar =
-                                (!item.avatar_url.is_empty()).then(|| item.avatar_url);
+                                (!item.avatar_url.is_empty()).then(|| item.avatar_url.clone());
                             let hover_name = open_name.clone();
                             let hover_id = open_id.clone();
                             let hover_avatar = open_avatar.clone();
@@ -1872,7 +1886,7 @@ impl Desk {
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(BG_HOVER)))
                                 .child(avatar)
-                                .child(labeled_tile(item.name, subtitle))
+                                .child(labeled_tile(item.name.clone(), subtitle))
                                 .child(draw_icon(Icon::Forward, 14., rgb(TEXT_MUTED).into()))
                                 .on_hover(cx.listener(move |s, hovered: &bool, _, _| {
                                     if *hovered {
@@ -1898,24 +1912,11 @@ impl Desk {
                 }
             }
             Page::Albums => {
-                let mut groups: BTreeMap<(String, String), Track> = BTreeMap::new();
-                for track in self.library.data.liked.iter().chain(
-                    self.library
-                        .data
-                        .playlists
-                        .iter()
-                        .flat_map(|playlist| &playlist.tracks),
-                ) {
-                    let label = &track.album;
-                    if !label.is_empty() {
-                        groups
-                            .entry((
-                                crate::mixes::identity(label),
-                                crate::mixes::identity(&track.artist),
-                            ))
-                            .or_insert_with(|| track.clone());
-                    }
-                }
+                let groups = Rc::clone(
+                    self.library_index
+                        .albums
+                        .get_or_insert_with(|| index_albums(&self.library.data)),
+                );
                 if groups.is_empty() {
                     body = body.child(
                         surface()
@@ -1924,10 +1925,10 @@ impl Desk {
                             .child("Like songs or add them to a playlist to find them here."),
                     );
                 } else {
-                    let cards = groups.into_iter().enumerate().map(|(index, (_, track))| {
+                    let cards = groups.iter().enumerate().map(|(index, track)| {
                         let name = track.album.clone();
                         let query = format!("{} {name}", track.artist);
-                        let release = self.album_for_track(&track);
+                        let release = self.album_for_track(track);
                         let artist = track.artist.clone();
                         let subtitle =
                             Self::artist_links("album-index-artists", &track.credits_cow(), cx);
@@ -1940,7 +1941,7 @@ impl Desk {
                             .gap_4()
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(BG_HOVER)))
-                            .child(cover_tile(self.covers.get(&track, window, cx), 52., 7.))
+                            .child(cover_tile(self.covers.get(track, window, cx), 52., 7.))
                             .child(labeled_tile(name, subtitle))
                             .child(draw_icon(Icon::Forward, 14., rgb(TEXT_MUTED).into()))
                             .on_click(cx.listener(move |s, _, window, cx| {

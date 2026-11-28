@@ -21,7 +21,7 @@ mod artist;
 mod home;
 mod lyrics;
 mod settings;
-pub(crate) use home::HomeMotion;
+pub(crate) use home::{HomeMotion, LibraryIndex};
 use home::{labeled_tile, song_count};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
@@ -30,6 +30,16 @@ use windows::Win32::{
         IsZoomed, PostMessageW, SW_MAXIMIZE, SW_RESTORE, ShowWindowAsync, WM_CLOSE,
     },
 };
+
+const PROGRESS_PIXEL_STEP: f32 = 0.5;
+const PROGRESS_FRAME_INTERVAL: f64 = 0.025;
+
+pub(crate) struct ProgressDisplay {
+    track: String,
+    fraction: f32,
+    target: f32,
+    updated: Instant,
+}
 
 fn px(value: f32) -> Pixels {
     gpui::px(value * UI_SCALE)
@@ -553,12 +563,10 @@ fn visible_track_rows(
 ) -> Range<usize> {
     let top = -scroll.offset().y - list_top;
     let bottom = top + scroll.bounds().size.height.max(px(200.));
-    let first = ((top / row_height).floor() as usize)
-        .saturating_sub(5)
-        .min(count);
-    let last = ((bottom / row_height).ceil() as usize)
-        .saturating_add(5)
-        .min(count);
+    let first = ((top / row_height).floor() - 5.).max(0.) as usize;
+    let last = ((bottom / row_height).ceil() + 5.).max(0.) as usize;
+    let first = first.min(count);
+    let last = last.min(count);
     first..last.max(first)
 }
 
@@ -3084,6 +3092,11 @@ impl Desk {
             .text_color(rgb(TEXT_HEADING))
             .child(title.into())
     }
+    fn device_seek_width(&self, window: &Window) -> f32 {
+        self.seek_bar.get().map_or(640., |bounds| f32::from(bounds.size.width))
+            * window.scale_factor()
+    }
+
     fn render_player_bar(
         &mut self,
         compact: bool,
@@ -3263,33 +3276,55 @@ impl Desk {
         };
         let now = Instant::now();
         let track_key = track.as_ref().map_or("", |t| t.id.as_str());
-        let progress = if self.drag_seek.is_some() || self.library.data.lyrics.reduce_motion {
-            self.progress_display = Some((track_key.to_owned(), target_progress, now));
-            target_progress
+        let seek_bounds = self.seek_bar.get();
+        let device_width = self.device_seek_width(window).max(1.);
+        let interactive =
+            seek_bounds.is_some_and(|bounds| bounds.contains(&window.mouse_position()));
+        let motion = self.drag_seek.is_none() && !self.library.data.lyrics.reduce_motion;
+        let continuous = motion
+            && self.state.playing
+            && (!self.benchmark || self.benchmark_foreground)
+            && (interactive
+                || (duration > 0.
+                    && duration * f64::from(PROGRESS_PIXEL_STEP)
+                        <= f64::from(device_width) * PROGRESS_FRAME_INTERVAL));
+        if self.progress_display.as_ref().is_none_or(|previous| previous.track != track_key) {
+            self.progress_display = Some(ProgressDisplay {
+                track: track_key.to_owned(),
+                fraction: target_progress,
+                target: target_progress,
+                updated: now,
+            });
+        }
+        let previous = self.progress_display.as_mut().unwrap();
+        let dt = now.duration_since(previous.updated);
+        let tolerance = PROGRESS_PIXEL_STEP / device_width;
+        let advance = target_progress - previous.target;
+        let clock_advance = if self.state.playing && duration > 0. {
+            (dt.as_secs_f64() / duration) as f32
         } else {
-            let next = match &self.progress_display {
-                Some((prev_id, prev_ratio, prev_at)) if prev_id == track_key => {
-                    let dt = now.duration_since(*prev_at).as_secs_f32().clamp(0.0, 0.1);
-                    let diff = target_progress - *prev_ratio;
-                    if diff.abs() < 0.0001 {
-                        target_progress
-                    } else {
-                        let blend = 1. - (-dt * 18.).exp();
-                        let lerped = (*prev_ratio + diff * blend).clamp(0., 1.);
-                        window.request_animation_frame();
-                        self.raf_requested = true;
-                        lerped
-                    }
-                }
-                _ => target_progress,
-            };
-            if self.state.playing && (!self.benchmark || self.benchmark_foreground) {
-                window.request_animation_frame();
-                self.raf_requested = true;
-            }
-            self.progress_display = Some((track_key.to_owned(), next, now));
-            next
+            0.
         };
+        // Keep seek corrections and hovered transport controls animated. Steady
+        // playback can use the media clock directly between visible changes.
+        let correcting = motion
+            && ((previous.fraction - previous.target).abs() > tolerance
+                || (advance.abs() > tolerance && (advance - clock_advance).abs() > tolerance));
+        let delta = target_progress - previous.fraction;
+        let epsilon = if continuous { 0.0001 } else { tolerance };
+        let progress = if (continuous || correcting) && delta.abs() > epsilon {
+            let blend = 1. - (-dt.as_secs_f32().min(0.1) * 18.).exp();
+            previous.fraction + delta * blend
+        } else {
+            target_progress
+        };
+        previous.fraction = progress;
+        previous.target = target_progress;
+        previous.updated = now;
+        if !self.raf_requested && (continuous || (correcting && progress != target_progress)) {
+            window.request_animation_frame();
+            self.raf_requested = true;
+        }
 
         let controls = div()
             .flex()
@@ -4492,10 +4527,7 @@ impl Render for Desk {
             let delay = if show_lyrics && !smooth_progress {
                 Duration::from_millis(120)
             } else {
-                let bar_width = smooth_progress.then(|| {
-                    self.seek_bar.get().map_or(640., |bounds| f32::from(bounds.size.width))
-                        * window.scale_factor()
-                });
+                let bar_width = smooth_progress.then(|| self.device_seek_width(window));
                 self.playback_redraw_delay(show_lyrics, bar_width)
             };
             let deadline = Instant::now() + delay;

@@ -1,8 +1,11 @@
 use crate::catalog::Track;
 use crate::lyrics::Blur;
-use gpui::{App, Asset, AssetSource, Context, Image, ImageFormat, RenderImage, SharedString, Window};
+use gpui::{
+    App, Asset, AssetSource, Context, Image, ImageFormat, RenderImage, SharedString, Window,
+};
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::HashMap,
     sync::{Arc, LazyLock},
     time::Duration,
@@ -259,9 +262,16 @@ impl Asset for Cover {
 
 #[derive(Default)]
 pub struct Covers {
-    entries: HashMap<Arc<str>, u64>,
+    entries: HashMap<Arc<str>, CoverEntry>,
     tick: u64,
 }
+
+struct CoverEntry {
+    used: Cell<u64>,
+    // None means the GPUI asset task has yet to return a result.
+    loaded: Option<Option<Arc<RenderImage>>>,
+}
+
 impl Covers {
     pub fn get(
         &mut self,
@@ -309,7 +319,10 @@ impl Covers {
     }
 
     fn preload(&mut self, key: &str, window: &mut Window, cx: &mut Context<crate::Desk>) {
-        let key = self.touch(key, window, cx);
+        let (key, loaded) = self.touch(key, window, cx);
+        if loaded.is_some() {
+            return;
+        }
         let (task, is_first) = cx.fetch_asset::<Cover>(&key);
         if is_first {
             let desk = cx.entity_id();
@@ -322,34 +335,42 @@ impl Covers {
         }
     }
 
-    fn touch(&mut self, key: &str, window: &mut Window, cx: &mut App) -> Arc<str> {
+    fn touch(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (Arc<str>, Option<Option<Arc<RenderImage>>>) {
         let stamp = self.tick;
         self.tick = self.tick.wrapping_add(1);
-        if let Some((existing, entry_stamp)) = self.entries.get_key_value(key) {
-            let cached = existing.clone();
-            let _ = entry_stamp;
-            if let Some(slot) = self.entries.get_mut(&cached) {
-                *slot = stamp;
-            }
-            return cached;
+        if let Some((existing, entry)) = self.entries.get_key_value(key) {
+            entry.used.set(stamp);
+            return (existing.clone(), entry.loaded.clone());
         }
         let cached: Arc<str> = Arc::from(key);
-        self.entries.insert(cached.clone(), stamp);
+        self.entries.insert(
+            cached.clone(),
+            CoverEntry {
+                used: Cell::new(stamp),
+                loaded: None,
+            },
+        );
         if self.entries.len() > 128 {
             if let Some(old) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, entry_stamp)| *entry_stamp)
+                .min_by_key(|(_, entry)| entry.used.get())
                 .map(|(k, _)| k.clone())
             {
-                self.entries.remove(&old);
-                if let Some(Some(image)) = window.get_asset::<Cover>(&old, cx) {
+                let entry = self.entries.remove(&old).expect("evicted cover is cached");
+                let loaded = entry.loaded.or_else(|| window.get_asset::<Cover>(&old, cx));
+                if let Some(Some(image)) = loaded {
                     cx.drop_image(image, Some(window));
                 }
                 cx.remove_asset::<Cover>(&old);
             }
         }
-        cached
+        (cached, None)
     }
 
     fn fetch(
@@ -358,7 +379,15 @@ impl Covers {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Option<Arc<RenderImage>>> {
-        let key = self.touch(key, window, cx);
-        window.use_asset::<Cover>(&key, cx)
+        let (key, loaded) = self.touch(key, window, cx);
+        if loaded.is_some() {
+            return loaded;
+        }
+        let loaded = window.use_asset::<Cover>(&key, cx);
+        if loaded.is_some() {
+            // A ready asset no longer needs a shared task lookup on every redraw.
+            self.entries.get_mut(&key).expect("cover is cached").loaded = loaded.clone();
+        }
+        loaded
     }
 }

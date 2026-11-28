@@ -428,6 +428,10 @@ impl NetClient {
         key: &HostKey,
         prefer_h2_lock: bool,
     ) -> Result<Conn> {
+        #[cfg(feature = "profiling")]
+        if crate::profile::offline() {
+            bail!("Network disabled for fixture benchmarks");
+        }
         let pk = key.pool_key();
         let h2_cand = { inner.h2.lock().unwrap().get(&pk).cloned() };
         if let Some(mut s) = h2_cand

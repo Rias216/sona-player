@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Configuration>
+  <Networking>{{NETWORKING}}</Networking>
+  <VGpu>Enable</VGpu>
+  <MemoryInMB>4096</MemoryInMB>
+  <ClipboardRedirection>Enable</ClipboardRedirection>
+  <MappedFolders>
+    <MappedFolder>
+      <HostFolder>{{RELEASE_DIR}}</HostFolder>
+      <SandboxFolder>C:\Sona</SandboxFolder>
+      <ReadOnly>true</ReadOnly>
+    </MappedFolder>
+    <MappedFolder>
+      <HostFolder>{{SCRIPTS_DIR}}</HostFolder>
+      <SandboxFolder>C:\scripts</SandboxFolder>
+      <ReadOnly>true</ReadOnly>
+    </MappedFolder>
+    <MappedFolder>
+      <HostFolder>{{OUT_DIR}}</HostFolder>
+      <SandboxFolder>C:\out</SandboxFolder>
+      <ReadOnly>false</ReadOnly>
+    </MappedFolder>
+  </MappedFolders>
+  <LogonCommand>
+    <Command>powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "try { &amp; C:\scripts\compat-test.ps1 -Exe C:\Sona\sona.exe -OutDir C:\out -AllowNoAudio -Launch *&gt;&amp;1 | Tee-Object C:\out\test.log; $code = $LASTEXITCODE } catch { $_ | Out-File C:\out\test.log -Append; $code = 1 }; $code | Set-Content C:\out\exit-code.txt"</Command>
+  </LogonCommand>
+</Configuration>

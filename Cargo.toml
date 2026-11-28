@@ -12,7 +12,10 @@ async-channel = "2"
 bytes = "1"
 fastrand = "2"
 flate2 = "1"
-gpui = "=0.2.2"
+# Windows-only build: the Linux/macOS default features (wayland, x11,
+# font-kit) are not needed, and the manifest is owned by build.rs so we can
+# declare the supported OS, DPI mode, execution level and long-path support.
+gpui = { version = "=0.2.2", default-features = false }
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2"] }
@@ -29,12 +32,17 @@ windows = { version = "0.61.3", features = [
     "Foundation",
     "Media_Core",
     "Media_Playback",
+    "Wdk_System_SystemServices",
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
     "Win32_Media_Audio",
     "Win32_Media_KernelStreaming",
     "Win32_Media_MediaFoundation",
     "Win32_Media_Multimedia",
     "Win32_System_Com",
+    "Win32_System_Console",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_System_WinRT",
@@ -50,5 +58,4 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
-
 

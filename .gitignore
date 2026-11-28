@@ -1,3 +1,9 @@
 /target/
 /.runtime/
 /.bench/
+/.compat/
+/.compat-sandbox/
+/dist/
+/scratch/
+__pycache__/
+*.pyc

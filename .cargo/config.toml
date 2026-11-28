@@ -1,0 +1,14 @@
+# Distribution builds must not depend on the Microsoft Visual C++ runtime
+# being installed.  Rust's MSVC targets use the dynamic CRT by default, which
+# leaves the executable importing VCRUNTIME140.dll and the Universal CRT API
+# sets.  Static CRT linking removes those non-OS dependencies.
+#
+# Keep the baseline CPU at the default x86-64 / ARM64 target so the binary runs
+# on the oldest CPUs supported by the corresponding Windows version.  Crypto
+# code (ring) selects AES/AVX/AVX2 implementations at runtime via CPUID.
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64", "-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

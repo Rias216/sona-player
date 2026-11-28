@@ -51,6 +51,10 @@ impl UiFont {
 
 pub fn load(text_system: &TextSystem) -> anyhow::Result<()> {
     profile_scope!("load");
+    text_system.add_fonts(embedded())
+}
+
+pub(crate) fn embedded() -> Vec<Cow<'static, [u8]>> {
     macro_rules! faces {
         ($dir:literal, $name:literal, $ext:literal) => {
             faces!($dir, $name, $ext; "Regular", "Medium", "SemiBold", "Bold")
@@ -72,5 +76,5 @@ pub fn load(text_system: &TextSystem) -> anyhow::Result<()> {
     fonts.extend(faces!("inter_ttf", "Inter", "ttf"));
     fonts.extend(faces!("jakarta_ttf", "PlusJakartaSans", "ttf"));
     fonts.extend(faces!("onest_ttf", "Onest", "ttf"));
-    text_system.add_fonts(fonts)
+    fonts
 }

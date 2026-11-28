@@ -14,6 +14,7 @@ macro_rules! profile_scope {
 mod art;
 mod audio;
 mod catalog;
+mod compat;
 mod discord;
 mod downloads;
 mod engine;
@@ -267,6 +268,7 @@ struct Desk {
     found: Vec<Track>,
     found_artists: Vec<RelatedArtist>,
     library: Collection,
+    library_index: view::LibraryIndex,
     liked_ids: HashSet<String>,
     artists: HashMap<u64, ArtistPageState>,
     album_lookup: HashMap<String, Vec<(String, String, ArtistRelease)>>,
@@ -295,7 +297,7 @@ struct Desk {
     search_motion: Option<(Instant, bool)>,
     search_results_at: Option<Instant>,
     search_pending_since: Option<Instant>,
-    progress_display: Option<(String, f32, Instant)>,
+    progress_display: Option<view::ProgressDisplay>,
     request: u64,
     notice: String,
     feedback: String,
@@ -1424,6 +1426,7 @@ impl Desk {
         self.set_shuffle(self.shuffle.next());
     }
     fn edit<T>(&mut self, f: impl FnOnce(&mut Library) -> Result<T>) -> Option<T> {
+        self.library_index = Default::default();
         match self.library.edit(f) {
             Ok(v) => {
                 self.feedback.clear();
@@ -1728,7 +1731,7 @@ impl Desk {
                 } else if self.theater.versions_open {
                     self.theater.versions_open = false;
                 } else if self.theater.timing {
-                    self.theater.timing = false;
+                    self.toggle_lyric_timing();
                 } else if window.is_fullscreen() {
                     window.toggle_fullscreen();
                 } else {
@@ -1824,13 +1827,33 @@ impl Desk {
         match cmd {
             #[cfg(feature = "profiling")]
             "profile" => {
+                let detail = match self.page {
+                    Page::Artist(id) => self.artists.get(&id).map(|state| state.profile.is_some()),
+                    Page::Album(id) => self.albums.get(&id).map(|state| {
+                        !state.loading && state.error.is_none() && !state.tracks.is_empty()
+                    }),
+                    _ => None,
+                };
                 println!("{}", json!({"event":"profile","scopes":profile::snapshot(),
                     "page":self.page_title(self.page), "scroll":f32::from(self.scroll.offset().y),
                     "width":f32::from(window.viewport_size().width), "height":f32::from(window.viewport_size().height),
+                    "scale":window.scale_factor(),"fullscreen":window.is_fullscreen(),"detail":detail,
                     "downloads":self.offline_tracks.len(),"pending":self.pending_downloads.len(),
+                    "liked":self.library.data.liked.len(),"position":self.elapsed(),
+                    "artwork":self.theater.artwork.is_some(),"lyric_line":self.theater.active,
+                    "lyric_timing":self.theater.timing,"lyric_rows_cached":self.theater.shaped_lines.len(),
+                    "track":self.state.track.as_ref().map(|track| &track.id),"status":self.state.status,
                     "queue":self.queue.len(),"upcoming":self.upcoming.len(),"playing":self.state.playing}));
+                return;
             }
-            "frame" => window.on_next_frame(|_, _| println!("{}", json!({"event":"frame"}))),
+            "frame" => {
+                window.on_next_frame(|_, cx| {
+                    // GPUI invokes the frame callback before drawing on Windows.
+                    // The foreground task runs when the frame handler returns.
+                    cx.spawn(async |_| println!("{}", json!({"event":"frame"})))
+                        .detach();
+                });
+            }
             "settings-tab" => {
                 self.settings_section = match arg {
                     "appearance" => SettingsSection::Appearance,
@@ -1850,6 +1873,31 @@ impl Desk {
                 if let Some(track) = self.found.first().cloned() {
                     self.download(track);
                 }
+            }
+            #[cfg(feature = "profiling")]
+            "remove-download" => {
+                if let Some(track) = self.offline_tracks.iter().find(|track| track.id == arg).cloned() {
+                    self.remove_download(&track);
+                }
+            }
+            #[cfg(feature = "profiling")]
+            "like-first" => {
+                if let Some(track) = self.found.first().cloned() {
+                    self.like(track);
+                }
+            }
+            #[cfg(feature = "profiling")]
+            "shuffle" => self.set_shuffle(if arg == "endless" {
+                ShuffleMode::Endless
+            } else {
+                ShuffleMode::Off
+            }),
+            #[cfg(feature = "profiling")]
+            "mini-lyrics" => {
+                self.edit(|library| {
+                    library.lyrics.mini = arg == "on";
+                    Ok(())
+                });
             }
             "seed-views" => {
                 self.found = self.library.data.liked.iter().take(60).cloned().collect();
@@ -1912,6 +1960,8 @@ impl Desk {
                     self.navigate(Page::Lyrics);
                     self.toggle_lyrics_settings();
                 }
+                #[cfg(feature = "profiling")]
+                "timing" => self.toggle_lyric_timing(),
                 "mix" => self.navigate(Page::Mix(0)),
                 "sidebar" => self.toggle_sidebar(window),
                 "fullscreen" => window.toggle_fullscreen(),
@@ -1923,6 +1973,15 @@ impl Desk {
                             Some(artist.thumbnail),
                             cx,
                         );
+                    }
+                }
+                #[cfg(feature = "profiling")]
+                "album" => {
+                    if let Page::Artist(id) = self.page
+                        && let Some(profile) = self.artists.get(&id).and_then(|state| state.profile.as_ref())
+                        && let Some(release) = profile.albums.first().or(profile.singles.first()).cloned()
+                    {
+                        self.open_album(release, profile.name.clone(), cx);
                     }
                 }
                 "track-menu" => {
@@ -1974,10 +2033,19 @@ impl Desk {
             }
             "sample" => {
                 let _ = self.player.send(Message::Sample);
+                return;
             }
             "seek" => {
                 if let Ok(v) = arg.parse() {
                     let _ = self.player.send(Message::Seek(v));
+                }
+            }
+            #[cfg(feature = "profiling")]
+            "seek-to" => {
+                if let Ok(position) = arg.parse::<f64>()
+                    && position.is_finite()
+                {
+                    let _ = self.player.send(Message::SeekTo(position));
                 }
             }
             "scroll" => {
@@ -2059,17 +2127,77 @@ fn set_window_icon(window: &Window) {
     }
 }
 
-fn main() -> Result<()> {
+fn main() {
+    install_panic_hook();
+
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let has = |flag: &str| {
+        args.iter()
+            .any(|arg| arg.as_os_str() == std::ffi::OsStr::new(flag))
+    };
+
+    if let Some(index) = args.iter().position(|arg| arg == "--install-check") {
+        let Some(path) = args.get(index + 1) else {
+            compat::emit_console("--install-check requires a report path");
+            std::process::exit(2);
+        };
+        std::process::exit(compat::run_installer(PathBuf::from(path)));
+    }
+    if has("--compat-check") {
+        std::process::exit(compat::run());
+    }
+    if has("--version") || has("-V") {
+        compat::emit_console(&format!(
+            "Sona {} ({} build, {} {})\n",
+            env!("CARGO_PKG_VERSION"),
+            if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            },
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        ));
+        std::process::exit(0);
+    }
+    if has("--help") || has("-h") {
+        compat::emit_console(
+            "Sona music player\n\n\
+             Usage: sona.exe [options]\n\n\
+             Options:\n\
+               --compat-check   Run environment diagnostics and write compat-report.json\n\
+               --version, -V    Print the version and exit\n\
+               --help, -h       Print this help and exit\n\n\
+             Application data is stored in %LOCALAPPDATA%\\Sona.\n\
+             Set SONA_DATA_DIR to override the data directory.\n",
+        );
+        std::process::exit(0);
+    }
+
+    if let Err(error) = run() {
+        report_fatal(&error);
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
     let benchmark = std::env::args().any(|s| s == "--benchmark");
+    #[cfg(feature = "profiling")]
+    if benchmark && std::env::var_os("SONA_BENCH_OFFLINE").is_some() {
+        profile::set_offline();
+    }
     let benchmark_foreground = benchmark && std::env::var_os("SONA_BENCH_FOREGROUND").is_some();
     let data = if benchmark {
         PathBuf::from(std::env::var_os("SONA_BENCH_DIR").context("Set SONA_BENCH_DIR")?)
     } else {
-        let local =
-            PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is missing")?);
-        let sona = local.join("Sona");
-        let legacy = local.join("MusicDesk");
-        if !sona.join("library.json").exists() && legacy.join("library.json").exists() {
+        let sona = compat::data_dir()?;
+        let legacy = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|local| local.join("MusicDesk"));
+        if let Some(legacy) = legacy
+            && !sona.join("library.json").exists()
+            && legacy.join("library.json").exists()
+        {
             let _ = std::fs::create_dir_all(&sona);
             let _ = std::fs::copy(legacy.join("library.json"), sona.join("library.json"));
         }
@@ -2365,12 +2493,20 @@ fn main() -> Result<()> {
                                         }
                                     }
                                     Event::Download(track, result) => {
+                                        #[cfg(feature = "profiling")]
+                                        if desk.benchmark {
+                                            println!("{}", json!({"event":"download","id":track.id,
+                                                "error":result.as_ref().err().map(ToString::to_string)}));
+                                        }
                                         desk.download_finished(track, result)
                                     }
                                     Event::PlaybackFailed(message) => {
                                         desk.add_notification(message)
                                     }
-                                    Event::Bench(line) => desk.bench(&line, window, cx),
+                                    Event::Bench(line) => {
+                                        desk.bench(&line, window, cx);
+                                        return;
+                                    }
                                     _ => {}
                                 }
                                 cx.notify();
@@ -2412,6 +2548,7 @@ fn main() -> Result<()> {
                     found: vec![],
                     found_artists: vec![],
                     library,
+                    library_index: Default::default(),
                     liked_ids,
                     artists: HashMap::new(),
                     album_lookup: HashMap::new(),
@@ -2493,4 +2630,51 @@ fn main() -> Result<()> {
     let _ = finish.send(Message::Quit);
     let _ = worker.join();
     Ok(())
+}
+
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let thread = thread.name().unwrap_or("unnamed");
+        let message = format!("panic on thread {thread}: {info}");
+        compat::append_log(&message);
+        if std::env::var_os("SONA_NO_DIALOG").is_none() {
+            let log = compat::log_path()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "the application data directory".into());
+            show_error_dialog(&format!(
+                "Sona encountered an unexpected error.\n\n{info}\n\nA log was written to:\n{log}"
+            ));
+        }
+        default_hook(info);
+    }));
+}
+
+fn report_fatal(error: &anyhow::Error) {
+    let message = format!("fatal: {error:#}");
+    compat::append_log(&message);
+    if std::env::var_os("SONA_NO_DIALOG").is_none() {
+        let log = compat::log_path()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "the application data directory".into());
+        show_error_dialog(&format!(
+            "Sona could not start.\n\n{error:#}\n\nA log was written to:\n{log}"
+        ));
+    }
+}
+
+fn show_error_dialog(message: &str) {
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
+        core::{HSTRING, w},
+    };
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(message),
+            w!("Sona"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
 }

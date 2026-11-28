@@ -1,7 +1,7 @@
 use std::{
     sync::{
         LazyLock, Mutex, Once,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     time::Instant,
 };
@@ -11,6 +11,15 @@ use windows::Win32::System::{
 };
 
 static SITES: LazyLock<Mutex<Vec<&'static Site>>> = LazyLock::new(Default::default);
+static OFFLINE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_offline() {
+    OFFLINE.store(true, Relaxed);
+}
+
+pub fn offline() -> bool {
+    OFFLINE.load(Relaxed)
+}
 
 pub struct Site {
     name: &'static str,

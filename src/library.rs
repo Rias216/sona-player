@@ -485,6 +485,7 @@ impl Collection {
                         continue;
                     };
                     let new_stamp = (|| -> Result<FileStamp> {
+                        profile_scope!("write");
                         let lock = fs::OpenOptions::new()
                             .read(true)
                             .write(true)
