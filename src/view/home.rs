@@ -1561,6 +1561,7 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        profile_scope!("render_home");
         let inset = if narrow { 15. } else { 24. };
         let width = f32::from(window.viewport_size().width) / UI_SCALE - side_width - inset * 2.;
         let quick_columns = if width >= 880. { 4 } else { 2 };
@@ -1642,6 +1643,7 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        profile_scope!("render_library_index");
         let mut body = div().px_6().pb_6().flex().flex_col().gap_5().child(
             div()
                 .text_size(px(32.))

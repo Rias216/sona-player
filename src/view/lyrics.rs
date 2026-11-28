@@ -1330,7 +1330,7 @@ fn backdrop(
         .absolute()
         .inset_0()
         .overflow_hidden()
-        .bg(rgb(0x111018))
+        .when(preview, |el| el.bg(rgb(0x111018)))
         .when_some(artwork.filter(|_| opacity > 0.005), |el, art| {
             let image = if preview { &art.preview } else { &art.image };
             el.child(
@@ -1344,7 +1344,9 @@ fn backdrop(
                     .opacity(opacity * if preview { 0.9 } else { 0.48 }),
             )
         });
-    layer = match look.background {
+    // With no visible tiles, avoid submitting transparent screen-sized sprites.
+    if opacity > 0. && (artwork.is_some() || !soft_layers) {
+        layer = match look.background {
         Background::Fluid => layer
             .child(tile(0, -0.30, -0.52, 1.43, 1.71, 0., 0.98))
             .child(tile(1, 0.31, -0.26, 1.45, 1.52, 0., 0.91))
@@ -1399,14 +1401,15 @@ fn backdrop(
             .child(tile(2, -0.12, 0.54, 0.76, 0.65, 38., 0.83)),
         Background::Focus => layer.child(tile(0, -0.17, -0.21, 1.34, 1.50, 0., 0.85)),
     };
+    }
     let tint = |color: u32, alpha: f32| alpha_color(color, alpha * opacity);
     let shade = f32::from(look.shade.min(100)) / 100.;
     layer
-        .child(div().absolute().inset_0().bg(linear_gradient(
+        .when(opacity > 0., |el| el.child(div().absolute().inset_0().bg(linear_gradient(
             115. + phase.sin() * 12.,
             linear_color_stop(tint(colors[0], 0.34 + pulse * 0.09), 0.),
             linear_color_stop(tint(colors[1], 0.27), 1.),
-        )))
+        ))))
         .child(div().absolute().inset_0().bg(linear_gradient(
             179.,
             linear_color_stop(alpha_color(0x0a0917, 0.19 + shade * 0.20), 0.),
@@ -1639,6 +1642,7 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        profile_scope!("render_theater");
         let now = Instant::now();
         let look = self.library.data.lyrics.look;
         let reduced = self.library.data.lyrics.reduce_motion;
@@ -1780,7 +1784,6 @@ impl Desk {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(rgb(0x111018))
             .child(scene);
         let mut actions = div()
             .flex_shrink_0()
@@ -1979,6 +1982,7 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        profile_scope!("theater_lines");
         let synced = version.synced();
         let correction = self.theater.timing && synced;
         let timing_offset = f64::from(self.library.data.lyrics.offset(&track.id)) / 1000.;

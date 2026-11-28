@@ -978,6 +978,7 @@ impl TrackDecoder {
     }
 
     pub fn open_wav(path: &Path, mix: MixFormat) -> Result<Self> {
+        profile_scope!("open_wav");
         let reader = WavReader::open(path)?;
         let resampler = Resampler::new(reader.sample_rate, reader.channels, mix);
         let raw_pcm = Vec::with_capacity(1024 * usize::from(reader.channels));
@@ -994,6 +995,7 @@ impl TrackDecoder {
         mix: MixFormat,
         aborted: Arc<AtomicBool>,
     ) -> Result<Self> {
+        profile_scope!("open_mp4");
         // Read initial bytes until moov + sidx (if present right after moov) are parsed.
         let mut header_buf = Vec::with_capacity(8192);
         let mut cursor = 0u64;
@@ -1130,6 +1132,7 @@ impl TrackDecoder {
 
     /// Decode the next small batch of mix-format f32 PCM samples. Returns `Ok(false)` at EOF.
     pub fn decode_next(&mut self, out_mix_pcm: &mut Vec<f32>) -> Result<bool> {
+        profile_scope!("decode_next");
         match self {
             TrackDecoder::Wav {
                 reader,
@@ -2130,6 +2133,7 @@ fn fill_wasapi_buffer(
     sh: &Arc<(Mutex<RingState>, Condvar)>,
     tx: &Sender<Message>,
 ) {
+    profile_scope!("fill_wasapi_buffer");
     let padding = sess.padding();
     let avail_frames = sess.buffer_frames.saturating_sub(padding);
     if avail_frames == 0 {

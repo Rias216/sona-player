@@ -822,6 +822,7 @@ impl Catalog {
         client_id: &str,
         version: &str,
     ) -> Result<Value> {
+        profile_scope!("post_as");
         body["context"] = json!({
             "client": {
                 "clientName": client,
@@ -848,6 +849,7 @@ impl Catalog {
     }
 
     pub fn search(&self, q: &str) -> Result<SearchResults> {
+        profile_scope!("search");
         if let Some(track) = Track::from_link(q) {
             return Ok(SearchResults {
                 tracks: vec![track],
@@ -899,6 +901,7 @@ impl Catalog {
     }
 
     pub fn radio_for(&self, track: &Track) -> Result<Vec<Track>> {
+        profile_scope!("radio_for");
         let data = self.post_innertube(
             "next",
             json!({
@@ -949,6 +952,7 @@ impl Catalog {
     }
 
     pub fn fetch_artist(&self, name: &str, browse_id: Option<&str>) -> Result<ArtistProfile> {
+        profile_scope!("fetch_artist");
         let (bid, search_avatar) = match browse_id.filter(|id| id.starts_with("UC")) {
             Some(id) => (id.to_owned(), String::new()),
             None => self.resolve_artist_id(name)?,
@@ -994,6 +998,7 @@ impl Catalog {
         fallback_title: &str,
         fallback_cover: &str,
     ) -> Result<AlbumDetails> {
+        profile_scope!("fetch_album");
         let res = self.post_innertube("browse", json!({"browseId": browse_id}))?;
         let mut details =
             parse_album_response(&res, fallback_artist, fallback_title, fallback_cover);

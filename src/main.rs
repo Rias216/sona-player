@@ -1,4 +1,16 @@
 #![windows_subsystem = "windows"]
+#[cfg(feature = "profiling")]
+mod profile;
+
+macro_rules! profile_scope {
+    ($name:literal) => {
+        #[cfg(feature = "profiling")]
+        let _span = {
+            static SITE: crate::profile::Site = crate::profile::Site::new(concat!(module_path!(), "::", $name));
+            SITE.enter()
+        };
+    };
+}
 mod art;
 mod audio;
 mod catalog;
@@ -294,7 +306,7 @@ struct Desk {
     raf_requested: bool,
     covers: art::Covers,
     scroll: ScrollHandle,
-    track_rows_top: Option<Pixels>,
+    track_rows_top: [Option<Pixels>; 2],
     seek_bar: Cell<Option<Bounds<Pixels>>>,
     vol_bar: Cell<Option<Bounds<Pixels>>>,
     drag: Option<Drag>,
@@ -526,7 +538,7 @@ impl Desk {
             .then(|| (Instant::now(), direction));
         self.page = page;
         self.scroll.set_offset(point(px(0.), px(0.)));
-        self.track_rows_top = None;
+        self.track_rows_top = [None; 2];
         match page {
             Page::Home | Page::Mixes | Page::Radio | Page::Mix(_) | Page::Station(_) => {
                 self.ensure_daily_mixes();
@@ -1810,6 +1822,51 @@ impl Desk {
     fn bench(&mut self, line: &str, window: &mut Window, cx: &mut Context<Self>) {
         let (cmd, arg) = line.split_once(' ').unwrap_or((line, ""));
         match cmd {
+            #[cfg(feature = "profiling")]
+            "profile" => {
+                println!("{}", json!({"event":"profile","scopes":profile::snapshot(),
+                    "page":self.page_title(self.page), "scroll":f32::from(self.scroll.offset().y),
+                    "width":f32::from(window.viewport_size().width), "height":f32::from(window.viewport_size().height),
+                    "downloads":self.offline_tracks.len(),"pending":self.pending_downloads.len(),
+                    "queue":self.queue.len(),"upcoming":self.upcoming.len(),"playing":self.state.playing}));
+            }
+            "frame" => window.on_next_frame(|_, _| println!("{}", json!({"event":"frame"}))),
+            "settings-tab" => {
+                self.settings_section = match arg {
+                    "appearance" => SettingsSection::Appearance,
+                    "lyrics" => SettingsSection::Lyrics,
+                    "integrations" => SettingsSection::Integrations,
+                    "shortcuts" => SettingsSection::Shortcuts,
+                    _ => SettingsSection::Audio,
+                };
+                self.navigate(Page::Settings);
+            }
+            "seed-lyrics" => {
+                if let Some(track) = self.state.track.clone() {
+                    self.lyrics.seed_profile(track);
+                }
+            }
+            "download-first" => {
+                if let Some(track) = self.found.first().cloned() {
+                    self.download(track);
+                }
+            }
+            "seed-views" => {
+                self.found = self.library.data.liked.iter().take(60).cloned().collect();
+                self.albums.insert(0, AlbumPageState {
+                    title: "Benchmark album".into(), artist: "Benchmark artist".into(),
+                    tracks: self.library.data.liked.clone(), ..Default::default()
+                });
+                self.artists.insert(0, ArtistPageState {
+                    name: "Benchmark artist".into(), tracks: self.found.clone(),
+                    profile: Some(ArtistProfile { name: "Benchmark artist".into(),
+                        bio: "Benchmark biography".into(), ..Default::default() }),
+                    ..Default::default()
+                });
+                let half = self.library.data.liked.len() / 2;
+                self.queue = self.library.data.liked[..half].to_vec();
+                self.upcoming = self.library.data.liked[half..].to_vec();
+            }
             "search" => {
                 self.open_search(window);
                 self.search_input.set(arg.into(), false);
@@ -1828,6 +1885,24 @@ impl Desk {
             "toggle" => self.toggle(),
             "lyrics" => self.navigate(Page::Lyrics),
             "view" => match arg {
+                "browse" => self.navigate(Page::Browse),
+                "radio" => self.navigate(Page::Radio),
+                "featured" => self.navigate(Page::Featured),
+                "playlists" => self.navigate(Page::Playlists),
+                "albums" => self.navigate(Page::Albums),
+                "artists" => self.navigate(Page::Artists),
+                "queue" => self.navigate(Page::Queue),
+                "recent" => self.navigate(Page::Recent),
+                "mixes" => self.navigate(Page::Mixes),
+                "downloads" => self.navigate(Page::Downloads),
+                "playlist" => {
+                    if let Some(p) = self.library.data.playlists.first() {
+                        self.navigate(Page::Playlist(p.id));
+                    }
+                }
+                "seed-artist" => self.navigate(Page::Artist(0)),
+                "seed-album" => self.navigate(Page::Album(0)),
+                "station" => self.navigate(Page::Station(0)),
                 "home" => self.navigate(Page::Home),
                 "search" => self.navigate(Page::Search),
                 "liked" => self.navigate(Page::Liked),
@@ -2376,7 +2451,7 @@ fn main() -> Result<()> {
                     raf_requested: false,
                     covers: Default::default(),
                     scroll: ScrollHandle::new(),
-                    track_rows_top: None,
+                    track_rows_top: [None; 2],
                     seek_bar: Cell::new(None),
                     vol_bar: Cell::new(None),
                     drag: None,

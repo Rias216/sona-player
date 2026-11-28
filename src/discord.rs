@@ -36,6 +36,7 @@ pub struct Preferences {
 
 impl Desk {
     pub(crate) fn sync_discord(&mut self, cx: &mut Context<Self>) {
+        profile_scope!("sync_discord");
         let prefs = self.library.data.discord;
         let share_lyrics = prefs.enabled && prefs.lyrics && self.state.playing;
         if share_lyrics {

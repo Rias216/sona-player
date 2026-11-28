@@ -74,6 +74,7 @@ impl Audio {
         autoplay: bool,
         volume: f64,
     ) -> Result<Self> {
+        profile_scope!("open");
         let (player, session) = match warm {
             Some(w) => w.into_parts(),
             None => WarmPlayer::new()?.into_parts(),

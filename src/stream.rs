@@ -1610,6 +1610,7 @@ impl Resolver {
     }
 
     fn resolve_track_entry(&self, id: &str, initial_fetch: usize) -> Result<(CachedTrack, bool)> {
+        profile_scope!("resolve_track_entry");
         if let Some(cached) = self.cache_get(id) {
             return Ok((cached, true));
         }
@@ -1675,6 +1676,7 @@ impl Resolver {
     }
 
     pub fn download_aac(&self, id: &str, output: &mut impl Write) -> Result<()> {
+        profile_scope!("download_aac");
         let (entry, _) = self.resolve_track_entry(id, INITIAL_FETCH_SIZE)?;
         let stream = entry
             .stream
@@ -1714,6 +1716,7 @@ impl Resolver {
     }
 
     pub fn open_local_aac(&self, path: &Path) -> Result<Arc<ActiveStream>> {
+        profile_scope!("open_local_aac");
         let file = fs::File::open(path)?;
         let total = file.metadata()?.len();
         ensure!(total > 0, "The downloaded audio file is empty");

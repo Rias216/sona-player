@@ -32,6 +32,7 @@ impl Downloads {
     }
 
     pub fn tracks(&self) -> Vec<Track> {
+        profile_scope!("tracks");
         let Ok(entries) = fs::read_dir(&self.directory) else {
             return Vec::new();
         };
@@ -52,6 +53,7 @@ impl Downloads {
     }
 
     pub fn save(&self, track: &Track, resolver: &Resolver) -> Result<()> {
+        profile_scope!("save");
         let media = self.media_path(&track.id).context("Invalid track ID")?;
         fs::create_dir_all(&self.directory)?;
         let _lock = Self::locked(&media)?;
@@ -83,6 +85,7 @@ impl Downloads {
     }
 
     pub fn remove(&self, id: &str) -> Result<()> {
+        profile_scope!("remove");
         let media = self.media_path(id).context("Invalid track ID")?;
         let _lock = Self::locked(&media)?;
         for path in [media.with_extension("m4a"), media.with_extension("json")] {

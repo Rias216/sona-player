@@ -447,6 +447,7 @@ pub struct Collection {
 
 impl Collection {
     pub fn open(path: PathBuf) -> Result<Self> {
+        profile_scope!("open");
         let data = Self::read(&path)?;
         let stamp = file_stamp(&path);
         let writer = Arc::new((
@@ -554,6 +555,7 @@ impl Collection {
     }
 
     pub fn edit<T>(&mut self, change: impl FnOnce(&mut Library) -> Result<T>) -> Result<T> {
+        profile_scope!("edit");
         // Reload only if an external window modified the file on disk since our last sync.
         let external_change = {
             let g = self.writer.0.lock().unwrap();

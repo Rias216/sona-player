@@ -326,6 +326,7 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        profile_scope!("render_sidebar");
         use SidebarItem::*;
         let expanded_w = self.expanded_sidebar_width(window);
         let open_t = ((width - RAIL_WIDTH) / (expanded_w - RAIL_WIDTH).max(1.)).clamp(0., 1.);
@@ -632,6 +633,7 @@ impl Desk {
     }
 
     pub(super) fn render_settings(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
+        profile_scope!("render_settings");
         let sections = [
             (
                 SettingsSection::Audio,

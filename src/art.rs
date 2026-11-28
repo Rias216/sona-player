@@ -76,6 +76,7 @@ static SOFT_LIFT_LUT: LazyLock<[u8; 256]> =
 
 impl TheaterArtwork {
     pub fn new(cover: &Arc<RenderImage>, blur: Blur, amount: u16) -> Option<Self> {
+        profile_scope!("new");
         use image::{Frame, ImageBuffer, Rgba, RgbaImage, imageops};
         let size = cover.size(0);
         let source = ImageBuffer::<Rgba<u8>, _>::from_raw(
@@ -210,6 +211,7 @@ impl Asset for Cover {
     fn load(key: Arc<str>, cx: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
         let renderer = cx.svg_renderer();
         async move {
+            profile_scope!("cover_load");
             let bytes = match &*key {
                 "hJQjWKq7vrc" => include_bytes!("../assets/home/icedancer.jpg").to_vec(),
                 "kiUsJJboQNM" => include_bytes!("../assets/home/cold-visions.jpg").to_vec(),

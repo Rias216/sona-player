@@ -156,6 +156,7 @@ pub fn recommend(
     featured: &[Track],
     discovery: &MixDiscovery,
 ) -> [Mix; 3] {
+    profile_scope!("recommend");
     let mut pool = Vec::new();
     let mut seen = HashSet::new();
     let liked: HashSet<_> = library
@@ -518,6 +519,7 @@ impl TempoAnalysis {
     }
 
     pub fn observe(&mut self, pcm: &[f32]) -> Option<f32> {
+        profile_scope!("observe");
         if self.complete {
             return None;
         }
@@ -722,6 +724,7 @@ pub fn build_stations(
     discovery: &MixDiscovery,
     day: u64,
 ) -> [Vec<Track>; 3] {
+    profile_scope!("build_stations");
     let mut night_drive = featured.to_vec();
     night_drive.sort_by(|a, b| {
         daily_jitter(&b.id, day.wrapping_add(11))
@@ -1063,6 +1066,7 @@ pub fn build_endless_queue(
     manual_queue: &[Track],
     limit: usize,
 ) -> Vec<Track> {
+    profile_scope!("build_endless_queue");
     let manual_ids: HashSet<&str> = manual_queue.iter().map(|t| t.id.as_str()).collect();
     let cycle_ids: HashSet<&str> = playback_cycle.iter().map(|t| t.id.as_str()).collect();
     let liked_ids: HashSet<&str> = library.liked.iter().map(|t| t.id.as_str()).collect();

@@ -545,8 +545,12 @@ fn ratio_for_x(bounds: Bounds<Pixels>, x: Pixels) -> f64 {
 
 const TRACK_ROW_HEIGHT: f32 = 52.;
 
-fn visible_track_rows(count: usize, list_top: Pixels, scroll: &gpui::ScrollHandle) -> Range<usize> {
-    let row_height = px(TRACK_ROW_HEIGHT);
+fn visible_track_rows(
+    count: usize,
+    list_top: Pixels,
+    row_height: Pixels,
+    scroll: &gpui::ScrollHandle,
+) -> Range<usize> {
     let top = -scroll.offset().y - list_top;
     let bottom = top + scroll.bounds().size.height.max(px(200.));
     let first = ((top / row_height).floor() as usize)
@@ -895,6 +899,7 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        profile_scope!("render_topbar");
         let can_back = !self.history.is_empty();
         let can_forward = !self.forward.is_empty();
         let history_btn = |id: &'static str, icon: Icon, enabled: bool, back: bool| {
@@ -2380,10 +2385,7 @@ impl Desk {
                     .font_weight(FontWeight::BOLD)
                     .child("More songs"),
             );
-            for i in 1..found_len {
-                let track = self.found[i].clone();
-                songs = songs.child(self.render_track_row(i, track, compact, window, cx));
-            }
+            songs = songs.child(self.render_collection_rows(1..found_len, compact, window, cx));
             results = results.child(songs);
         }
         results.into_any_element()
@@ -2745,6 +2747,7 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        profile_scope!("render_queue_body");
         let mut body = div().flex().flex_col().pb_6();
 
         body = body.child(
@@ -2871,10 +2874,7 @@ impl Desk {
                     .text_color(rgb(TEXT_MUTED))
                     .child("Next in queue"),
             );
-            for i in 0..q_len {
-                let t = self.queue[i].clone();
-                body = body.child(self.render_track_row(i, t, compact, window, cx));
-            }
+            body = body.child(self.render_collection_rows(0..q_len, compact, window, cx));
         }
 
         if !self.upcoming.is_empty() {
@@ -2898,10 +2898,9 @@ impl Desk {
                     }))
                     .child(upcoming_label),
             );
-            for i in 0..self.upcoming.len() {
-                let t = self.upcoming[i].clone();
-                body = body.child(self.render_track_row(q_len + i, t, compact, window, cx));
-            }
+            body = body.child(self.render_collection_rows(
+                q_len..q_len + self.upcoming.len(), compact, window, cx,
+            ));
         }
 
         if self.state.track.is_none() && self.queue.is_empty() && self.upcoming.is_empty() {
@@ -2925,6 +2924,7 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        profile_scope!("render_main");
         if self.page == Page::Lyrics {
             return self.render_theater(window, cx);
         }
@@ -2990,7 +2990,7 @@ impl Desk {
                     );
                 } else {
                     content = content.child(self.render_table_header(compact))
-                        .child(self.render_collection_rows(page, count, compact, window, cx));
+                        .child(self.render_collection_rows(0..count, compact, window, cx));
                 }
                 content.into_any_element()
             }
@@ -3030,40 +3030,46 @@ impl Desk {
 
     fn render_collection_rows(
         &mut self,
-        page: Page,
-        count: usize,
+        indices: Range<usize>,
         compact: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        profile_scope!("render_collection_rows");
         let mut rows = div().flex().flex_col();
+        let page = self.page;
+        let count = indices.len();
+        let height = px(if page == Page::Search { 60. } else { TRACK_ROW_HEIGHT });
+        // The manual queue and the upcoming section have independent headings and offsets.
+        let section = usize::from(page == Page::Queue && indices.start > 0);
         let range = if count <= 32 {
             0..count
         } else {
             let scroll = self.scroll.clone();
-            let range = visible_track_rows(count, self.track_rows_top.unwrap_or_default(), &scroll);
+            let range = visible_track_rows(count, self.track_rows_top[section].unwrap_or_default(), height, &scroll);
             let rendered = range.clone();
             let desk = cx.entity();
             rows = rows
                 .on_children_prepainted(move |bounds, window, cx| {
                     if let Some(spacer) = bounds.first() {
                         let top = spacer.top() - scroll.bounds().top() - scroll.offset().y;
-                        desk.update(cx, |desk, _| desk.track_rows_top = Some(top));
-                        if visible_track_rows(count, top, &scroll) != rendered {
+                        desk.update(cx, |desk, _| desk.track_rows_top[section] = Some(top));
+                        if visible_track_rows(count, top, height, &scroll) != rendered {
                             window.request_animation_frame();
                         }
                     }
                 })
-                .child(div().h(px(TRACK_ROW_HEIGHT) * range.start).flex_shrink_0());
+                .child(div().h(height * range.start).flex_shrink_0());
             range
         };
         let remaining = count - range.end;
-        for index in range {
-            let track = self.list(page)[index].clone();
+        for offset in range {
+            let index = indices.start + offset;
+            let track = self.track_at(page, index).expect("index inside track section").clone();
             rows = rows.child(self.render_track_row(index, track, compact, window, cx));
         }
         if remaining > 0 {
-            rows = rows.child(div().h(px(TRACK_ROW_HEIGHT) * remaining).flex_shrink_0());
+            rows = rows.child(div().h(height * remaining).flex_shrink_0());
         }
         rows
     }
@@ -3084,6 +3090,7 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        profile_scope!("render_player_bar");
         let track = self
             .state
             .track
@@ -3748,6 +3755,7 @@ impl Desk {
     }
 
     fn render_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        profile_scope!("render_dialog");
         let dialog = self.dialog.clone()?;
         let dialog_cover = match &dialog {
             Dialog::Track(t, _, _) => self.covers.get(t, window, cx),
@@ -4453,6 +4461,7 @@ impl Desk {
 
 impl Render for Desk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        profile_scope!("render");
         self.raf_requested = false;
         self.update_sidebar_motion(window);
         let show_lyrics = self.page == Page::Lyrics || self.library.data.lyrics.mini;
@@ -4513,7 +4522,9 @@ impl Render for Desk {
             .id("desk-root")
             .relative()
             .size_full()
-            .bg(rgb(BG_SHELL))
+            // The entire theater pane is opaque. Its base can be painted once
+            // behind the opaque title, sidebar and transport surfaces.
+            .bg(rgb(if self.page == Page::Lyrics { 0x111018 } else { BG_SHELL }))
             .text_color(rgb(TEXT))
             .font_family(self.library.data.ui_font.family())
             .flex()

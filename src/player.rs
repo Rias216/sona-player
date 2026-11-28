@@ -894,6 +894,7 @@ impl Player {
     }
 
     fn handle(&mut self, msg: Message) -> Result<()> {
+        profile_scope!("handle");
         match msg {
             Message::Play(mut track) => {
                 self.retried_uncached = false;

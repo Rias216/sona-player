@@ -561,6 +561,7 @@ impl NetClient {
         max_bytes: usize,
         timeout_dur: Duration,
     ) -> Result<(HeaderMap<HeaderValue>, Bytes)> {
+        profile_scope!("request_buffered");
         let mut current_url = Url::parse(url_str)?;
         let ua = self.user_agent.clone();
         let inner = Arc::clone(&self.inner);
@@ -829,6 +830,7 @@ impl NetClient {
     }
 
     pub fn get_stream(&self, url_str: &str, range: Option<(u64, u64)>) -> Result<StreamResponse> {
+        profile_scope!("get_stream");
         let client = self.clone();
         let url = url_str.to_owned();
         let (status, content_range, content_length, rx) = self.run_sync(async move {

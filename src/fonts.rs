@@ -50,6 +50,7 @@ impl UiFont {
 }
 
 pub fn load(text_system: &TextSystem) -> anyhow::Result<()> {
+    profile_scope!("load");
     macro_rules! faces {
         ($dir:literal, $name:literal, $ext:literal) => {
             faces!($dir, $name, $ext; "Regular", "Medium", "SemiBold", "Bold")

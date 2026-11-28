@@ -353,6 +353,21 @@ impl Loader {
         }
     }
 
+    pub(crate) fn seed_profile(&mut self, track: Track) {
+        self.entries.retain(|entry| entry.track.id != track.id);
+        self.request += 1;
+        let mut providers: [ProviderLyrics; 2] = Default::default();
+        let lines = (0..120).map(|i| Line {
+            time: Some(i as f64 * 0.5),
+            text: format!("Benchmark lyric line {i} for the theater"),
+        }).collect();
+        providers[0].versions.push(Arc::new(Version {
+            id: "benchmark".into(), name: "Benchmark".into(), lines, instrumental: false,
+        }));
+        self.entries.push_front(Lyrics { request: self.request, track, providers });
+        self.entries.truncate(8);
+    }
+
     pub fn entry(&self, id: &str) -> Option<&Lyrics> {
         self.entries.iter().find(|entry| entry.track.id == id)
     }
@@ -529,6 +544,7 @@ impl Desk {
 }
 
 fn native(catalog: &Catalog, track: &Track) -> Result<Vec<Version>> {
+    profile_scope!("native");
     if track.id.len() != 11
         || !track
             .id
@@ -690,6 +706,7 @@ fn plain_identity(text: &str) -> String {
 }
 
 fn lrclib(track: &Track) -> Result<Vec<Version>> {
+    profile_scope!("lrclib");
     if track.artist.trim().is_empty() || track.title.trim().is_empty() {
         return Ok(Vec::new());
     }

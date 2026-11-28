@@ -239,6 +239,7 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        profile_scope!("render_artist");
         let width = f32::from(window.viewport_size().width) / UI_SCALE - side_width - 48.;
         let columns = ((width / 205.) as usize).clamp(3, 8);
         let card_size = ((width + CARD_GAP) / columns as f32 - CARD_GAP - ART_PADDING * 2. - 2.)
@@ -723,7 +724,8 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (cover_url, title, subtitle, loading, error, tracks, artist_links_el, artist_empty) = {
+        profile_scope!("render_album");
+        let (cover_url, title, subtitle, loading, error, count, artist_links_el, artist_empty) = {
             let Some(state) = self.albums.get(&key) else {
                 return div()
                     .px_6()
@@ -752,7 +754,7 @@ impl Desk {
                 state.subtitle.clone(),
                 state.loading,
                 state.error.clone(),
-                state.tracks.clone(),
+                state.tracks.len(),
                 artist_links_el,
                 state.artist.is_empty(),
             )
@@ -762,7 +764,6 @@ impl Desk {
         let cover_img = self.covers.get_url(&cover_url, window, cx);
         let art_el = cover_tile(cover_img, art_sz, 8.).shadow_2xl();
         let page = Page::Album(key);
-        let count = tracks.len();
         let is_playing = self.state.playing && self.context == page;
         let is_loaded = self.state.track.is_some() && self.context == page;
 
@@ -914,7 +915,7 @@ impl Desk {
             );
 
         let mut body = div().flex().flex_col().pb_6().child(hero);
-        if tracks.is_empty() {
+        if count == 0 {
             body = body.child(
                 surface()
                     .mx_6()
@@ -931,9 +932,7 @@ impl Desk {
             );
         } else {
             body = body.child(self.render_table_header(compact));
-            for (index, track) in tracks.into_iter().enumerate() {
-                body = body.child(self.render_track_row(index, track, compact, window, cx));
-            }
+            body = body.child(self.render_collection_rows(0..count, compact, window, cx));
         }
         body.into_any_element()
     }
