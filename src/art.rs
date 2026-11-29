@@ -1,7 +1,7 @@
 use crate::catalog::Track;
 use crate::lyrics::Blur;
 use gpui::{
-    App, Asset, AssetSource, Context, Image, ImageFormat, RenderImage, SharedString, Window,
+    App, Asset, AssetSource, Image, ImageFormat, RenderImage, SharedString, Window,
 };
 use std::{
     borrow::Cow,
@@ -204,8 +204,7 @@ struct Cover;
 impl Asset for Cover {
     type Source = Arc<str>;
     type Output = Option<Arc<RenderImage>>;
-    fn load(key: Arc<str>, cx: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
-        let renderer = cx.svg_renderer();
+    fn load(key: Arc<str>, _: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
         async move {
             profile_scope!("cover_load");
             let bytes = match &*key {
@@ -240,15 +239,34 @@ impl Asset for Cover {
                 }
             };
             let format = if bytes.starts_with(b"RIFF") {
-                ImageFormat::Webp
+                image::ImageFormat::WebP
             } else if bytes.starts_with(b"\x89PNG") {
-                ImageFormat::Png
+                image::ImageFormat::Png
             } else {
-                ImageFormat::Jpeg
+                image::ImageFormat::Jpeg
             };
-            Image::from_bytes(format, bytes)
-                .to_image_data(renderer)
-                .ok()
+            let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(4096);
+            limits.max_image_height = Some(4096);
+            limits.max_alloc = Some(32 * 1024 * 1024);
+            reader.limits(limits);
+            let decoded = reader.decode().ok()?;
+            let (width, height) = if decoded.width() / decoded.height().max(1) >= 2 {
+                (1120, 560)
+            } else {
+                (352, 352)
+            };
+            let mut pixels = if decoded.width() > width || decoded.height() > height {
+                decoded.resize(width, height, image::imageops::FilterType::Triangle)
+            } else {
+                decoded
+            }
+            .into_rgba8();
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+            Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
         }
     }
 }
@@ -292,40 +310,6 @@ impl Covers {
             return None;
         }
         self.fetch(url, window, cx).flatten()
-    }
-
-    pub fn preload_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<crate::Desk>) {
-        if !url.is_empty() {
-            self.preload(url, window, cx);
-        }
-    }
-
-    pub fn preload_track(&mut self, t: &Track, window: &mut Window, cx: &mut Context<crate::Desk>) {
-        let key = if t.thumbnail.is_empty() {
-            t.id.as_str()
-        } else {
-            t.thumbnail.as_str()
-        };
-        if !key.is_empty() {
-            self.preload(key, window, cx);
-        }
-    }
-
-    fn preload(&mut self, key: &str, window: &mut Window, cx: &mut Context<crate::Desk>) {
-        let (key, loaded) = self.touch(key, window, cx);
-        if loaded.is_some() {
-            return;
-        }
-        let (task, is_first) = cx.fetch_asset::<Cover>(&key);
-        if is_first {
-            let desk = cx.entity_id();
-            window
-                .spawn(cx, async move |cx| {
-                    task.await;
-                    cx.on_next_frame(move |_, cx| cx.notify(desk));
-                })
-                .detach();
-        }
     }
 
     fn touch(

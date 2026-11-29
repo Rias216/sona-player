@@ -1,10 +1,16 @@
 use super::*;
 use crate::library::{Library, Listen, unix_time};
-use std::{collections::HashMap, f32::consts::TAU, io::Read, path::Path, rc::Rc};
+use std::{
+    collections::{HashMap, HashSet},
+    f32::consts::TAU,
+    io::Read,
+    path::Path,
+    rc::Rc,
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 const DAY: u64 = 86_400;
-const HISTORY_PAGE: usize = 12;
+const HISTORY_PAGE: usize = 8;
 const ACTIVITY_BUCKETS: usize = 12;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -52,10 +58,11 @@ impl Period {
 #[derive(Default)]
 pub(crate) struct ListenerView {
     period: Period,
-    more: usize,
+    history_page: usize,
     stats: Option<(u64, Rc<Stats>)>,
     avatar: Option<Arc<gpui::Image>>,
     choosing_avatar: bool,
+    genre_requests: HashSet<String>,
 }
 
 impl ListenerView {
@@ -82,19 +89,26 @@ fn ranking<K: Ord>(counts: HashMap<K, usize>) -> Vec<(K, usize)> {
     rows
 }
 
-fn genre<'a>(library: &'a Library, track: &Track, artist: &str) -> Option<&'a str> {
+fn recording_genre<'a>(library: &'a Library, id: &str) -> Option<&'a str> {
+    if let Some(Some(genre)) = library.listener.recording_genres.get(id) {
+        return Some(genre);
+    }
     library
         .taste
         .audience
         .values()
-        .filter_map(|source| Some((source.day, source.tags.get(&track.id)?.first()?)))
+        .filter_map(|source| {
+            Some((
+                source.day,
+                source.tags.get(id)?.iter().find(|tag| !tag.is_empty())?,
+            ))
+        })
         .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(a.1)))
         .map(|(_, tag)| tag.as_str())
-        .or_else(|| crate::mixes::artist_genres_for(artist, &library.taste).next())
 }
 
 impl Stats {
-    fn build(library: &Library, period: Period, now: u64, limit: usize) -> Self {
+    fn build(library: &Library, period: Period, now: u64, history_page: usize) -> Self {
         let listener = &library.listener;
         let mut stats = Self::default();
         let start = period.start(now);
@@ -114,7 +128,6 @@ impl Stats {
         let buckets = period.activity_buckets();
         let activity_span = now.saturating_sub(activity_start).max(1);
         let mut tracks = HashMap::new();
-        let mut artists: HashMap<String, (String, usize)> = HashMap::new();
         for item in listener.listens.iter().rev() {
             if item.played_at < start || item.played_at > now {
                 continue;
@@ -131,36 +144,53 @@ impl Stats {
             };
             stats.activity[bucket] += 1;
             *tracks.entry(item.track_id.as_str()).or_default() += 1;
-            let mut credited = Vec::new();
-            for name in track.credit_names() {
-                let key = crate::mixes::identity(name);
-                if !key.is_empty() && !credited.contains(&key) {
-                    credited.push(key.clone());
-                    artists.entry(key).or_insert_with(|| (name.to_owned(), 0)).1 += 1;
-                }
-            }
-            if stats.history.len() < limit {
+            if stats.count > history_page * HISTORY_PAGE && stats.history.len() < HISTORY_PAGE {
                 stats.history.push((track.clone(), item.played_at));
             }
         }
         stats.unique_tracks = tracks.len();
-        stats.unique_artists = artists.len();
+        let mut albums = HashMap::new();
+        for track in listener.tracks.values() {
+            if !track.album_id.is_empty()
+                && let Some(tag) = recording_genre(library, &track.id)
+            {
+                albums
+                    .entry(track.album_id.as_str())
+                    .and_modify(|genre| {
+                        if *genre != Some(tag) {
+                            *genre = None;
+                        }
+                    })
+                    .or_insert(Some(tag));
+            }
+        }
+        let mut artists: HashMap<String, (String, usize)> = HashMap::new();
         let mut genres = HashMap::new();
-        let mut unknown = 0;
         let top_tracks = ranking(tracks);
         for &(id, count) in &top_tracks {
             let track = &listener.tracks[id];
-            let artist = track
-                .credit_names()
-                .next()
-                .map(crate::mixes::identity)
-                .unwrap_or_default();
-            if let Some(tag) = genre(library, track, &artist) {
+            let mut credited = Vec::new();
+            for name in track.credit_names() {
+                let key = crate::mixes::identity(name);
+                if !key.is_empty() && !credited.contains(&key) {
+                    artists
+                        .entry(key.clone())
+                        .or_insert_with(|| (name.to_owned(), 0))
+                        .1 += count;
+                    credited.push(key);
+                }
+            }
+            let artist_genre =
+                |key: &String| crate::mixes::artist_genres_for(key, &library.taste).next();
+            let genre = recording_genre(library, id)
+                .or_else(|| credited.first().and_then(artist_genre))
+                .or_else(|| albums.get(track.album_id.as_str()).copied().flatten())
+                .or_else(|| credited.iter().skip(1).find_map(artist_genre));
+            if let Some(tag) = genre {
                 *genres.entry(tag.to_owned()).or_default() += count;
-            } else {
-                unknown += count;
             }
         }
+        stats.unique_artists = artists.len();
         stats.tracks = top_tracks
             .into_iter()
             .take(6)
@@ -174,9 +204,6 @@ impl Stats {
         if stats.genres.len() > 5 {
             let other = stats.genres.drain(5..).map(|(_, count)| count).sum();
             stats.genres.push(("Other genres".to_owned(), other));
-        }
-        if unknown > 0 {
-            stats.genres.push(("Unclassified".to_owned(), unknown));
         }
         stats
     }
@@ -241,10 +268,10 @@ fn normalized_avatar(path: &Path) -> anyhow::Result<Vec<u8>> {
 fn section(title: &'static str, subtitle: impl Into<SharedString>) -> Div {
     home::surface()
         .min_w_0()
-        .p(px(18.))
+        .p(px(14.))
         .flex()
         .flex_col()
-        .gap(px(14.))
+        .gap(px(10.))
         .child(
             div()
                 .flex()
@@ -276,7 +303,7 @@ fn activity_graph(stats: &Stats, period: Period) -> Div {
             .child(
                 div()
                     .relative()
-                    .h(px(132.))
+                    .h(px(104.))
                     .child(
                         div()
                             .absolute()
@@ -318,7 +345,7 @@ fn activity_graph(stats: &Stats, period: Period) -> Div {
                                 let h = if count == 0 {
                                     2.
                                 } else {
-                                    4. + 107. * count as f32 / peak as f32
+                                    4. + 79. * count as f32 / peak as f32
                                 };
                                 div()
                                     .flex_1()
@@ -361,7 +388,25 @@ fn activity_graph(stats: &Stats, period: Period) -> Div {
 }
 
 fn genre_graph(stats: &Stats) -> Div {
-    let total = stats.count;
+    let total: usize = stats.genres.iter().map(|(_, count)| count).sum();
+    let missing = stats.count - total;
+    let description = if missing == 0 {
+        "Share of echoes by genre".to_owned()
+    } else {
+        format!(
+            "Genre data for {} of {} echoes",
+            count_label(total),
+            count_label(stats.count)
+        )
+    };
+    if total == 0 {
+        return section("Genre spread", description).child(
+            div()
+                .text_sm()
+                .text_color(rgb(palette().muted))
+                .child("Genre information appears here as it becomes available."),
+        );
+    }
     let colors = [
         palette().accent,
         0x6bd9b3,
@@ -374,14 +419,7 @@ fn genre_graph(stats: &Stats) -> Div {
         .genres
         .iter()
         .enumerate()
-        .map(|(i, (name, count))| {
-            let color = if name == "Unclassified" {
-                palette().dim
-            } else {
-                colors[i % colors.len()]
-            };
-            (name.clone(), *count, color)
-        })
+        .map(|(i, (name, count))| (name.clone(), *count, colors[i % colors.len()]))
         .collect();
     let rings: Vec<_> = distribution
         .iter()
@@ -453,7 +491,7 @@ fn genre_graph(stats: &Stats) -> Div {
                         .child(format!("{percent:.0}%")),
                 )
         }));
-    section("Genre spread", "Share of echoes by primary genre").child(
+    section("Genre spread", description).child(
         div()
             .flex()
             .flex_1()
@@ -463,7 +501,7 @@ fn genre_graph(stats: &Stats) -> Div {
             .child(
                 div()
                     .relative()
-                    .size(px(144.))
+                    .size(px(120.))
                     .flex_shrink_0()
                     .child(artwork)
                     .child(
@@ -488,16 +526,7 @@ fn genre_graph(stats: &Stats) -> Div {
                             ),
                     ),
             )
-            .child(if total == 0 {
-                div()
-                    .flex_1()
-                    .min_w(px(115.))
-                    .text_sm()
-                    .text_color(rgb(palette().muted))
-                    .child("Genres appear as you listen.")
-            } else {
-                legend
-            }),
+            .child(legend),
     )
 }
 
@@ -506,7 +535,7 @@ fn metric(icon: Icon, label: &'static str, value: usize) -> Div {
         .flex_1()
         .min_w(px(120.))
         .px(px(14.))
-        .py(px(12.))
+        .py(px(8.))
         .flex()
         .items_center()
         .gap(px(11.))
@@ -623,17 +652,107 @@ impl Desk {
             self.listener_view.invalidate();
         }
         if let Some(artist) = genre_artist {
-            let key = crate::mixes::identity(&artist);
-            if !key.is_empty()
-                && !self.library.data.taste.genres.contains_key(&key)
-                && !self.mix_discovery.genre_requests.contains(&key)
-                && self
-                    .mix_jobs
-                    .try_send(crate::mixes::MixJob::Genre(artist))
-                    .is_ok()
+            self.queue_listener_genre(artist);
+        }
+    }
+
+    fn queue_listener_genre(&mut self, artist: String) {
+        let key = crate::mixes::identity(&artist);
+        if !key.is_empty()
+            && !self.library.data.taste.genres.contains_key(&key)
+            && !self.mix_discovery.genre_requests.contains(&key)
+            && crate::mixes::artist_genres_for(&key, &self.library.data.taste)
+                .next()
+                .is_none()
+            && self
+                .mix_jobs
+                .try_send(crate::mixes::MixJob::Genre(artist))
+                .is_ok()
+        {
+            self.mix_discovery.genre_requests.insert(key);
+        }
+    }
+
+    pub(crate) fn backfill_listener_genres(&mut self) {
+        let library = &self.library.data;
+        let start = self.listener_view.period.start(unix_time());
+        let mut seen_tracks = HashSet::new();
+        let tracks: Vec<_> = library
+            .listener
+            .listens
+            .iter()
+            .rev()
+            .filter(|echo| echo.played_at >= start)
+            .filter_map(|echo| library.listener.tracks.get(&echo.track_id))
+            .filter(|track| seen_tracks.insert(track.id.as_str()))
+            .take(24)
+            .filter(|track| recording_genre(library, &track.id).is_none())
+            .collect();
+        let mut seen_artists = HashSet::new();
+        let artists: Vec<_> = tracks
+            .iter()
+            .flat_map(|track| track.credit_names())
+            .filter(|name| {
+                let key = crate::mixes::identity(name);
+                !key.is_empty()
+                    && !library.taste.genres.contains_key(&key)
+                    && !self.mix_discovery.genre_requests.contains(&key)
+                    && crate::mixes::artist_genres_for(&key, &library.taste)
+                        .next()
+                        .is_none()
+                    && seen_artists.insert(key)
+            })
+            .take(8)
+            .map(str::to_owned)
+            .collect();
+        let recordings: Vec<_> = tracks
+            .iter()
+            .filter(|track| {
+                !library.listener.recording_genres.contains_key(&track.id)
+                    && !self.listener_view.genre_requests.contains(&track.id)
+            })
+            .filter_map(|track| {
+                let artist = track.credit_names().next()?;
+                let known_empty = library
+                    .taste
+                    .genres
+                    .get(&crate::mixes::identity(artist))
+                    .is_some_and(Vec::is_empty);
+                (known_empty && !track.title.trim().is_empty())
+                    .then(|| (track.id.clone(), track.title.clone(), artist.to_owned()))
+            })
+            .take(3usize.saturating_sub(self.listener_view.genre_requests.len()))
+            .collect();
+        for (id, title, artist) in recordings {
+            if self
+                .mix_jobs
+                .try_send(crate::mixes::MixJob::RecordingGenre {
+                    id: id.clone(),
+                    title,
+                    artist,
+                })
+                .is_ok()
             {
-                self.mix_discovery.genre_requests.insert(key);
+                self.listener_view.genre_requests.insert(id);
             }
+        }
+        for artist in artists {
+            self.queue_listener_genre(artist);
+        }
+    }
+
+    pub(crate) fn receive_listener_genre(
+        &mut self,
+        id: String,
+        result: anyhow::Result<Option<String>>,
+    ) {
+        self.listener_view.genre_requests.remove(&id);
+        if let Ok(genre) = result {
+            self.edit(|library| {
+                library.listener.recording_genres.insert(id, genre);
+                Ok(())
+            });
+            self.listener_view.invalidate();
         }
     }
 
@@ -651,6 +770,18 @@ impl Desk {
             library.listener.username = username;
             Ok(())
         });
+    }
+
+    pub(super) fn clear_listener_photo(&mut self) {
+        if self
+            .edit(|library| {
+                library.listener.avatar.clear();
+                Ok(())
+            })
+            .is_some()
+        {
+            self.listener_view.avatar = None;
+        }
     }
 
     fn choose_listener_photo(&mut self, cx: &mut Context<Self>) {
@@ -705,6 +836,7 @@ impl Desk {
 
     fn listener_track_row(
         &mut self,
+        index: usize,
         rank: Option<usize>,
         track: &Track,
         right: String,
@@ -714,7 +846,7 @@ impl Desk {
         let cover = self.covers.get(track, window, cx);
         let row = div()
             .px(px(9.))
-            .py(px(5.))
+            .py(px(4.))
             .flex()
             .items_center()
             .gap(px(10.))
@@ -729,7 +861,7 @@ impl Desk {
                         .child(format!("{rank:02}")),
                 )
             })
-            .child(cover_tile(cover, 34., 6.))
+            .child(cover_tile(cover, 30., 6.))
             .child(
                 div()
                     .min_w_0()
@@ -758,19 +890,20 @@ impl Desk {
                     .flex_shrink_0()
                     .child(right),
             );
-        if let Some(rank) = rank {
-            let track = track.clone();
-            row.id(("profile-top-track", rank))
-                .cursor_pointer()
-                .hover(|el| el.bg(rgb(palette().hover)))
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    s.play(track.clone());
-                    cx.notify();
-                }))
-                .into_any_element()
+        let track = track.clone();
+        let kind = if rank.is_some() {
+            "profile-top-track"
         } else {
-            row.into_any_element()
-        }
+            "profile-history-track"
+        };
+        row.id((kind, index))
+            .cursor_pointer()
+            .hover(|el| el.bg(rgb(palette().hover)))
+            .on_click(cx.listener(move |s, _, _, cx| {
+                s.play(track.clone());
+                cx.notify();
+            }))
+            .into_any_element()
     }
 
     pub(super) fn render_listener(
@@ -782,7 +915,6 @@ impl Desk {
     ) -> Div {
         let now = unix_time();
         let period = self.listener_view.period;
-        let limit = HISTORY_PAGE + self.listener_view.more;
         let mode_width = f32::from(window.viewport_size().width) / UI_SCALE - side_width;
         let side_by_side = mode_width >= 750.;
         if self
@@ -791,23 +923,65 @@ impl Desk {
             .as_ref()
             .is_none_or(|(at, _)| now / 60 != *at / 60)
         {
-            self.listener_view.stats = Some((
+            let mut stats = Stats::build(
+                &self.library.data,
+                period,
                 now,
-                Rc::new(Stats::build(&self.library.data, period, now, limit)),
-            ));
+                self.listener_view.history_page,
+            );
+            if stats.history.is_empty() && self.listener_view.history_page > 0 {
+                self.listener_view.history_page =
+                    stats.count.div_ceil(HISTORY_PAGE).saturating_sub(1);
+                stats = Stats::build(
+                    &self.library.data,
+                    period,
+                    now,
+                    self.listener_view.history_page,
+                );
+            }
+            self.listener_view.stats = Some((now, Rc::new(stats)));
         }
         let stats = Rc::clone(&self.listener_view.stats.as_ref().unwrap().1);
         let has_avatar = !self.library.data.listener.avatar.is_empty();
+        let choosing = self.listener_view.choosing_avatar;
         let avatar = div()
-            .size(px(if compact { 72. } else { 98. }))
-            .p(px(4.))
+            .id("profile-avatar")
+            .group("profile-avatar")
+            .size(px(if compact { 60. } else { 74. }))
+            .p(px(3.))
             .rounded_full()
             .flex_shrink_0()
             .border_1()
-            .border_color(rgba(accent_rgba(0x60)))
-            .bg(rgba(accent_rgba(0x15)))
+            .border_color(rgba(accent_rgba(0x48)))
+            .bg(rgba(accent_rgba(0x13)))
+            .cursor_pointer()
+            .hover(|el| el.border_color(rgb(palette().accent)))
+            .tooltip(move |_, cx| {
+                let label = if choosing {
+                    "Choosing a picture…"
+                } else if has_avatar {
+                    "Click to change picture. Right-click for options."
+                } else {
+                    "Add profile picture"
+                };
+                cx.new(|_| settings::SidebarTooltip(label.into())).into()
+            })
+            .on_click(cx.listener(|s, _, _, cx| {
+                s.choose_listener_photo(cx);
+                cx.notify();
+            }))
+            .when(has_avatar, |el| {
+                el.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|s, event: &gpui::MouseDownEvent, _, cx| {
+                        s.dialog = Some(Dialog::ProfilePhoto(event.position));
+                        cx.notify();
+                    }),
+                )
+            })
             .child(
                 div()
+                    .relative()
                     .size_full()
                     .rounded_full()
                     .overflow_hidden()
@@ -815,141 +989,97 @@ impl Desk {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(self.profile_avatar(34., palette().accent)),
+                    .child(self.profile_avatar(28., palette().accent))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(rgba(0x00000080))
+                            .opacity(0.)
+                            .group_hover("profile-avatar", |el| el.opacity(1.))
+                            .child(draw_icon(Icon::Edit, 19., rgb(0xffffff).into())),
+                    ),
             );
         let username = self.library.data.listener.username.clone();
-        let displayed = if username.is_empty() {
-            "Profile".to_owned()
-        } else {
-            username.clone()
-        };
         let name = if let Some(input) = &self.listener_name {
             div()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap_2()
-                .child(
-                    div()
-                        .w(px(208.))
-                        .max_w_full()
-                        .px_2()
-                        .py_2()
-                        .rounded(px(6.))
-                        .bg(rgb(palette().panel))
-                        .border_1()
-                        .border_color(rgb(palette().accent))
-                        .child(input_display(input, true, "Username")),
-                )
-                .child(pill_btn(
-                    "profile-name-save",
-                    "Save",
-                    true,
-                    cx.listener(|s, _, _, cx| {
-                        s.save_listener_name();
-                        cx.notify();
-                    }),
-                ))
-                .child(pill_btn(
-                    "profile-name-cancel",
-                    "Cancel",
-                    false,
-                    cx.listener(|s, _, _, cx| {
-                        s.listener_name = None;
-                        cx.notify();
-                    }),
-                ))
+                .w(px(235.))
+                .max_w_full()
+                .px_2()
+                .py_1p5()
+                .rounded(px(6.))
+                .bg(rgb(palette().panel))
+                .border_1()
+                .border_color(rgb(palette().accent))
+                .child(input_display(input, true, "Username"))
+                .into_any_element()
         } else {
             div()
+                .id("profile-name")
+                .group("profile-name")
+                .flex()
+                .items_center()
+                .gap_2()
                 .min_w_0()
-                .truncate()
-                .text_size(text_px(if compact { 28. } else { 38. }))
-                .font_weight(FontWeight::BOLD)
-                .child(displayed)
+                .cursor_pointer()
+                .hover(|el| el.text_color(rgb(palette().accent)))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(text_px(if compact { 26. } else { 32. }))
+                        .font_weight(FontWeight::BOLD)
+                        .child(if username.is_empty() {
+                            "Profile".to_owned()
+                        } else {
+                            username.clone()
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .opacity(0.)
+                        .group_hover("profile-name", |el| el.opacity(1.))
+                        .child(draw_icon(Icon::Edit, 14., rgb(palette().accent).into())),
+                )
+                .tooltip(|_, cx| {
+                    cx.new(|_| settings::SidebarTooltip("Edit profile name".into()))
+                        .into()
+                })
+                .on_click(cx.listener(move |s, _, window, cx| {
+                    let mut input = Input::default();
+                    input.set(username.clone(), true);
+                    s.listener_name = Some(input);
+                    window.focus(&s.focus);
+                    cx.notify();
+                }))
+                .into_any_element()
         };
-        let named = !username.is_empty();
-        let heading = home::surface()
-            .p(px(if compact { 16. } else { 25. }))
-            .bg(linear_gradient(
-                112.,
-                linear_color_stop(rgb(palette().home_glow), 0.),
-                linear_color_stop(rgb(palette().card[0]), 0.52),
-            ))
-            .border_color(rgba(accent_rgba(0x34)))
+        let identity = div()
             .flex()
             .items_center()
-            .gap(px(if compact { 13. } else { 20. }))
+            .min_w_0()
+            .gap(px(13.))
             .child(avatar)
             .child(
                 div()
-                    .min_w_0()
-                    .flex_1()
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
-                    .when(named, |el| {
+                    .items_start()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(name)
+                    .when(self.listener_name.is_some(), |el| {
                         el.child(
                             div()
                                 .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette().muted))
-                                .child("Profile"),
+                                .child("Enter to save · Esc to cancel"),
                         )
-                    })
-                    .child(name)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .when(self.listener_name.is_none(), |el| {
-                                el.child(pill_btn(
-                                    "profile-name-edit",
-                                    "Edit name",
-                                    false,
-                                    cx.listener(move |s, _, window, cx| {
-                                        let mut input = Input::default();
-                                        input.set(username.clone(), true);
-                                        s.listener_name = Some(input);
-                                        window.focus(&s.focus);
-                                        cx.notify();
-                                    }),
-                                ))
-                            })
-                            .child(pill_btn(
-                                "profile-picture",
-                                if self.listener_view.choosing_avatar {
-                                    "Choosing…"
-                                } else if has_avatar {
-                                    "Change picture"
-                                } else {
-                                    "Add picture"
-                                },
-                                false,
-                                cx.listener(|s, _, _, cx| {
-                                    s.choose_listener_photo(cx);
-                                    cx.notify();
-                                }),
-                            ))
-                            .when(has_avatar, |el| {
-                                el.child(pill_btn(
-                                    "profile-picture-remove",
-                                    "Remove picture",
-                                    false,
-                                    cx.listener(|s, _, _, cx| {
-                                        if s.edit(|library| {
-                                            library.listener.avatar.clear();
-                                            Ok(())
-                                        })
-                                        .is_some()
-                                        {
-                                            s.listener_view.avatar = None;
-                                        }
-                                        cx.notify();
-                                    }),
-                                ))
-                            }),
-                    ),
+                    }),
             );
         let filters = div()
             .flex()
@@ -984,30 +1114,67 @@ impl Desk {
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 if s.listener_view.period != choice {
                                     s.listener_view.period = choice;
-                                    s.listener_view.more = 0;
+                                    s.listener_view.history_page = 0;
                                     s.listener_view.invalidate();
+                                    s.backfill_listener_genres();
                                     cx.notify();
                                 }
                             }))
                     }),
             );
+        let heading = home::surface()
+            .p(px(13.))
+            .bg(linear_gradient(
+                112.,
+                linear_color_stop(
+                    rgb(theme::mix_color(palette().card[0], palette().accent, 0.12)),
+                    0.,
+                ),
+                linear_color_stop(rgb(palette().card[0]), 0.70),
+            ))
+            .border_color(rgba(accent_rgba(0x28)))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .child(identity.flex_1().min_w(px(212.)))
+            .child(filters);
+        let metrics = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(metric(Icon::Clock, "Echoes", stats.count))
+            .child(metric(Icon::Note, "Unique tracks", stats.unique_tracks))
+            .child(metric(Icon::Person, "Unique artists", stats.unique_artists));
+        let dashboard = div()
+            .px(px(if compact { 14. } else { 22. }))
+            .pb_6()
+            .pt(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(heading)
+            .child(metrics);
+        if stats.count == 0 {
+            return dashboard.child(section(
+                "No echoes in this period",
+                format!(
+                    "An echo is recorded after {} seconds of playback.",
+                    crate::player::MIN_LISTEN_SECONDS
+                ),
+            ));
+        }
         let mut track_rows = div().flex().flex_col().gap(px(2.));
         for (i, (track, count)) in stats.tracks.iter().enumerate() {
             track_rows = track_rows.child(self.listener_track_row(
+                i,
                 Some(i + 1),
                 track,
                 count_label(*count),
                 window,
                 cx,
             ));
-        }
-        if stats.tracks.is_empty() {
-            track_rows = track_rows.child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(palette().muted))
-                    .child("No tracks in this period yet."),
-            );
         }
         let max = stats.artists.first().map_or(1, |row| row.1);
         let artist_rows = div()
@@ -1020,12 +1187,20 @@ impl Desk {
                     .iter()
                     .enumerate()
                     .map(|(i, (artist, count))| {
+                        let name = artist.clone();
                         div()
-                            .h(px(44.))
+                            .id(("profile-top-artist", i))
+                            .h(px(38.))
                             .px(px(9.))
+                            .rounded(px(8.))
                             .flex()
                             .items_center()
                             .gap(px(10.))
+                            .cursor_pointer()
+                            .hover(|el| el.bg(rgb(palette().hover)))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.open_artist(name.clone(), None, None, cx);
+                            }))
                             .child(
                                 div()
                                     .w(px(18.))
@@ -1086,6 +1261,7 @@ impl Desk {
                         el.rounded(px(8.)).bg(rgb(palette().panel))
                     })
                     .child(self.listener_track_row(
+                        index,
                         None,
                         track,
                         elapsed_label(now.saturating_sub(*at)),
@@ -1094,78 +1270,95 @@ impl Desk {
                     )),
             );
         }
-        let mut history = section(
-            "Echo history",
-            format!(
-                "An echo is logged after {} seconds of playback.",
-                crate::player::MIN_LISTEN_SECONDS
-            ),
-        )
-        .child(history_rows);
-        if stats.history.is_empty() {
+        let mut history = section("Echo history", "Most recent first").child(history_rows);
+        let history_pages = stats.count.div_ceil(HISTORY_PAGE);
+        if history_pages > 1 {
+            let page = self.listener_view.history_page;
+            let step = |id, icon, enabled: bool, older| {
+                let mut button = icon_btn(
+                    id,
+                    icon,
+                    15.,
+                    palette().muted,
+                    cx.listener(move |s, _, _, cx| {
+                        if enabled {
+                            if older {
+                                s.listener_view.history_page += 1;
+                            } else {
+                                s.listener_view.history_page -= 1;
+                            }
+                            s.listener_view.invalidate();
+                            cx.notify();
+                        }
+                    }),
+                );
+                if !enabled {
+                    button = button.opacity(0.35).cursor_default();
+                }
+                button.tooltip(move |_, cx| {
+                    cx.new(|_| {
+                        settings::SidebarTooltip(
+                            if older {
+                                "Older echoes"
+                            } else {
+                                "Newer echoes"
+                            }
+                            .into(),
+                        )
+                    })
+                    .into()
+                })
+            };
             history = history.child(
                 div()
-                    .text_sm()
-                    .text_color(rgb(palette().muted))
-                    .child("No echoes in this period yet."),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .border_t_1()
+                    .border_color(rgb(palette().border))
+                    .pt_2()
+                    .child(step("profile-newer", Icon::Back, page > 0, false))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette().muted))
+                            .child(format!("{} of {}", page + 1, history_pages)),
+                    )
+                    .child(step(
+                        "profile-older",
+                        Icon::Forward,
+                        page + 1 < history_pages,
+                        true,
+                    )),
             );
-        } else if stats.count > stats.history.len() {
-            history = history.child(div().child(pill_btn(
-                "profile-more-echoes",
-                "Show more",
-                false,
-                cx.listener(|s, _, _, cx| {
-                    s.listener_view.more += HISTORY_PAGE;
-                    s.listener_view.invalidate();
-                    cx.notify();
-                }),
-            )));
         }
-        let metrics = div()
-            .flex()
-            .flex_wrap()
-            .gap(px(12.))
-            .child(metric(Icon::Clock, "Echoes", stats.count))
-            .child(metric(Icon::Note, "Unique tracks", stats.unique_tracks))
-            .child(metric(Icon::Person, "Unique artists", stats.unique_artists));
         let split = |left: Div, right: Div| {
             div()
                 .flex()
-                .gap(px(12.))
+                .gap(px(10.))
                 .when(!side_by_side, |el| el.flex_col())
                 .child(left.flex_1())
                 .child(right.flex_1())
         };
-        div()
-            .px(px(if compact { 14. } else { 24. }))
-            .pb_6()
-            .pt(px(16.))
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(heading)
+        let three_up = mode_width >= 1100.;
+        dashboard
+            .child(split(activity_graph(&stats, period), genre_graph(&stats)))
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .pt(px(4.))
+                    .gap(px(10.))
+                    .when(three_up, |el| el.items_start())
+                    .when(!three_up, |el| el.flex_col())
                     .child(
-                        div()
-                            .text_size(text_px(19.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Listening stats"),
+                        split(
+                            section("Top tracks", "Echoes per song").child(track_rows),
+                            section("Top artists", "Includes credited collaborators")
+                                .child(artist_rows),
+                        )
+                        .flex_1()
+                        .min_w_0(),
                     )
-                    .child(filters),
+                    .child(history.when(three_up, |el| el.w(relative(0.35)))),
             )
-            .child(metrics)
-            .child(split(activity_graph(&stats, period), genre_graph(&stats)))
-            .child(split(
-                section("Top tracks", "Ranked by echoes").child(track_rows),
-                section("Top artists", "Includes credited collaborators").child(artist_rows),
-            ))
-            .child(history)
     }
 }

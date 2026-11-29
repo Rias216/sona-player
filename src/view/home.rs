@@ -11,18 +11,33 @@ use std::{
 const HOME_REFLOW_SECS: f32 = 0.26;
 const HOME_EXIT_SECS: f32 = 0.20;
 
-fn home_wave(animated: bool) -> impl IntoElement {
+fn home_wave(animated: bool, frame_pending: Rc<Cell<bool>>) -> impl IntoElement {
     static CLOCK: LazyLock<Instant> = LazyLock::new(Instant::now);
     let color = palette().home_line;
     canvas(
         |_, _, _| {},
-        move |bounds, _, window, _| {
+        move |bounds, _, window, cx| {
             let visible = bounds.intersect(&window.content_mask().bounds);
             if visible.size.width <= px(0.) || visible.size.height <= px(0.) {
                 return;
             }
             let elapsed = if animated {
-                window.request_animation_frame();
+                if !frame_pending.replace(true) {
+                    let delay =
+                        Duration::from_millis(if window.is_window_active() { 40 } else { 125 });
+                    let pending = Rc::downgrade(&frame_pending);
+                    let view = window.current_view();
+                    let timer = cx.background_executor().timer(delay);
+                    window
+                        .spawn(cx, async move |cx| {
+                            timer.await;
+                            if let Some(pending) = pending.upgrade() {
+                                pending.set(false);
+                                let _ = cx.update(|_, cx| cx.notify(view));
+                            }
+                        })
+                        .detach();
+                }
                 CLOCK.elapsed().as_secs_f64()
             } else {
                 0.
@@ -277,11 +292,13 @@ impl ShelfMotion {
 #[derive(Default)]
 pub(crate) struct HomeMotion {
     shelves: HashMap<&'static str, ShelfMotion>,
+    wave_frame_pending: Rc<Cell<bool>>,
 }
 
 impl HomeMotion {
     pub(crate) fn reset(&mut self) {
         self.shelves.clear();
+        self.wave_frame_pending = Rc::default();
     }
 }
 
@@ -1777,7 +1794,10 @@ impl Desk {
                         linear_color_stop(rgb(palette().home_glow), 0.),
                         linear_color_stop(rgb(palette().panel), 1.),
                     ))
-                    .child(home_wave(animate_wave))
+                    .child(home_wave(
+                        animate_wave,
+                        self.home_motion.wave_frame_pending.clone(),
+                    ))
                     .child(
                         div()
                             .relative()

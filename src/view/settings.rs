@@ -2033,8 +2033,7 @@ impl Desk {
 
     fn render_appearance_settings(&mut self, cx: &mut Context<Self>) -> Div {
         let current_theme = self.library.data.theme;
-        let custom = self.library.data.custom_theme;
-        let dark_accent = self.library.data.dark_accent;
+        let (custom, dark_accent) = self.displayed_theme_colors();
         let theme_options = div().w_full().flex().flex_wrap().gap_2().children(
             Theme::OPTIONS
                 .into_iter()
@@ -2304,8 +2303,9 @@ impl Desk {
             );
             workspace.extend(self.theme_color_picker(ThemeColor::Background, cx));
         }
-        if (current_theme == Theme::Custom && custom != CustomTheme::default())
-            || (current_theme == Theme::Dark && dark_accent.is_some())
+        if (current_theme == Theme::Custom
+            && self.library.data.custom_theme != CustomTheme::default())
+            || (current_theme == Theme::Dark && self.library.data.dark_accent.is_some())
         {
             workspace.push(
                 Self::group_row(

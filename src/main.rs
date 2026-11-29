@@ -151,6 +151,7 @@ const UI_SCALE: f32 = 0.84;
 enum Dialog {
     Track(Track, usize, Point<Pixels>),
     Sidebar(library::SidebarItem, Point<Pixels>),
+    ProfilePhoto(Point<Pixels>),
     AddTo(Track),
     Name {
         rename: Option<u64>,
@@ -569,6 +570,7 @@ impl Desk {
                 }
             }
             Page::Artists => self.preload_library_artists(),
+            Page::Profile => self.backfill_listener_genres(),
             Page::Search if !self.search_pending && !self.found.is_empty() => {
                 self.warm_search_results()
             }
@@ -849,8 +851,6 @@ impl Desk {
         &mut self,
         key: u64,
         result: Result<ArtistProfile>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
     ) {
         let Some(entry) = self.artists.get_mut(&key) else {
             return;
@@ -868,26 +868,10 @@ impl Desk {
                     entry.tracks = profile.top_tracks.iter().map(|t| t.track.clone()).collect();
                     entry.plays = profile.top_tracks.iter().map(|t| t.plays.clone()).collect();
                 }
+                let visible = self.page == Page::Artist(key);
                 let artist_name = entry.name.clone();
-                let banner = profile.banner.clone();
-                let avatar = profile.avatar.clone();
-                let top_album_covers: Vec<String> = profile
-                    .albums
-                    .iter()
-                    .take(6)
-                    .map(|a| a.thumbnail.clone())
-                    .collect();
-                let top_track_thumbs: Vec<Track> = profile
-                    .top_tracks
-                    .iter()
-                    .take(5)
-                    .map(|t| t.track.clone())
-                    .collect();
-                let preload_albums: Vec<ArtistRelease> = if self.page == Page::Artist(key) {
-                    profile.albums.iter().take(4).cloned().collect()
-                } else {
-                    profile.albums.iter().take(2).cloned().collect()
-                };
+                let preload_albums: Vec<ArtistRelease> = profile.albums.iter()
+                    .take(if visible { 4 } else { 0 }).cloned().collect();
                 for release in profile.albums.iter().chain(&profile.singles) {
                     if release.title.is_empty() {
                         continue;
@@ -914,19 +898,10 @@ impl Desk {
                 entry.profile = Some(profile);
                 entry.error = None;
 
-                // Warm banner, avatar, top track & album cover images immediately into asset cache.
-                self.covers.preload_url(&banner, window, cx);
-                self.covers.preload_url(&avatar, window, cx);
-                for url in top_album_covers {
-                    self.covers.preload_url(&url, window, cx);
-                }
-                for track in top_track_thumbs {
-                    self.covers.preload_track(&track, window, cx);
-                }
                 for release in preload_albums {
                     self.preload_album(release, artist_name.clone());
                 }
-                if self.page == Page::Artist(key) {
+                if visible {
                     self.warm_index(0);
                 }
             }
@@ -939,8 +914,6 @@ impl Desk {
         &mut self,
         key: u64,
         result: Result<AlbumDetails>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
     ) {
         let Some(entry) = self.albums.get_mut(&key) else {
             return;
@@ -961,10 +934,8 @@ impl Desk {
                 if !details.cover.is_empty() {
                     entry.cover = details.cover;
                 }
-                let cover = entry.cover.clone();
                 entry.tracks = details.tracks;
                 entry.error = None;
-                self.covers.preload_url(&cover, window, cx);
                 if self.page == Page::Album(key) {
                     self.warm_index(0);
                 }
@@ -2510,10 +2481,10 @@ fn run() -> Result<()> {
                                         desk.apply_search_results(result)
                                     }
                                     Event::Artist(key, result) => {
-                                        desk.apply_artist_profile(key, result, window, cx)
+                                        desk.apply_artist_profile(key, result)
                                     }
                                     Event::Album(key, result) => {
-                                        desk.apply_album_details(key, result, window, cx)
+                                        desk.apply_album_details(key, result)
                                     }
                                     Event::Lyrics(request, source, result) => {
                                         if desk.benchmark {
@@ -2586,17 +2557,22 @@ fn run() -> Result<()> {
                                     Event::MixGenres(artist, result) => {
                                         desk.mix_discovery.genre_requests.remove(&artist);
                                         if let Ok(genres) = result {
+                                            let needs_recording_lookup = genres.is_empty();
                                             desk.listener_view.invalidate();
                                             desk.edit(|library| {
                                                 library.taste.genres.entry(artist).or_insert(genres);
                                                 Ok(())
                                             });
+                                            if needs_recording_lookup && desk.page == Page::Profile {
+                                                desk.backfill_listener_genres();
+                                            }
                                             if desk.shuffle == ShuffleMode::Endless {
                                                 desk.refresh_endless_queue(None);
                                                 desk.sync_preload();
                                             }
                                         }
                                     }
+                                    Event::ListenerGenre(id, result) => desk.receive_listener_genre(id, result),
                                     Event::Download(track, result) => {
                                         #[cfg(feature = "profiling")]
                                         if desk.benchmark {

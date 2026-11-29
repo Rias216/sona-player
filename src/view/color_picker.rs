@@ -29,6 +29,14 @@ impl ThemeColor {
             Self::Background => "custom-background-color",
         }
     }
+
+    fn set(self, color: u32, custom: &mut crate::library::CustomTheme, dark: &mut Option<u32>) {
+        match self {
+            Self::DarkAccent => *dark = Some(color),
+            Self::Accent => custom.accent = color,
+            Self::Background => custom.background = color,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -98,6 +106,7 @@ enum PickerTrack {
 
 pub(crate) struct ThemePicker {
     field: ThemeColor,
+    initial_color: u32,
     hsv: Hsv,
     input: Input,
     hex_focused: bool,
@@ -113,6 +122,7 @@ impl ThemePicker {
         input.set(format!("#{:06X}", color & 0xffffff), false);
         Self {
             field,
+            initial_color: color & 0xffffff,
             input,
             hsv: Hsv::from_rgb(color, 0.),
             hex_focused: false,
@@ -130,6 +140,13 @@ impl ThemePicker {
             if let Some(color) = hex_color(&self.input.value) {
                 self.hsv = Hsv::from_rgb(color, self.hsv.hue);
             }
+        }
+    }
+
+    pub(super) fn preview(&self, custom: &mut crate::library::CustomTheme, dark: &mut Option<u32>) {
+        let color = self.sample.unwrap_or_else(|| self.hsv.rgb());
+        if color != self.initial_color {
+            self.field.set(color, custom, dark);
         }
     }
 
@@ -403,6 +420,14 @@ fn picker_track(track: PickerTrack, hsv: Hsv, cx: &mut Context<Desk>) -> Statefu
 }
 
 impl Desk {
+    pub(super) fn displayed_theme_colors(&self) -> (crate::library::CustomTheme, Option<u32>) {
+        let mut custom = self.library.data.custom_theme;
+        let mut dark = self.library.data.dark_accent;
+        if let Some(picker) = &self.theme_edit {
+            picker.preview(&mut custom, &mut dark);
+        }
+        (custom, dark)
+    }
     fn begin_eyedropper(&mut self, cx: &mut Context<Self>) {
         let Some(origin) = cursor_position() else {
             return;
@@ -441,7 +466,7 @@ impl Desk {
                         .abs()
                         .max((position.y - origin.y).abs())
                         > 3;
-                    if moved && (position != last_position || !held) {
+                    if moved && (position != last_position || picked.is_none()) {
                         last_position = position;
                         if let Some(pixel) = sampler.sample(position) {
                             picked = Some(pixel);
@@ -492,11 +517,7 @@ impl Desk {
         let field = picker.field;
         if self
             .edit(|lib| {
-                match field {
-                    ThemeColor::DarkAccent => lib.dark_accent = Some(color),
-                    ThemeColor::Accent => lib.custom_theme.accent = color,
-                    ThemeColor::Background => lib.custom_theme.background = color,
-                }
+                field.set(color, &mut lib.custom_theme, &mut lib.dark_accent);
                 Ok(())
             })
             .is_some()

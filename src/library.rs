@@ -148,6 +148,8 @@ pub struct ListenerProfile {
     pub username: String,
     pub avatar: Vec<u8>,
     pub tracks: std::collections::HashMap<String, Track>,
+    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub recording_genres: std::collections::HashMap<String, Option<String>>,
     #[serde(alias = "scrobbles")]
     pub listens: Vec<Listen>,
 }

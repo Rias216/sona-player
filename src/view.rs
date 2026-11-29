@@ -3305,9 +3305,6 @@ impl Desk {
         let track_key = track.as_ref().map_or("", |t| t.id.as_str());
         let device_width = self.device_seek_width(window).max(1.);
         let motion = self.drag_seek.is_none() && !self.library.data.lyrics.reduce_motion;
-        let continuous = motion
-            && self.state.playing
-            && (!self.benchmark || self.benchmark_foreground);
         if self.progress_display.as_ref().is_none_or(|previous| previous.track != track_key) {
             self.progress_display = Some(ProgressDisplay {
                 track: track_key.to_owned(),
@@ -3330,8 +3327,7 @@ impl Desk {
             && ((previous.fraction - previous.target).abs() > tolerance
                 || (advance.abs() > tolerance && (advance - clock_advance).abs() > tolerance));
         let delta = target_progress - previous.fraction;
-        let epsilon = if continuous { 0.0001 } else { tolerance };
-        let progress = if (continuous || correcting) && delta.abs() > epsilon {
+        let progress = if correcting && delta.abs() > tolerance {
             let blend = 1. - (-dt.as_secs_f32().min(0.1) * 18.).exp();
             previous.fraction + delta * blend
         } else {
@@ -3340,7 +3336,7 @@ impl Desk {
         previous.fraction = progress;
         previous.target = target_progress;
         previous.updated = now;
-        if !self.raf_requested && (continuous || (correcting && progress != target_progress)) {
+        if !self.raf_requested && correcting && progress != target_progress {
             window.request_animation_frame();
             self.raf_requested = true;
         }
@@ -3850,10 +3846,32 @@ impl Desk {
             };
 
         let menu_position = match &dialog {
-            Dialog::Track(_, _, position) | Dialog::Sidebar(_, position) => Some(*position),
+            Dialog::Track(_, _, position) | Dialog::Sidebar(_, position) | Dialog::ProfilePhoto(position) => Some(*position),
             _ => None,
         };
         let card: AnyElement = match dialog {
+            Dialog::ProfilePhoto(_) => div()
+                .id("profile-photo-menu")
+                .occlude()
+                .w(px(190.))
+                .rounded(px(8.))
+                .bg(rgb(palette().modal))
+                .border_1()
+                .border_color(rgb(palette().border))
+                .p_2()
+                .shadow_2xl()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(menu_item(
+                    "profile-photo-remove",
+                    "Remove picture".into(),
+                    Icon::Trash,
+                    palette().text,
+                    Box::new(|s, _| {
+                        s.clear_listener_photo();
+                        s.dialog = None;
+                    }),
+                ))
+                .into_any_element(),
             Dialog::Track(t, i, _) => {
                 let cover = dialog_cover;
                 let liked = self.is_liked(&t.id);
@@ -4520,11 +4538,8 @@ impl Desk {
 impl Render for Desk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         profile_scope!("render");
-        theme::set_theme(
-            self.library.data.theme,
-            self.library.data.custom_theme,
-            self.library.data.dark_accent,
-        );
+        let (custom, dark_accent) = self.displayed_theme_colors();
+        theme::set_theme(self.library.data.theme, custom, dark_accent);
         theme::sync_window_border(window, &mut self.window_border_color);
         #[cfg(feature = "profiling")]
         if self.benchmark {
@@ -4560,7 +4575,8 @@ impl Render for Desk {
             let delay = if show_lyrics && !smooth_progress {
                 Duration::from_millis(120)
             } else {
-                let bar_width = smooth_progress.then(|| self.device_seek_width(window));
+                let bar_width = (smooth_progress && window.is_window_active())
+                    .then(|| self.device_seek_width(window));
                 self.playback_redraw_delay(show_lyrics, bar_width)
             };
             let deadline = Instant::now() + delay;

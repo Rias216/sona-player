@@ -105,6 +105,7 @@ pub enum Event {
     MixRadio(String, Result<Vec<Track>>),
     Audience(String, Result<crate::mixes::audience::Matches>),
     MixGenres(String, Result<Vec<String>>),
+    ListenerGenre(String, Result<Option<String>>),
     Bench(String),
 }
 
