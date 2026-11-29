@@ -125,10 +125,14 @@ pub struct Library {
     pub playlists: Vec<Playlist>,
     pub night_drive_saved: bool,
     pub recent: Vec<Track>,
+    pub listener: ListenerProfile,
     pub resume: Option<ResumePoint>,
     pub followed_artists: Vec<FollowedArtist>,
     pub sidebar: SidebarPreferences,
     pub ui_font: crate::fonts::UiFont,
+    pub theme: Theme,
+    pub dark_accent: Option<u32>,
+    pub custom_theme: CustomTheme,
     pub lyrics: crate::lyrics::Preferences,
     pub discord: crate::discord::Preferences,
     pub taste: crate::mixes::Taste,
@@ -136,6 +140,53 @@ pub struct Library {
     pub playback: PlaybackPreferences,
     #[serde(deserialize_with = "deserialize_search_history")]
     pub search_history: Vec<SearchHistoryEntry>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListenerProfile {
+    pub username: String,
+    pub avatar: Vec<u8>,
+    pub tracks: std::collections::HashMap<String, Track>,
+    #[serde(alias = "scrobbles")]
+    pub listens: Vec<Listen>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Listen {
+    pub track_id: String,
+    pub played_at: u64,
+}
+
+pub fn unix_time() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    #[default]
+    #[serde(alias = "violet")]
+    Sona,
+    #[serde(alias = "graphite", alias = "ocean", alias = "ember")]
+    Dark,
+    Custom,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomTheme {
+    pub accent: u32,
+    pub background: u32,
+}
+
+impl Default for CustomTheme {
+    fn default() -> Self {
+        Self {
+            accent: 0x86dbc6,
+            background: 0x101b1c,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,6 +418,8 @@ pub enum SidebarItem {
     Mixes,
     Downloads,
     Recent,
+    // Older sidebar preferences can still contain the former Profile shortcut.
+    Profile,
     NightDrive,
     Playlist(u64),
 }

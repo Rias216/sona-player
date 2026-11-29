@@ -75,6 +75,7 @@ enum Page {
     Album(u64),
     Queue,
     Recent,
+    Profile,
     Mixes,
     Mix(usize),
     Station(usize),
@@ -250,6 +251,10 @@ struct Desk {
     forward: Vec<Page>,
     search_input: Input,
     name_input: Input,
+    listener_name: Option<Input>,
+    listener_view: view::ListenerView,
+    theme_edit: Option<view::ThemePicker>,
+    window_border_color: Option<u32>,
     editing_search: bool,
     dialog: Option<Dialog>,
     featured: Vec<Track>,
@@ -518,6 +523,8 @@ impl Desk {
         }
     }
     fn enter_page_dir(&mut self, page: Page, direction: i8) {
+        self.theme_edit = None;
+        self.listener_name = None;
         if self.page == Page::Search {
             let _ = self.player.send(Message::WarmSearch(Vec::new()));
         }
@@ -1763,6 +1770,31 @@ impl Desk {
     }
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
+        if self.page == Page::Profile && !self.editing_search && self.dialog.is_none()
+            && let Some(input) = self.listener_name.as_mut()
+        {
+            match k.key.as_str() {
+                "escape" => self.listener_name = None,
+                "enter" => self.save_listener_name(),
+                _ => input.key(k, cx),
+            }
+            cx.notify();
+            return;
+        }
+        if self.page == Page::Settings
+            && self.settings_section == SettingsSection::Appearance
+            && !self.editing_search
+            && self.dialog.is_none()
+            && let Some(picker) = self.theme_edit.as_mut()
+        {
+            match k.key.as_str() {
+                "escape" => self.theme_edit = None,
+                "enter" => self.save_theme_color(),
+                _ => picker.key(k, cx),
+            }
+            cx.notify();
+            return;
+        }
         if self.page == Page::Lyrics && self.theater.offset_input.is_some() {
             match k.key.as_str() {
                 "escape" => self.theater.offset_input = None,
@@ -1998,6 +2030,7 @@ impl Desk {
                 "artists" => self.navigate(Page::Artists),
                 "queue" => self.navigate(Page::Queue),
                 "recent" => self.navigate(Page::Recent),
+                "profile" => self.navigate(Page::Profile),
                 "mixes" => self.navigate(Page::Mixes),
                 "downloads" => self.navigate(Page::Downloads),
                 "playlist" => {
@@ -2471,6 +2504,7 @@ fn run() -> Result<()> {
                                         desk.sync_discord(cx);
                                     }
                                     Event::Ended => desk.next(true),
+                                    Event::Listen(track) => desk.record_listen(track),
                                     Event::Blended(old, next) => desk.on_song_blended(old, next),
                                     Event::Search(id, result) if id == desk.request => {
                                         desk.apply_search_results(result)
@@ -2535,6 +2569,7 @@ fn run() -> Result<()> {
                                     Event::Audience(seed, result) => {
                                         desk.mix_discovery.audience_requests.remove(&seed);
                                         if let Ok(matches) = result {
+                                            desk.listener_view.invalidate();
                                             desk.edit(move |lib| {
                                                 matches.save(seed, &mut lib.taste);
                                                 Ok(())
@@ -2548,14 +2583,18 @@ fn run() -> Result<()> {
                                     Event::MixRadio(seed, Err(_)) => {
                                         desk.mix_discovery.requested.remove(&seed);
                                     }
-                                    Event::MixGenres(artist, Ok(genres)) => {
-                                        desk.edit(|library| {
-                                            library.taste.genres.entry(artist).or_insert(genres);
-                                            Ok(())
-                                        });
-                                        if desk.shuffle == ShuffleMode::Endless {
-                                            desk.refresh_endless_queue(None);
-                                            desk.sync_preload();
+                                    Event::MixGenres(artist, result) => {
+                                        desk.mix_discovery.genre_requests.remove(&artist);
+                                        if let Ok(genres) = result {
+                                            desk.listener_view.invalidate();
+                                            desk.edit(|library| {
+                                                library.taste.genres.entry(artist).or_insert(genres);
+                                                Ok(())
+                                            });
+                                            if desk.shuffle == ShuffleMode::Endless {
+                                                desk.refresh_endless_queue(None);
+                                                desk.sync_preload();
+                                            }
                                         }
                                     }
                                     Event::Download(track, result) => {
@@ -2596,6 +2635,10 @@ fn run() -> Result<()> {
                     forward: vec![],
                     search_input: Input::default(),
                     name_input: Input::default(),
+                    listener_name: None,
+                    listener_view: view::ListenerView::default(),
+                    theme_edit: None,
+                    window_border_color: None,
                     editing_search: false,
                     dialog: None,
                     featured,

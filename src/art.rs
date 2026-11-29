@@ -37,13 +37,6 @@ pub static NIGHT_DRIVE: LazyLock<Arc<Image>> = LazyLock::new(|| {
     ))
 });
 
-pub static HOME_WAVE: LazyLock<Arc<Image>> =
-    LazyLock::new(|| embedded_jpeg(include_bytes!("../assets/home/wave.jpg")));
-
-fn embedded_jpeg(bytes: &[u8]) -> Arc<Image> {
-    Arc::new(Image::from_bytes(ImageFormat::Jpeg, bytes.to_vec()))
-}
-
 pub struct TheaterArtwork {
     pub id: gpui::ImageId,
     pub blur: Blur,

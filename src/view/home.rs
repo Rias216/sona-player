@@ -4,11 +4,95 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, HashMap, HashSet},
     rc::Rc,
+    sync::LazyLock,
     time::Instant,
 };
 
 const HOME_REFLOW_SECS: f32 = 0.26;
 const HOME_EXIT_SECS: f32 = 0.20;
+
+fn home_wave(animated: bool) -> impl IntoElement {
+    static CLOCK: LazyLock<Instant> = LazyLock::new(Instant::now);
+    let color = palette().home_line;
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let visible = bounds.intersect(&window.content_mask().bounds);
+            if visible.size.width <= px(0.) || visible.size.height <= px(0.) {
+                return;
+            }
+            let elapsed = if animated {
+                window.request_animation_frame();
+                CLOCK.elapsed().as_secs_f64()
+            } else {
+                0.
+            };
+            let drift = |period: f64, offset: f32| {
+                ((elapsed % period / period) as f32 * std::f32::consts::TAU + offset).sin()
+            };
+            let at = |x: f32, y: f32| {
+                bounds.origin + point(bounds.size.width * x, bounds.size.height * y)
+            };
+            let glow = 0.94 + 0.12 * drift(67., 0.7);
+            let tinted = |alpha: f32| rgba((color << 8) | (alpha * glow).round() as u32);
+
+            let crest_x = 0.52 + 0.29 * drift(83., 0.72);
+            let crest_y = 0.48 + 0.24 * drift(57., 0.6);
+            let ridge_left = drift(71., -0.9);
+            let ridge_right = drift(97., 1.5);
+            let ridge = |width| {
+                let mut path = gpui::PathBuilder::stroke(px(width));
+                path.move_to(at(-0.12, 0.62 + 0.38 * ridge_left));
+                path.cubic_bezier_to(
+                    at(crest_x, crest_y),
+                    at(0.04, 0.88 - 0.50 * ridge_right),
+                    at(crest_x - 0.18, crest_y),
+                );
+                path.cubic_bezier_to(
+                    at(1.12, 0.55 - 0.41 * ridge_right),
+                    at(crest_x + 0.22, crest_y),
+                    at(0.93, 0.84 + 0.41 * ridge_left),
+                );
+                path.build()
+            };
+            for (width, alpha) in [(60., 3.), (28., 5.), (8., 8.), (1.3, 25.)] {
+                if let Ok(path) = ridge(width) {
+                    window.paint_path(path, tinted(alpha));
+                }
+            }
+
+            let center_x = 0.5 + 0.31 * drift(53., -0.8) + 0.08 * drift(89., 0.3);
+            let center_y = 0.5 + 0.23 * drift(43., -0.95) + 0.09 * drift(73., 1.4);
+            let tilt = 0.48 * drift(61., 1.85);
+            let left_bend = 0.53 * drift(47., -0.5);
+            let right_bend = 0.53 * drift(79., 0.5);
+            let tangent = 0.28 * drift(59., 1.2);
+            let strand = |width| {
+                let mut path = gpui::PathBuilder::stroke(px(width));
+                path.move_to(at(-0.13, 0.58 + tilt + left_bend * 0.45));
+                path.cubic_bezier_to(
+                    at(center_x, center_y),
+                    at((center_x - 0.34).max(-0.07), center_y + left_bend),
+                    at(center_x - 0.15, center_y + tangent),
+                );
+                path.cubic_bezier_to(
+                    at(1.13, 0.46 - tilt + right_bend * 0.45),
+                    at(center_x + 0.15, center_y - tangent),
+                    at((center_x + 0.34).min(1.07), center_y + right_bend),
+                );
+                path.build()
+            };
+            for (width, alpha) in [(44., 3.), (20., 6.), (6., 12.), (1.1, 96.)] {
+                if let Ok(path) = strand(width) {
+                    window.paint_path(path, tinted(alpha));
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+}
 
 #[derive(Default)]
 pub(crate) struct LibraryIndex {
@@ -243,7 +327,7 @@ pub(super) fn tile_labels(
             line()
                 .text_size(text_px(14.))
                 .line_height(text_px(19.))
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(palette().muted))
                 .child(subtitle),
         )
 }
@@ -252,11 +336,11 @@ pub(super) fn surface() -> Div {
     div()
         .rounded(px(11.))
         .border_1()
-        .border_color(rgb(BORDER_PANEL))
+        .border_color(rgb(palette().border))
         .bg(linear_gradient(
             128.,
-            linear_color_stop(rgb(0x171720), 0.),
-            linear_color_stop(rgb(0x14141c), 1.),
+            linear_color_stop(rgb(palette().card[0]), 0.),
+            linear_color_stop(rgb(palette().card[1]), 1.),
         ))
 }
 
@@ -319,7 +403,7 @@ pub(super) fn emblem(height: f32, icon: Icon, light: u32, dark: u32) -> Div {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(draw_icon(icon, height * 0.42, rgb(ACCENT).into())),
+                .child(draw_icon(icon, height * 0.42, rgb(palette().accent).into())),
         )
 }
 
@@ -338,10 +422,10 @@ fn quick_tile(
         .items_center()
         .gap(px(10.))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(BG_ACTIVE)))
+        .hover(|s| s.bg(rgb(palette().active)))
         .child(cover.w(px(QUICK_ART)).flex_shrink_0())
         .child(labeled_tile(title, subtitle))
-        .child(draw_icon(icon, 17., rgb(TEXT_MUTED).into()))
+        .child(draw_icon(icon, 17., rgb(palette().muted).into()))
 }
 
 pub(super) fn artwork_tile(
@@ -360,7 +444,7 @@ pub(super) fn artwork_tile(
         .flex_col()
         .gap(px(7.))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(BG_HOVER)))
+        .hover(|s| s.bg(rgb(palette().hover)))
         .child(cover)
         .child(tile_labels(title, subtitle, Some(px(art_size))))
 }
@@ -372,7 +456,7 @@ pub(super) fn home_play_badge(icon: Icon, group: impl Into<SharedString>, visibl
         .right(px(7.))
         .size(even_px(34.))
         .rounded(px(10.))
-        .bg(rgb(ACCENT))
+        .bg(rgb(palette().accent))
         .shadow_md()
         .flex()
         .items_center()
@@ -380,7 +464,7 @@ pub(super) fn home_play_badge(icon: Icon, group: impl Into<SharedString>, visibl
         .when(!visible, |el| {
             el.opacity(0.).group_hover(group, |s| s.opacity(1.))
         })
-        .child(draw_icon(icon, 18., rgb(0x15111d).into()))
+        .child(draw_icon(icon, 18., rgb(palette().on_accent).into()))
 }
 
 impl Desk {
@@ -463,7 +547,7 @@ impl Desk {
                     .h(px(22.))
                     .px(px(7.))
                     .rounded(px(6.))
-                    .bg(rgba(0x0e0e15cc))
+                    .bg(rgba((palette().shell << 8) | 0xcc))
                     .border_1()
                     .border_color(rgba(0xffffff1c))
                     .flex()
@@ -471,7 +555,7 @@ impl Desk {
                     .justify_center()
                     .text_size(px(10.5))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(ACCENT))
+                    .text_color(rgb(palette().accent))
                     .child(format!("MIX {}", index + 1)),
             )
         } else {
@@ -563,9 +647,12 @@ impl Desk {
                     )
             } else {
                 let (light, dark) = if index == 1 {
-                    (0x48576d, 0x222d43)
+                    (palette().outline, palette().elevated)
                 } else {
-                    (0x633f65, 0x302239)
+                    (
+                        mix_color(palette().elevated, palette().home_line, 0.35),
+                        palette().home_glow,
+                    )
                 };
                 emblem(size, Icon::Radio, light, dark).w(px(size))
             }
@@ -578,13 +665,13 @@ impl Desk {
                     .left(px(7.))
                     .size(px(24.))
                     .rounded(px(7.))
-                    .bg(rgba(0x0e0e15cc))
+                    .bg(rgba((palette().shell << 8) | 0xcc))
                     .border_1()
                     .border_color(rgba(0xffffff1a))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(draw_icon(Icon::Radio, 14., rgb(ACCENT).into())),
+                    .child(draw_icon(Icon::Radio, 14., rgb(palette().accent).into())),
             )
         } else {
             art
@@ -608,7 +695,7 @@ impl Desk {
                     .text_size(text_px(25.))
                     .line_height(text_px(32.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(TEXT_HEADING))
+                    .text_color(rgb(palette().heading))
                     .truncate()
                     .child(title),
             )
@@ -624,9 +711,9 @@ impl Desk {
                     .px(px(7.))
                     .text_size(text_px(14.))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                    .hover(|s| s.bg(rgb(palette().hover)))
                     .child(more.0)
-                    .child(draw_icon(Icon::Forward, 16., rgb(TEXT_MUTED).into()))
+                    .child(draw_icon(Icon::Forward, 16., rgb(palette().muted).into()))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.navigate(more.1);
                         cx.notify();
@@ -681,9 +768,9 @@ impl Desk {
                             .min_w(px(87.))
                             .px(px(12.))
                             .rounded(px(8.))
-                            .bg(rgb(ACCENT))
-                            .hover(|s| s.bg(rgb(ACCENT_HOVER)))
-                            .text_color(rgb(0x15111d))
+                            .bg(rgb(palette().accent))
+                            .hover(|s| s.bg(rgb(palette().accent_hover)))
+                            .text_color(rgb(palette().on_accent))
                             .text_size(text_px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .flex()
@@ -691,7 +778,7 @@ impl Desk {
                             .justify_center()
                             .gap(px(5.))
                             .cursor_pointer()
-                            .child(draw_icon(icon, 17., rgb(0x15111d).into()))
+                            .child(draw_icon(icon, 17., rgb(palette().on_accent).into()))
                             .child(label)
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.resume_home();
@@ -704,9 +791,9 @@ impl Desk {
                             Icon::Shuffle,
                             23.,
                             if self.shuffle.is_active() {
-                                ACCENT
+                                palette().accent
                             } else {
-                                TEXT
+                                palette().text
                             },
                             cx.listener(|s, _, _, cx| {
                                 s.toggle_shuffle();
@@ -851,17 +938,17 @@ impl Desk {
             .items_center()
             .gap(px(14.))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(BG_HOVER)))
+            .hover(|s| s.bg(rgb(palette().hover)))
             .child(
                 div()
                     .w(px(if compact { 28. } else { 38. }))
                     .flex_shrink_0()
                     .flex()
                     .justify_center()
-                    .child(draw_icon(icon, 27., rgb(ACCENT).into())),
+                    .child(draw_icon(icon, 27., rgb(palette().accent).into())),
             )
             .child(labeled_tile(title, subtitle.into()))
-            .child(draw_icon(Icon::Forward, 16., rgb(TEXT_MUTED).into()))
+            .child(draw_icon(Icon::Forward, 16., rgb(palette().muted).into()))
             .on_click(cx.listener(move |s, _, _, cx| {
                 s.navigate(page);
                 cx.notify();
@@ -891,7 +978,7 @@ impl Desk {
         let height = art_size.unwrap_or(QUICK_ART);
         let cover = match self.covers.get(&track, window, cx) {
             Some(image) => artwork_image(image, height, 7.),
-            None => emblem(height, Icon::Note, 0x393045, 0x201b2a),
+            None => emblem(height, Icon::Note, palette().outline, palette().elevated),
         };
         let menu_track = track.clone();
         let menu_id = track.id.clone();
@@ -917,7 +1004,7 @@ impl Desk {
                 icon,
             )
         };
-        card.when(current, |el| el.border_color(rgb(0x6d5e99)))
+        card.when(current, |el| el.border_color(rgba(accent_rgba(0x66))))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
@@ -998,7 +1085,7 @@ impl Desk {
         let group: SharedString = format!("home-collection-{slot}").into();
         let play = home_play_badge(icon, group.clone(), active)
             .id(("home-collection-play", slot))
-            .hover(|s| s.bg(rgb(ACCENT_HOVER)))
+            .hover(|s| s.bg(rgb(palette().accent_hover)))
             .on_click(cx.listener(move |s, _, _, cx| {
                 cx.stop_propagation();
                 s.play_collection(page);
@@ -1012,7 +1099,7 @@ impl Desk {
             art.relative().child(play),
             size,
         )
-        .when(active, |el| el.border_color(rgb(0x6d5e99)))
+        .when(active, |el| el.border_color(rgb(palette().home_line)))
         .on_click(cx.listener(move |s, _, _, cx| {
             s.navigate(page);
             cx.notify();
@@ -1068,7 +1155,12 @@ impl Desk {
                 "shortcut-downloads",
                 "Downloads",
                 song_count(self.offline_tracks.len()),
-                emblem(QUICK_ART, Icon::Download, 0x30485e, 0x263148),
+                emblem(
+                    QUICK_ART,
+                    Icon::Download,
+                    palette().outline,
+                    palette().elevated,
+                ),
                 Page::Downloads,
                 cx,
             ),
@@ -1116,7 +1208,8 @@ impl Desk {
                 };
                 let image = cover.map_or_else(
                     || {
-                        let placeholder = emblem(art_size, icon, 0x3d324d, 0x211d30);
+                        let placeholder =
+                            emblem(art_size, icon, palette().outline, palette().elevated);
                         if release.is_some() {
                             placeholder
                         } else {
@@ -1461,7 +1554,7 @@ impl Desk {
                     .items_center()
                     .gap(px(14.))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                    .hover(|s| s.bg(rgb(palette().hover)))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.navigate(page);
                         cx.notify();
@@ -1474,15 +1567,15 @@ impl Desk {
                             .size(px(35.))
                             .flex_shrink_0()
                             .rounded_full()
-                            .bg(rgb(0x343440))
+                            .bg(rgb(palette().outline))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .hover(|s| s.bg(rgb(0x4a455e)))
+                            .hover(|s| s.bg(rgb(palette().active)))
                             .child(draw_icon(
                                 if playing { Icon::Pause } else { Icon::Play },
                                 17.,
-                                rgb(TEXT).into(),
+                                rgb(palette().text).into(),
                             ))
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 cx.stop_propagation();
@@ -1651,6 +1744,8 @@ impl Desk {
         );
         let listening =
             self.home_listening_shelves(width, track_columns, card_size(track_columns), window, cx);
+        let animate_wave = !self.library.data.lyrics.reduce_motion
+            && (!self.benchmark || self.benchmark_foreground);
         let sections = div()
             .px(px(inset))
             .pt(px(10.))
@@ -1673,22 +1768,16 @@ impl Desk {
             .child(
                 div()
                     .relative()
+                    .overflow_hidden()
                     .px(px(inset))
                     .pt(px(14.))
                     .pb(px(17.))
                     .bg(linear_gradient(
                         165.,
-                        linear_color_stop(rgb(0x262038), 0.),
-                        linear_color_stop(rgb(BG_PANEL), 1.),
+                        linear_color_stop(rgb(palette().home_glow), 0.),
+                        linear_color_stop(rgb(palette().panel), 1.),
                     ))
-                    .child(
-                        img(art::HOME_WAVE.clone())
-                            .absolute()
-                            .inset_0()
-                            .size_full()
-                            .object_fit(ObjectFit::Fill)
-                            .opacity(0.46),
-                    )
+                    .child(home_wave(animate_wave))
                     .child(
                         div()
                             .relative()
@@ -1714,7 +1803,7 @@ impl Desk {
             div()
                 .text_size(px(32.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(TEXT_HEADING))
+                .text_color(rgb(palette().heading))
                 .child(self.page_title(self.page)),
         );
         match self.page {
@@ -1828,7 +1917,7 @@ impl Desk {
                 );
                 if entries.is_empty() {
                     body =
-                        body.child(surface().p_6().text_color(rgb(TEXT_MUTED)).child(
+                        body.child(surface().p_6().text_color(rgb(palette().muted)).child(
                             "Follow artists, like songs, or play music to find artists here.",
                         ));
                 } else {
@@ -1847,7 +1936,7 @@ impl Desk {
                             let avatar = div()
                                 .size(px(52.))
                                 .rounded_full()
-                                .bg(rgb(BG_ACTIVE))
+                                .bg(rgb(palette().active))
                                 .overflow_hidden()
                                 .flex_shrink_0()
                                 .flex()
@@ -1860,9 +1949,11 @@ impl Desk {
                                             .rounded_full()
                                             .object_fit(ObjectFit::Cover),
                                     ),
-                                    None => {
-                                        el.child(draw_icon(Icon::Person, 22., rgb(TEXT_DIM).into()))
-                                    }
+                                    None => el.child(draw_icon(
+                                        Icon::Person,
+                                        22.,
+                                        rgb(palette().dim).into(),
+                                    )),
                                 });
                             let subtitle = if item.followed {
                                 "Following · Artist"
@@ -1884,10 +1975,10 @@ impl Desk {
                                 .items_center()
                                 .gap_4()
                                 .cursor_pointer()
-                                .hover(|s| s.bg(rgb(BG_HOVER)))
+                                .hover(|s| s.bg(rgb(palette().hover)))
                                 .child(avatar)
                                 .child(labeled_tile(item.name.clone(), subtitle))
-                                .child(draw_icon(Icon::Forward, 14., rgb(TEXT_MUTED).into()))
+                                .child(draw_icon(Icon::Forward, 14., rgb(palette().muted).into()))
                                 .on_hover(cx.listener(move |s, hovered: &bool, _, _| {
                                     if *hovered {
                                         s.preload_artist(
@@ -1921,7 +2012,7 @@ impl Desk {
                     body = body.child(
                         surface()
                             .p_6()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette().muted))
                             .child("Like songs or add them to a playlist to find them here."),
                     );
                 } else {
@@ -1940,10 +2031,10 @@ impl Desk {
                             .items_center()
                             .gap_4()
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BG_HOVER)))
+                            .hover(|s| s.bg(rgb(palette().hover)))
                             .child(cover_tile(self.covers.get(track, window, cx), 52., 7.))
                             .child(labeled_tile(name, subtitle))
-                            .child(draw_icon(Icon::Forward, 14., rgb(TEXT_MUTED).into()))
+                            .child(draw_icon(Icon::Forward, 14., rgb(palette().muted).into()))
                             .on_click(cx.listener(move |s, _, window, cx| {
                                 if let Some(release) = &release {
                                     s.open_album(release.clone(), artist.clone(), cx);
@@ -1975,7 +2066,7 @@ impl Desk {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(draw_icon(Icon::Download, 16., rgb(ACCENT).into()))
+                    .child(draw_icon(Icon::Download, 16., rgb(palette().accent).into()))
                     .child(
                         div()
                             .flex_1()

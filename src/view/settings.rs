@@ -1,7 +1,9 @@
 use super::*;
+use super::color_picker::ThemeColor;
 use crate::fonts::UiFont;
 use crate::library::{
-    EQ_FREQS, EQ_LABELS, EqPreset, EqualizerPreferences, SidebarItem, SidebarPreferences,
+    CustomTheme, EQ_FREQS, EQ_LABELS, EqPreset, EqualizerPreferences, SidebarItem, SidebarPreferences,
+    Theme,
 };
 
 const RAIL_WIDTH: f32 = 61.;
@@ -20,8 +22,8 @@ impl Render for SidebarDrag {
             .px_3()
             .py_2()
             .rounded_md()
-            .bg(rgb(BG_ACTIVE))
-            .text_color(rgb(TEXT))
+            .bg(rgb(palette().active))
+            .text_color(rgb(palette().text))
             .shadow_md()
             .child(self.name.clone())
     }
@@ -41,6 +43,7 @@ impl SidebarItem {
             Self::Mixes => Page::Mixes,
             Self::Downloads => Page::Downloads,
             Self::Recent => Page::Recent,
+            Self::Profile => Page::Profile,
             Self::NightDrive => Page::Featured,
             Self::Playlist(id) => Page::Playlist(id),
         }
@@ -59,6 +62,7 @@ impl SidebarItem {
             Self::Mixes => Icon::Grid,
             Self::Downloads => Icon::Download,
             Self::Recent => Icon::Clock,
+            Self::Profile => Icon::Person,
             Self::NightDrive | Self::Playlist(_) => Icon::Note,
         }
     }
@@ -73,12 +77,12 @@ fn keycap(label: &'static str) -> Div {
         .px_2()
         .py(px(2.))
         .rounded(px(5.))
-        .bg(rgb(0x1e1d2b))
+        .bg(rgb(palette().active))
         .border_1()
         .border_color(rgba(0xffffff22))
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(TEXT_HEADING))
+        .text_color(rgb(palette().heading))
         .child(label)
 }
 
@@ -91,9 +95,9 @@ pub(super) fn settings_card(
     div()
         .p_5()
         .rounded(px(12.))
-        .bg(rgb(0x13131c))
+        .bg(rgb(palette().elevated))
         .border_1()
-        .border_color(rgb(BORDER_PANEL))
+        .border_color(rgb(palette().border))
         .flex()
         .flex_col()
         .gap_4()
@@ -114,13 +118,13 @@ pub(super) fn settings_card(
                             div()
                                 .text_base()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT))
+                                .text_color(rgb(palette().text))
                                 .child(title),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(TEXT_MUTED))
+                                .text_color(rgb(palette().muted))
                                 .child(subtitle),
                         ),
                 )
@@ -242,7 +246,7 @@ impl Desk {
             "toggle-sidebar",
             Icon::Sidebar,
             17.,
-            if collapsed { TEXT_DIM } else { TEXT },
+            if collapsed { palette().dim } else { palette().text },
             cx.listener(|s, _, window, cx| {
                 s.toggle_sidebar(window);
                 cx.notify();
@@ -307,8 +311,8 @@ impl Desk {
             .child(
                 row.drag_over(|style, _: &SidebarDrag, _, _| {
                     style
-                        .bg(rgb(BG_ACTIVE))
-                        .border_color(rgba(0xd8d0ff88))
+                        .bg(rgb(palette().active))
+                        .border_color(rgba(accent_rgba(0x88)))
                 })
                 .on_drop(cx.listener(move |s, drag: &SidebarDrag, window, cx| {
                     let after = midpoint
@@ -421,7 +425,8 @@ impl Desk {
                         Mixes => ("lib-mixes", "Mixes", Icon::Grid),
                         Downloads => ("lib-downloads", "Downloads", Icon::Download),
                         Recent => ("lib-recent", "Recently played", Icon::Clock),
-                        _ => unreachable!(),
+                        Profile => continue,
+                        Liked | NightDrive | Playlist(_) => unreachable!("playlist rows handled above"),
                     };
                     self.nav_row(id, title, icon, page, open_t, hidden, cx)
                 }
@@ -479,9 +484,9 @@ impl Desk {
             .overflow_hidden()
             .min_h_0()
             .flex_shrink_0()
-            .bg(rgb(0x11111a))
+            .bg(rgb(palette().sidebar))
             .border_r_1()
-            .border_color(rgb(BORDER_PANEL))
+            .border_color(rgb(palette().border))
             .child(
                 div()
                     .id("sidebar-scroll")
@@ -517,9 +522,9 @@ impl Desk {
                                         Icon::Edit,
                                         15.,
                                         if self.sidebar_customizing {
-                                            ACCENT
+                                            palette().accent
                                         } else {
-                                            TEXT_MUTED
+                                            palette().muted
                                         },
                                         cx.listener(|s, _, _, cx| {
                                             s.sidebar_customizing = !s.sidebar_customizing;
@@ -539,7 +544,7 @@ impl Desk {
                                 "new-playlist",
                                 Icon::Plus,
                                 17.,
-                                TEXT,
+                                palette().text,
                                 cx.listener(|s, _, _, cx| {
                                     s.name_dialog(None, None);
                                     cx.notify();
@@ -553,9 +558,9 @@ impl Desk {
                                 .px_2()
                                 .py(px(7.))
                                 .rounded(px(8.))
-                                .bg(rgb(0x181725))
+                                .bg(rgb(palette().hover))
                                 .border_1()
-                                .border_color(rgba(0xd8d0ff28))
+                                .border_color(rgba(accent_rgba(0x28)))
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -563,7 +568,7 @@ impl Desk {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(TEXT_MUTED))
+                                        .text_color(rgb(palette().muted))
                                         .truncate()
                                         .child(if hidden_count > 0 {
                                             format!("{hidden_count} hidden")
@@ -612,9 +617,9 @@ impl Desk {
                     .h_full()
                     .w(px(7.))
                     .cursor_col_resize()
-                    .hover(|s| s.bg(rgba(0xd8d0ff35)))
+                    .hover(|s| s.bg(rgba(accent_rgba(0x35))))
                     .when(matches!(self.drag, Some(Drag::Sidebar { .. })), |el| {
-                        el.bg(rgba(0xd8d0ff35))
+                        el.bg(rgba(accent_rgba(0x35)))
                     })
                     .on_mouse_down(
                         MouseButton::Left,
@@ -696,17 +701,25 @@ impl Desk {
                             .py(px(10.))
                             .rounded(px(10.))
                             .border_1()
-                            .border_color(rgba(if selected { 0xd8d0ff28 } else { 0x00000000 }))
-                            .bg(rgb(if selected { 0x191827 } else { 0x0d0e14 }))
+                            .border_color(rgba(if selected {
+                                accent_rgba(0x28)
+                            } else {
+                                0x00000000
+                            }))
+                            .bg(rgb(if selected {
+                                palette().active
+                            } else {
+                                palette().panel
+                            }))
                             .flex()
                             .items_center()
                             .gap(px(10.))
                             .cursor_pointer()
                             .hover(|s| {
                                 if selected {
-                                    s.bg(rgb(0x1d1b2d))
+                                    s.bg(rgb(palette().active))
                                 } else {
-                                    s.bg(rgb(0x14141e))
+                                    s.bg(rgb(palette().hover))
                                 }
                             })
                             .on_click(cx.listener(move |s, _, _, cx| {
@@ -718,6 +731,7 @@ impl Desk {
                                         SettingsSection::Integrations => 3,
                                         SettingsSection::Shortcuts => 4,
                                     };
+                                    s.theme_edit = None;
                                     s.settings_section = section;
                                     s.settings_tab_changed = Some((
                                         std::time::Instant::now(),
@@ -733,14 +747,14 @@ impl Desk {
                                         .w(px(3.))
                                         .h(px(20.))
                                         .rounded_full()
-                                        .bg(rgb(ACCENT)),
+                                        .bg(rgb(palette().accent)),
                                 )
                             })
                             .child(
                                 div()
                                     .size(even_px(28.))
                                     .rounded(px(8.))
-                                    .bg(rgb(if selected { 0x26223a } else { 0x161622 }))
+                                    .bg(rgb(if selected { palette().hover } else { palette().elevated }))
                                     .flex_shrink_0()
                                     .flex()
                                     .items_center()
@@ -748,7 +762,12 @@ impl Desk {
                                     .child(draw_icon(
                                         icon,
                                         14.,
-                                        rgb(if selected { ACCENT } else { TEXT_MUTED }).into(),
+                                        rgb(if selected {
+                                            palette().accent
+                                        } else {
+                                            palette().muted
+                                        })
+                                        .into(),
                                     )),
                             )
                             .child(
@@ -766,14 +785,14 @@ impl Desk {
                                             } else {
                                                 FontWeight::MEDIUM
                                             })
-                                            .text_color(rgb(if selected { TEXT } else { TEXT_HEADING }))
+                                            .text_color(rgb(if selected { palette().text } else { palette().heading }))
                                             .truncate()
                                             .child(title),
                                     )
                                     .child(
                                         div()
                                             .text_size(text_px(11.))
-                                            .text_color(rgb(TEXT_DIM))
+                                            .text_color(rgb(palette().dim))
                                             .truncate()
                                             .child(desc),
                                     ),
@@ -784,10 +803,10 @@ impl Desk {
                                         .px(px(6.))
                                         .py(px(2.))
                                         .rounded_full()
-                                        .bg(rgba(0xd8d0ff22))
+                                        .bg(rgba(accent_rgba(0x22)))
                                         .text_size(text_px(10.))
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(ACCENT))
+                                        .text_color(rgb(palette().accent))
                                         .child("EQ"),
                                 )
                             })
@@ -807,15 +826,27 @@ impl Desk {
                             .py(px(7.))
                             .rounded_full()
                             .border_1()
-                            .border_color(rgba(if selected { 0xd8d0ff44 } else { 0xffffff14 }))
-                            .bg(rgb(if selected { 0x221f34 } else { 0x14141f }))
+                            .border_color(rgba(if selected {
+                                accent_rgba(0x44)
+                            } else {
+                                0xffffff14
+                            }))
+                            .bg(rgb(if selected {
+                                palette().active
+                            } else {
+                                palette().elevated
+                            }))
                             .flex()
                             .items_center()
                             .gap(px(7.))
                             .cursor_pointer()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(if selected { ACCENT } else { TEXT_MUTED }))
+                            .text_color(rgb(if selected {
+                                palette().accent
+                            } else {
+                                palette().muted
+                            }))
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 if s.settings_section != section {
                                     let prev_idx = match s.settings_section {
@@ -825,6 +856,7 @@ impl Desk {
                                         SettingsSection::Integrations => 3,
                                         SettingsSection::Shortcuts => 4,
                                     };
+                                    s.theme_edit = None;
                                     s.settings_section = section;
                                     s.settings_tab_changed = Some((
                                         std::time::Instant::now(),
@@ -837,7 +869,12 @@ impl Desk {
                             .child(draw_icon(
                                 icon,
                                 13.,
-                                rgb(if selected { ACCENT } else { TEXT_MUTED }).into(),
+                                rgb(if selected {
+                                    palette().accent
+                                } else {
+                                    palette().muted
+                                })
+                                .into(),
                             ))
                             .child(title)
                     },
@@ -892,7 +929,7 @@ impl Desk {
                         div()
                             .text_size(text_px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(ACCENT))
+                            .text_color(rgb(palette().accent))
                             .child("PREFERENCES"),
                     )
                     .child(
@@ -900,7 +937,7 @@ impl Desk {
                             .text_size(px(28.))
                             .line_height(px(34.))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(palette().text))
                             .child("Settings"),
                     ),
             )
@@ -909,7 +946,7 @@ impl Desk {
                     .px(px(10.))
                     .py(px(5.))
                     .rounded_full()
-                    .bg(rgb(0x14141f))
+                    .bg(rgb(palette().elevated))
                     .border_1()
                     .border_color(rgba(0xffffff10))
                     .flex()
@@ -919,7 +956,7 @@ impl Desk {
                     .child(
                         div()
                             .text_size(text_px(11.5))
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette().muted))
                             .child("Saved automatically"),
                     ),
             );
@@ -970,15 +1007,15 @@ impl Desk {
                             .rounded(px(10.))
                             .bg(linear_gradient(
                                 135.,
-                                linear_color_stop(rgb(0x27213e), 0.),
-                                linear_color_stop(rgb(0x191826), 1.),
+                                linear_color_stop(rgb(palette().home_glow), 0.),
+                                linear_color_stop(rgb(palette().elevated), 1.),
                             ))
                             .border_1()
-                            .border_color(rgba(0xd8d0ff28))
+                            .border_color(rgba(accent_rgba(0x28)))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(draw_icon(icon, 18., rgb(ACCENT).into())),
+                            .child(draw_icon(icon, 18., rgb(palette().accent).into())),
                     )
                     .child(
                         div()
@@ -989,13 +1026,13 @@ impl Desk {
                                 div()
                                     .text_lg()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(TEXT))
+                                    .text_color(rgb(palette().text))
                                     .child(title),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(palette().muted))
                                     .child(subtitle),
                             ),
                     ),
@@ -1007,7 +1044,7 @@ impl Desk {
         let len = rows.len();
         let mut group = div()
             .rounded(px(12.))
-            .bg(rgb(0x13131d))
+            .bg(rgb(palette().elevated))
             .border_1()
             .border_color(rgba(0xffffff10))
             .overflow_hidden()
@@ -1031,7 +1068,7 @@ impl Desk {
                     .px(px(2.))
                     .text_size(text_px(11.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(TEXT_DIM))
+                    .text_color(rgb(palette().dim))
                     .child(label),
             )
             .child(group)
@@ -1061,13 +1098,13 @@ impl Desk {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(palette().text))
                             .child(title),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette().muted))
                             .child(description.into()),
                     ),
             )
@@ -1302,7 +1339,11 @@ impl Desk {
                 if let Ok(path) = fill_path.build() {
                     window.paint_path(
                         path,
-                        rgba(if eq.enabled { 0xd8d0ff1c } else { 0xffffff09 }),
+                        rgba(if eq.enabled {
+                            accent_rgba(0x1c)
+                        } else {
+                            0xffffff09
+                        }),
                     );
                 }
 
@@ -1317,7 +1358,11 @@ impl Desk {
                 if let Ok(path) = stroke_path.build() {
                     window.paint_path(
                         path,
-                        rgb(if eq.enabled { ACCENT } else { 0x5c5970 }),
+                        rgb(if eq.enabled {
+                            palette().accent
+                        } else {
+                            palette().outline
+                        }),
                     );
                 }
 
@@ -1338,9 +1383,13 @@ impl Desk {
                             gpui::size(dot, dot),
                         ),
                         gpui::Corners::all(dot * 0.5),
-                        rgb(if eq.enabled { TEXT } else { 0x6f6c85 }),
+                        rgb(if eq.enabled { palette().text } else { palette().dim }),
                         gpui::Edges::all(gpui::px(1.5)),
-                        rgb(if eq.enabled { ACCENT } else { 0x3b384d }),
+                        rgb(if eq.enabled {
+                            palette().accent
+                        } else {
+                            palette().border
+                        }),
                         gpui::BorderStyle::default(),
                     ));
                 }
@@ -1391,7 +1440,7 @@ impl Desk {
                     .min_w(px(48.))
                     .py(px(8.))
                     .rounded(px(10.))
-                    .bg(rgb(0x0f0f17))
+                    .bg(rgb(palette().panel))
                     .border_1()
                     .border_color(rgba(0xffffff09))
                     .flex()
@@ -1403,9 +1452,9 @@ impl Desk {
                             .text_size(text_px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(if eq.enabled && gain.abs() >= 0.05 {
-                                ACCENT
+                                palette().accent
                             } else {
-                                TEXT_MUTED
+                                palette().muted
                             }))
                             .child(format!("{gain_text} dB")),
                     )
@@ -1476,7 +1525,7 @@ impl Desk {
                                                 gpui::size(track_w, b.size.height),
                                             ),
                                             gpui::Corners::all(track_w * 0.5),
-                                            rgb(0x272638),
+                                            rgb(palette().active),
                                             gpui::Edges::all(gpui::px(0.)),
                                             gpui::transparent_black(),
                                             gpui::BorderStyle::default(),
@@ -1492,7 +1541,11 @@ impl Desk {
                                                     gpui::size(track_w, fill_h),
                                                 ),
                                                 gpui::Corners::all(track_w * 0.5),
-                                                rgb(if eq.enabled { ACCENT } else { 0x625e78 }),
+                                                rgb(if eq.enabled {
+                                                    palette().accent
+                                                } else {
+                                                    palette().dim
+                                                }),
                                                 gpui::Edges::all(gpui::px(0.)),
                                                 gpui::transparent_black(),
                                                 gpui::BorderStyle::default(),
@@ -1508,7 +1561,11 @@ impl Desk {
                                             gpui::Corners::all(knob * 0.5),
                                             rgb(0xffffff),
                                             gpui::Edges::all(px(2.)),
-                                            rgb(if eq.enabled { ACCENT } else { 0x5c5970 }),
+                                            rgb(if eq.enabled {
+                                                palette().accent
+                                            } else {
+                                                palette().outline
+                                            }),
                                             gpui::BorderStyle::default(),
                                         ));
                                     },
@@ -1525,9 +1582,9 @@ impl Desk {
                             .rounded(px(5.))
                             .text_size(text_px(11.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette().muted))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgba(0xffffff0f)).text_color(rgb(TEXT)))
+                            .hover(|s| s.bg(rgba(0xffffff0f)).text_color(rgb(palette().text)))
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 s.edit(|lib| {
                                     lib.playback.equalizer.bands[band] = 0.0;
@@ -1552,21 +1609,25 @@ impl Desk {
                     .py(px(4.5))
                     .rounded_full()
                     .border_1()
-                    .border_color(rgba(if active { 0xd8d0ff55 } else { 0xffffff14 }))
-                    .bg(rgb(if active { 0x2a2442 } else { 0x171724 }))
+                    .border_color(rgba(if active {
+                        accent_rgba(0x55)
+                    } else {
+                        0xffffff14
+                    }))
+                    .bg(rgb(if active { palette().active } else { palette().pill }))
                     .text_size(text_px(11.5))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
                         FontWeight::MEDIUM
                     })
-                    .text_color(rgb(if active { ACCENT } else { TEXT_MUTED }))
+                    .text_color(rgb(if active { palette().accent } else { palette().muted }))
                     .cursor_pointer()
                     .hover(|s| {
                         if active {
-                            s.bg(rgb(0x312a4d))
+                            s.bg(rgb(palette().outline))
                         } else {
-                            s.bg(rgb(0x1e1e2e)).text_color(rgb(TEXT))
+                            s.bg(rgb(palette().hover)).text_color(rgb(palette().text))
                         }
                     })
                     .on_click(cx.listener(move |s, _, _, cx| {
@@ -1603,20 +1664,20 @@ impl Desk {
                         div()
                             .text_size(text_px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT_DIM))
+                            .text_color(rgb(palette().dim))
                             .child("EQUALIZER"),
                     )
                     .child(
                         div()
                             .text_size(text_px(11.))
-                            .text_color(rgb(if eq.enabled { ACCENT } else { TEXT_DIM }))
+                            .text_color(rgb(if eq.enabled { palette().accent } else { palette().dim }))
                             .child(status_label),
                     ),
             )
             .child(
                 div()
                     .rounded(px(12.))
-                    .bg(rgb(0x13131d))
+                    .bg(rgb(palette().elevated))
                     .border_1()
                     .border_color(rgba(0xffffff10))
                     .overflow_hidden()
@@ -1674,7 +1735,7 @@ impl Desk {
                                 div()
                                     .relative()
                                     .rounded(px(10.))
-                                    .bg(rgb(0x0b0b12))
+                                    .bg(rgb(palette().panel))
                                     .border_1()
                                     .border_color(rgba(0xffffff0e))
                                     .overflow_hidden()
@@ -1685,7 +1746,7 @@ impl Desk {
                                             .top(px(8.))
                                             .left(px(10.))
                                             .text_size(text_px(10.))
-                                            .text_color(rgb(TEXT_DIM))
+                                            .text_color(rgb(palette().dim))
                                             .child("+12 dB"),
                                     )
                                     .child(
@@ -1694,7 +1755,7 @@ impl Desk {
                                             .bottom(px(8.))
                                             .left(px(10.))
                                             .text_size(text_px(10.))
-                                            .text_color(rgb(TEXT_DIM))
+                                            .text_color(rgb(palette().dim))
                                             .child("-12 dB"),
                                     ),
                             )
@@ -1714,7 +1775,7 @@ impl Desk {
                                                 div()
                                                     .text_size(text_px(11.))
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(TEXT_DIM))
+                                                    .text_color(rgb(palette().dim))
                                                     .child("PRESETS"),
                                             )
                                             .when(eq.preset == EqPreset::Custom, |el| {
@@ -1723,10 +1784,10 @@ impl Desk {
                                                         .px(px(8.))
                                                         .py(px(2.))
                                                         .rounded_full()
-                                                        .bg(rgba(0xd8d0ff22))
+                                                        .bg(rgba(accent_rgba(0x22)))
                                                         .text_size(text_px(10.5))
                                                         .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(ACCENT))
+                                                        .text_color(rgb(palette().accent))
                                                         .child("Custom"),
                                                 )
                                             }),
@@ -1881,13 +1942,13 @@ impl Desk {
                                 .w_full()
                                 .h(px(4.))
                                 .rounded_full()
-                                .bg(rgb(0x313042))
+                                .bg(rgb(palette().outline))
                                 .child(
                                     div()
                                         .h_full()
                                         .w(relative(fraction))
                                         .rounded_full()
-                                        .bg(rgb(ACCENT)),
+                                        .bg(rgb(palette().accent)),
                                 )
                                 .child(
                                     div()
@@ -1899,7 +1960,7 @@ impl Desk {
                                         .rounded_full()
                                         .bg(rgb(0xffffff))
                                         .border_2()
-                                        .border_color(rgb(ACCENT))
+                                        .border_color(rgb(palette().accent))
                                         .shadow_xs(),
                                 ),
                         ),
@@ -1916,7 +1977,7 @@ impl Desk {
                         .text_center()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(palette().text))
                         .child(display),
                 )
                 .child(pill_btn(
@@ -1938,7 +1999,7 @@ impl Desk {
         div()
             .p(px(3.))
             .rounded(px(8.))
-            .bg(rgb(0x0c0c13))
+            .bg(rgb(palette().panel))
             .border_1()
             .border_color(rgba(0xffffff12))
             .flex()
@@ -1953,13 +2014,13 @@ impl Desk {
                     .cursor_pointer()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .bg(rgb(if active { ACCENT } else { 0x0c0c13 }))
-                    .text_color(rgb(if active { 0x14121d } else { TEXT_MUTED }))
+                    .bg(rgb(if active { palette().accent } else { palette().panel }))
+                    .text_color(rgb(if active { palette().on_accent } else { palette().muted }))
                     .hover(|el| {
                         if active {
-                            el.bg(rgb(ACCENT_HOVER))
+                            el.bg(rgb(palette().accent_hover))
                         } else {
-                            el.bg(rgb(BG_HOVER)).text_color(rgb(TEXT))
+                            el.bg(rgb(palette().hover)).text_color(rgb(palette().text))
                         }
                     })
                     .on_click(cx.listener(move |s, _, _, cx| {
@@ -1971,26 +2032,83 @@ impl Desk {
     }
 
     fn render_appearance_settings(&mut self, cx: &mut Context<Self>) -> Div {
+        let current_theme = self.library.data.theme;
+        let custom = self.library.data.custom_theme;
+        let dark_accent = self.library.data.dark_accent;
+        let theme_options = div().w_full().flex().flex_wrap().gap_2().children(
+            Theme::OPTIONS
+                .into_iter()
+                .enumerate()
+                .map(|(index, theme)| {
+                    let selected = current_theme == theme;
+                    let swatch = theme.palette(custom, dark_accent);
+                    div()
+                        .id(("settings-theme", index))
+                        .px_3()
+                        .py(px(7.))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(rgb(if selected {
+                            palette().accent
+                        } else {
+                            palette().border
+                        }))
+                        .bg(rgb(if selected {
+                            palette().active
+                        } else {
+                            palette().pill
+                        }))
+                        .hover(|style| style.bg(rgb(palette().hover)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(div().size(px(14.)).rounded_full().bg(linear_gradient(
+                            135.,
+                            linear_color_stop(rgb(swatch.accent), 0.),
+                            linear_color_stop(rgb(swatch.home_line), 1.),
+                        )))
+                        .child(theme.label())
+                        .when(selected, |el| {
+                            el.child(draw_icon(Icon::Check, 12., rgb(palette().accent).into()))
+                        })
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if s.library.data.theme != theme {
+                                s.theme_edit = None;
+                                s.edit(|lib| {
+                                    lib.theme = theme;
+                                    Ok(())
+                                });
+                                cx.notify();
+                            }
+                        }))
+                }),
+        );
         let current_font = self.library.data.ui_font;
         let font_options = div().w_full().flex().flex_wrap().gap_2().children(
-            UiFont::OPTIONS.into_iter().enumerate().map(|(index, font)| {
-                pill_btn(
-                    ("settings-ui-font", index),
-                    font.label(),
-                    current_font == font,
-                    cx.listener(move |s, _, _, cx| {
-                        if s.library.data.ui_font != font {
-                            s.edit(|lib| {
-                                lib.ui_font = font;
-                                Ok(())
-                            });
-                            cx.notify();
-                        }
-                    }),
-                )
-                .px_3()
-                .font_family(font.family())
-            }),
+            UiFont::OPTIONS
+                .into_iter()
+                .enumerate()
+                .map(|(index, font)| {
+                    pill_btn(
+                        ("settings-ui-font", index),
+                        font.label(),
+                        current_font == font,
+                        cx.listener(move |s, _, _, cx| {
+                            if s.library.data.ui_font != font {
+                                s.edit(|lib| {
+                                    lib.ui_font = font;
+                                    Ok(())
+                                });
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .px_3()
+                    .font_family(font.family())
+                }),
         );
         let collapsed = self.library.data.sidebar.collapsed;
         let items = self.library.data.sidebar_items();
@@ -2008,7 +2126,7 @@ impl Desk {
         let layout_segment = div()
             .p(px(3.))
             .rounded(px(8.))
-            .bg(rgb(0x0c0c13))
+            .bg(rgb(palette().panel))
             .border_1()
             .border_color(rgba(0xffffff12))
             .flex()
@@ -2022,8 +2140,16 @@ impl Desk {
                     .cursor_pointer()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .bg(rgb(if !collapsed { ACCENT } else { 0x0c0c13 }))
-                    .text_color(rgb(if !collapsed { 0x14121d } else { TEXT_MUTED }))
+                    .bg(rgb(if !collapsed {
+                        palette().accent
+                    } else {
+                        palette().panel
+                    }))
+                    .text_color(rgb(if !collapsed {
+                        palette().on_accent
+                    } else {
+                        palette().muted
+                    }))
                     .on_click(cx.listener(|s, _, window, cx| {
                         if s.library.data.sidebar.collapsed {
                             s.toggle_sidebar(window);
@@ -2041,8 +2167,16 @@ impl Desk {
                     .cursor_pointer()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .bg(rgb(if collapsed { ACCENT } else { 0x0c0c13 }))
-                    .text_color(rgb(if collapsed { 0x14121d } else { TEXT_MUTED }))
+                    .bg(rgb(if collapsed {
+                        palette().accent
+                    } else {
+                        palette().panel
+                    }))
+                    .text_color(rgb(if collapsed {
+                        palette().on_accent
+                    } else {
+                        palette().muted
+                    }))
                     .on_click(cx.listener(|s, _, window, cx| {
                         if !s.library.data.sidebar.collapsed {
                             s.toggle_sidebar(window);
@@ -2068,7 +2202,11 @@ impl Desk {
                 .when(index + 1 < len, |el| {
                     el.border_b_1().border_color(rgba(0xffffff0a))
                 })
-                .bg(rgb(if shown { 0x13131d } else { 0x0f0f17 }))
+                .bg(rgb(if shown {
+                    palette().elevated
+                } else {
+                    palette().panel
+                }))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -2083,16 +2221,16 @@ impl Desk {
                         .items_center()
                         .gap(px(10.))
                         .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(TEXT_DIM))
-                                .child("⋮⋮"),
-                        )
+                        .child(div().text_xs().text_color(rgb(palette().dim)).child("⋮⋮"))
                         .child(draw_icon(
                             item.icon(),
                             15.,
-                            rgb(if shown { ACCENT } else { TEXT_DIM }).into(),
+                            rgb(if shown {
+                                palette().accent
+                            } else {
+                                palette().dim
+                            })
+                            .into(),
                         ))
                         .child(
                             div()
@@ -2100,7 +2238,7 @@ impl Desk {
                                 .min_w_0()
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(if shown { TEXT } else { TEXT_DIM }))
+                                .text_color(rgb(if shown { palette().text } else { palette().dim }))
                                 .truncate()
                                 .child(name),
                         )
@@ -2110,9 +2248,9 @@ impl Desk {
                                     .px_2()
                                     .py(px(2.))
                                     .rounded_full()
-                                    .bg(rgb(0x1f1d2c))
+                                    .bg(rgb(palette().hover))
                                     .text_size(text_px(10.5))
-                                    .text_color(rgb(TEXT_DIM))
+                                    .text_color(rgb(palette().dim))
                                     .child("Hidden"),
                             )
                         }),
@@ -2128,6 +2266,83 @@ impl Desk {
             order = order.child(self.sidebar_drag_target(row, item, cx));
         }
 
+        let mut workspace = vec![
+            Self::group_row(
+                "Theme",
+                "Colors for the player and Home background.",
+                theme_options,
+            )
+            .into_any_element(),
+        ];
+        if current_theme != Theme::Sona {
+            let (field, accent) = if current_theme == Theme::Dark {
+                (
+                    ThemeColor::DarkAccent,
+                    dark_accent.unwrap_or_else(|| Theme::Dark.palette(custom, None).accent),
+                )
+            } else {
+                (ThemeColor::Accent, custom.accent)
+            };
+            workspace.push(
+                Self::group_row(
+                    "Accent",
+                    "Controls, highlights, and the Home wave.",
+                    self.theme_color_control(field, accent, cx),
+                )
+                .into_any_element(),
+            );
+            workspace.extend(self.theme_color_picker(field, cx));
+        }
+        if current_theme == Theme::Custom {
+            workspace.push(
+                Self::group_row(
+                    "Background tint",
+                    "Sets the tint of dark surfaces.",
+                    self.theme_color_control(ThemeColor::Background, custom.background, cx),
+                )
+                .into_any_element(),
+            );
+            workspace.extend(self.theme_color_picker(ThemeColor::Background, cx));
+        }
+        if (current_theme == Theme::Custom && custom != CustomTheme::default())
+            || (current_theme == Theme::Dark && dark_accent.is_some())
+        {
+            workspace.push(
+                Self::group_row(
+                    "Theme colors",
+                    "Restore this theme’s default colors.",
+                    pill_btn(
+                        "theme-colors-reset",
+                        "Reset",
+                        false,
+                        cx.listener(move |s, _, _, cx| {
+                            s.theme_edit = None;
+                            s.edit(|lib| {
+                                if current_theme == Theme::Dark {
+                                    lib.dark_accent = None;
+                                } else {
+                                    lib.custom_theme = CustomTheme::default();
+                                }
+                                Ok(())
+                            });
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .into_any_element(),
+            );
+        }
+        workspace.extend([
+            Self::group_row("Interface font", "Applies across the player.", font_options)
+                .into_any_element(),
+            Self::group_row(
+                "Sidebar layout",
+                "Switch between full labels and compact icon rail.",
+                layout_segment,
+            )
+            .into_any_element(),
+        ]);
+
         div()
             .flex()
             .flex_col()
@@ -2135,22 +2350,10 @@ impl Desk {
             .child(self.settings_section_banner(
                 Icon::Sidebar,
                 "Appearance & Sidebar",
-                "Choose a font, adjust the workspace layout, and organize your sidebar.",
+                "Choose a theme and font, adjust the layout, and organize your sidebar.",
                 None,
             ))
-            .child(Self::settings_group(
-                "WORKSPACE",
-                vec![
-                    Self::group_row("Interface font", "Applies across the player.", font_options)
-                        .into_any_element(),
-                    Self::group_row(
-                        "Sidebar layout",
-                        "Switch between full labels and compact icon rail.",
-                        layout_segment,
-                    )
-                    .into_any_element(),
-                ],
-            ))
+            .child(Self::settings_group("WORKSPACE", workspace))
             .child(
                 div()
                     .flex()
@@ -2168,8 +2371,10 @@ impl Desk {
                                 div()
                                     .text_size(text_px(11.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(TEXT_DIM))
-                                    .child(format!("SIDEBAR ITEMS · {visible_count}/{total} SHOWN")),
+                                    .text_color(rgb(palette().dim))
+                                    .child(format!(
+                                        "SIDEBAR ITEMS · {visible_count}/{total} SHOWN"
+                                    )),
                             )
                             .child(
                                 div()
@@ -2207,7 +2412,7 @@ impl Desk {
                     .child(
                         div()
                             .rounded(px(12.))
-                            .bg(rgb(0x13131d))
+                            .bg(rgb(palette().elevated))
                             .border_1()
                             .border_color(rgba(0xffffff10))
                             .overflow_hidden()
@@ -2320,7 +2525,7 @@ impl Desk {
                         .items_center()
                         .justify_between()
                         .gap_3()
-                        .child(div().text_sm().text_color(rgb(TEXT)).child(label))
+                        .child(div().text_sm().text_color(rgb(palette().text)).child(label))
                         .child(
                             div()
                                 .flex()
@@ -2343,11 +2548,11 @@ impl Desk {
                 "Global controls available anywhere in Sona.",
                 None,
             ))
-            .child(Self::settings_group("PLAYBACK CONTROLS", rows(playback_keys)))
             .child(Self::settings_group(
-                "NAVIGATION & WINDOW",
-                rows(nav_keys),
+                "PLAYBACK CONTROLS",
+                rows(playback_keys),
             ))
+            .child(Self::settings_group("NAVIGATION & WINDOW", rows(nav_keys)))
     }
 }
 
@@ -2359,8 +2564,8 @@ impl Render for SidebarTooltip {
             .rounded_md()
             .px_2()
             .py_1()
-            .bg(rgb(BG_MODAL))
-            .text_color(rgb(TEXT))
+            .bg(rgb(palette().modal))
+            .text_color(rgb(palette().text))
             .text_sm()
             .child(self.0.clone())
     }

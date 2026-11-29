@@ -717,7 +717,7 @@ impl Desk {
     }
 }
 
-fn artist_genres_for<'a>(
+pub(crate) fn artist_genres_for<'a>(
     artist: &str,
     taste: &'a Taste,
 ) -> impl Iterator<Item = &'a str> + use<'a> {

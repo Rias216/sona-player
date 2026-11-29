@@ -22,13 +22,13 @@ impl Desk {
             .id("artist-play")
             .size(even_px(50.))
             .rounded_full()
-            .bg(rgb(if count > 0 { ACCENT } else { 0x2e2e2e }))
+            .bg(rgb(if count > 0 { palette().accent } else { 0x2e2e2e }))
             .flex()
             .items_center()
             .justify_center()
             .when(count > 0, |el| {
                 el.cursor_pointer()
-                    .hover(|s| s.bg(rgb(ACCENT_HOVER)))
+                    .hover(|s| s.bg(rgb(palette().accent_hover)))
                     .when(!is_loaded, |el| {
                         el.on_mouse_down(
                             MouseButton::Left,
@@ -47,7 +47,7 @@ impl Desk {
             .child(draw_icon(
                 if is_playing { Icon::Pause } else { Icon::Play },
                 21.,
-                rgb(0x15111d).into(),
+                rgb(palette().on_accent).into(),
             ));
 
         let shuffle_btn = div()
@@ -57,24 +57,24 @@ impl Desk {
             .rounded_full()
             .border_1()
             .border_color(rgb(if self.shuffle.is_active() && is_loaded {
-                ACCENT
+                palette().accent
             } else {
-                BORDER_PANEL
+                palette().border
             }))
-            .bg(rgb(BG_PILL))
+            .bg(rgb(palette().pill))
             .flex()
             .items_center()
             .gap(px(8.))
             .text_size(text_px(13.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(if self.shuffle.is_active() && is_loaded {
-                ACCENT
+                palette().accent
             } else {
-                TEXT
+                palette().text
             }))
             .when(count > 0, |el| {
                 el.cursor_pointer()
-                    .hover(|s| s.bg(rgb(BG_ACTIVE)))
+                    .hover(|s| s.bg(rgb(palette().active)))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.shuffle_play(page);
                         cx.notify();
@@ -84,9 +84,9 @@ impl Desk {
                 Icon::Shuffle,
                 16.,
                 rgb(if self.shuffle.is_active() && is_loaded {
-                    ACCENT
+                    palette().accent
                 } else {
-                    TEXT
+                    palette().text
                 })
                 .into(),
             ))
@@ -98,16 +98,16 @@ impl Desk {
             .px(px(16.))
             .rounded_full()
             .border_1()
-            .border_color(rgb(if following { ACCENT } else { 0x3d3c4e }))
-            .bg(rgb(if following { BG_ACTIVE } else { BG_PILL }))
+            .border_color(rgb(if following { palette().accent } else { palette().outline }))
+            .bg(rgb(if following { palette().active } else { palette().pill }))
             .flex()
             .items_center()
             .justify_center()
             .text_size(text_px(13.))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(if following { ACCENT } else { TEXT }))
+            .text_color(rgb(if following { palette().accent } else { palette().text }))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(BG_HOVER)))
+            .hover(|s| s.bg(rgb(palette().hover)))
             .child(if following { "Following" } else { "Follow" })
             .on_click(cx.listener(move |s, _, _, cx| {
                 s.toggle_follow_artist(name.clone(), browse_id.clone(), avatar_url.clone());
@@ -137,7 +137,7 @@ impl Desk {
     ) -> AnyElement {
         let cover = match self.covers.get_url(&release.thumbnail, window, cx) {
             Some(image) => artwork_image(image, size, 7.),
-            None => super::home::emblem(size, Icon::Note, 0x393045, 0x201b2a),
+            None => super::home::emblem(size, Icon::Note, palette().outline, palette().elevated),
         };
         let group: SharedString = format!("artist-rel-{slot}").into();
         let album_page = Page::Album(crate::key_hash(&release.browse_id));
@@ -181,7 +181,7 @@ impl Desk {
         let avatar = div()
             .size(px(size))
             .rounded_full()
-            .bg(rgb(BG_ACTIVE))
+            .bg(rgb(palette().active))
             .overflow_hidden()
             .flex()
             .items_center()
@@ -193,7 +193,7 @@ impl Desk {
                         .rounded_full()
                         .object_fit(ObjectFit::Cover),
                 ),
-                None => el.child(draw_icon(Icon::Person, size * 0.42, rgb(TEXT_MUTED).into())),
+                None => el.child(draw_icon(Icon::Person, size * 0.42, rgb(palette().muted).into())),
             });
         let subtitle = if artist.subtitle.is_empty() {
             "Artist".into()
@@ -208,7 +208,7 @@ impl Desk {
             .flex_col()
             .gap(px(8.))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(BG_HOVER)))
+            .hover(|s| s.bg(rgb(palette().hover)))
             .child(avatar)
             .child(tile_labels(artist.name.clone(), subtitle, Some(px(size))))
             .on_hover(cx.listener(move |s, hovered: &bool, _, _| {
@@ -268,7 +268,7 @@ impl Desk {
                     .px_6()
                     .py_8()
                     .text_sm()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(palette().muted))
                     .child("Select an artist to view their profile.")
                     .into_any_element();
             };
@@ -371,12 +371,12 @@ impl Desk {
             .h(px(if compact { 188. } else { 232. }))
             .rounded(px(14.))
             .border_1()
-            .border_color(rgb(BORDER_PANEL))
+            .border_color(rgb(palette().border))
             .overflow_hidden()
             .bg(linear_gradient(
                 145.,
-                linear_color_stop(rgb(0x2a2142), 0.),
-                linear_color_stop(rgb(0x13131c), 1.),
+                linear_color_stop(rgb(palette().home_glow), 0.),
+                linear_color_stop(rgb(palette().shell), 1.),
             ))
             .when_some(banner_img.clone(), |el, image| {
                 el.child(
@@ -389,8 +389,8 @@ impl Desk {
             })
             .child(div().absolute().inset_0().bg(linear_gradient(
                 180.,
-                linear_color_stop(rgba(0x0d0e1438), 0.),
-                linear_color_stop(rgba(0x0d0e14eb), 1.),
+                linear_color_stop(rgba((palette().panel << 8) | 0x38), 0.),
+                linear_color_stop(rgba((palette().panel << 8) | 0xeb), 1.),
             )))
             .child(
                 div()
@@ -406,7 +406,7 @@ impl Desk {
                             div()
                                 .size(px(if compact { 92. } else { 116. }))
                                 .rounded_full()
-                                .bg(rgb(BG_ACTIVE))
+                                .bg(rgb(palette().active))
                                 .border_1()
                                 .border_color(rgba(0xffffff22))
                                 .overflow_hidden()
@@ -424,7 +424,7 @@ impl Desk {
                                     None => box_el.child(draw_icon(
                                         Icon::Person,
                                         44.,
-                                        rgb(ACCENT).into(),
+                                        rgb(palette().accent).into(),
                                     )),
                                 }),
                         )
@@ -441,12 +441,12 @@ impl Desk {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(div().size(px(7.)).rounded_full().bg(rgb(ACCENT)))
+                                    .child(div().size(px(7.)).rounded_full().bg(rgb(palette().accent)))
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(ACCENT))
+                                            .text_color(rgb(palette().accent))
                                             .child("ARTIST"),
                                     ),
                             )
@@ -455,14 +455,14 @@ impl Desk {
                                     .text_size(text_px(if compact { 28. } else { 42. }))
                                     .line_height(text_px(if compact { 34. } else { 48. }))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(TEXT))
+                                    .text_color(rgb(palette().text))
                                     .truncate()
                                     .child(name.clone()),
                             )
                             .child(
                                 div()
                                     .text_sm()
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(palette().muted))
                                     .truncate()
                                     .child(subtitle),
                             ),
@@ -495,7 +495,7 @@ impl Desk {
                     .px_4()
                     .py_3()
                     .text_xs()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(palette().muted))
                     .child(format!(
                         "Could not load full YouTube Music profile ({error}). Showing available tracks."
                     )),
@@ -510,7 +510,7 @@ impl Desk {
                 .pb_2()
                 .text_size(text_px(21.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(TEXT_HEADING))
+                .text_color(rgb(palette().heading))
                 .child("Popular"),
         );
 
@@ -520,7 +520,7 @@ impl Desk {
                     .mx_6()
                     .p_5()
                     .text_sm()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(palette().muted))
                     .child(if loading {
                         "Loading popular songs…"
                     } else {
@@ -542,9 +542,9 @@ impl Desk {
                             .rounded(px(6.))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette().muted))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT)))
+                            .hover(|s| s.bg(rgb(palette().hover)).text_color(rgb(palette().text)))
                             .child(if expanded { "Show less" } else { "See more" })
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 if let Some(entry) = s.artists.get_mut(&key) {
@@ -639,7 +639,7 @@ impl Desk {
                                     div()
                                         .text_size(text_px(21.))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(TEXT_HEADING))
+                                        .text_color(rgb(palette().heading))
                                         .child("Discography"),
                                 )
                                 .child(tabs),
@@ -667,7 +667,7 @@ impl Desk {
                             div()
                                 .text_size(text_px(21.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT_HEADING))
+                                .text_color(rgb(palette().heading))
                                 .child("Fans might also like"),
                         )
                         .child(shelf(cards, columns, CARD_GAP)),
@@ -692,14 +692,14 @@ impl Desk {
                                     div()
                                         .text_size(text_px(18.))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(TEXT_HEADING))
+                                        .text_color(rgb(palette().heading))
                                         .child("About"),
                                 )
                                 .when(!bio_stats.is_empty(), |el| {
                                     el.child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(TEXT_MUTED))
+                                            .text_color(rgb(palette().muted))
                                             .child(bio_stats),
                                     )
                                 }),
@@ -708,7 +708,7 @@ impl Desk {
                             div()
                                 .text_sm()
                                 .line_height(text_px(21.))
-                                .text_color(rgb(TEXT_MUTED))
+                                .text_color(rgb(palette().muted))
                                 .child(bio),
                         ),
                 );
@@ -731,7 +731,7 @@ impl Desk {
                     .px_6()
                     .py_8()
                     .text_sm()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(palette().muted))
                     .child("Album unavailable.")
                     .into_any_element();
             };
@@ -784,11 +784,11 @@ impl Desk {
             .pt_4()
             .rounded(px(13.))
             .border_1()
-            .border_color(rgb(BORDER_PANEL))
+            .border_color(rgb(palette().border))
             .bg(linear_gradient(
                 125.,
-                linear_color_stop(rgb(0x242034), 0.),
-                linear_color_stop(rgb(BG_ELEVATED), 1.),
+                linear_color_stop(rgb(palette().home_glow), 0.),
+                linear_color_stop(rgb(palette().elevated), 1.),
             ))
             .flex()
             .flex_col()
@@ -812,7 +812,7 @@ impl Desk {
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(TEXT))
+                                    .text_color(rgb(palette().text))
                                     .child("ALBUM"),
                             )
                             .child(
@@ -833,7 +833,7 @@ impl Desk {
                                             div()
                                                 .text_sm()
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(TEXT))
+                                                .text_color(rgb(palette().text))
                                                 .child(links),
                                         )
                                     })
@@ -841,7 +841,7 @@ impl Desk {
                                         el.child(
                                             div()
                                                 .text_sm()
-                                                .text_color(rgb(TEXT_MUTED))
+                                                .text_color(rgb(palette().muted))
                                                 .truncate()
                                                 .child(if artist_empty {
                                                     meta_line
@@ -865,13 +865,13 @@ impl Desk {
                             .id("album-play")
                             .size(px(50.))
                             .rounded_full()
-                            .bg(rgb(if count > 0 { ACCENT } else { 0x2e2e2e }))
+                            .bg(rgb(if count > 0 { palette().accent } else { 0x2e2e2e }))
                             .flex()
                             .items_center()
                             .justify_center()
                             .when(count > 0, |el| {
                                 el.cursor_pointer()
-                                    .hover(|s| s.bg(rgb(ACCENT_HOVER)))
+                                    .hover(|s| s.bg(rgb(palette().accent_hover)))
                                     .on_click(cx.listener(move |s, _, _, cx| {
                                         if is_loaded {
                                             s.toggle();
@@ -884,7 +884,7 @@ impl Desk {
                             .child(draw_icon(
                                 if is_playing { Icon::Pause } else { Icon::Play },
                                 21.,
-                                rgb(0x15111d).into(),
+                                rgb(palette().on_accent).into(),
                             )),
                     )
                     .child(
@@ -894,8 +894,8 @@ impl Desk {
                             .px(px(15.))
                             .rounded_full()
                             .border_1()
-                            .border_color(rgb(BORDER_PANEL))
-                            .bg(rgb(BG_PILL))
+                            .border_color(rgb(palette().border))
+                            .bg(rgb(palette().pill))
                             .flex()
                             .items_center()
                             .gap_2()
@@ -903,13 +903,13 @@ impl Desk {
                             .font_weight(FontWeight::SEMIBOLD)
                             .when(count > 0, |el| {
                                 el.cursor_pointer()
-                                    .hover(|s| s.bg(rgb(BG_ACTIVE)))
+                                    .hover(|s| s.bg(rgb(palette().active)))
                                     .on_click(cx.listener(move |s, _, _, cx| {
                                         s.shuffle_play(page);
                                         cx.notify();
                                     }))
                             })
-                            .child(draw_icon(Icon::Shuffle, 16., rgb(TEXT).into()))
+                            .child(draw_icon(Icon::Shuffle, 16., rgb(palette().text).into()))
                             .child("Shuffle"),
                     ),
             );
@@ -921,7 +921,7 @@ impl Desk {
                     .mx_6()
                     .p_6()
                     .text_sm()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(palette().muted))
                     .child(if let Some(error) = error {
                         format!("Could not load album tracks ({error}).")
                     } else if loading {

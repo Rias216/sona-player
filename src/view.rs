@@ -18,12 +18,18 @@ use std::{
 };
 
 mod artist;
+mod color_picker;
 mod home;
 mod lyrics;
+mod listener;
 mod settings;
+mod theme;
 pub(crate) use home::{HomeMotion, LibraryIndex};
+pub(crate) use listener::ListenerView;
+pub(crate) use color_picker::ThemePicker;
 use home::{labeled_tile, song_count};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use theme::{accent_rgba, mix_color, palette};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     UI::WindowsAndMessaging::{
@@ -77,22 +83,7 @@ fn window_button_action(window: &Window, area: WindowControlArea) {
     }
 }
 
-const BG_SHELL: u32 = 0x0e0e15;
-const BG_PANEL: u32 = 0x0d0e14;
-const BG_ELEVATED: u32 = 0x16161e;
-const BG_HOVER: u32 = 0x1c1c29;
-const BG_ACTIVE: u32 = 0x252532;
-const BG_PILL: u32 = 0x15151d;
-const BG_MODAL: u32 = 0x191922;
-const ACCENT: u32 = 0xd8d0ff;
-const ACCENT_HOVER: u32 = 0xe9e3ff;
-const TEXT: u32 = 0xf0eef7;
-const TEXT_MUTED: u32 = 0xaeacbd;
-const TEXT_DIM: u32 = 0x878596;
-const TEXT_HEADING: u32 = 0xd8d6e8;
-const BORDER_PANEL: u32 = 0x252530;
 const BORDER_SUBTLE: u32 = 0xffffff17;
-const SEARCH_ACCENT: u32 = ACCENT;
 
 #[derive(Clone, Copy)]
 enum Icon {
@@ -144,7 +135,7 @@ impl Render for QueueDrag {
             .px_3()
             .py_2()
             .text_sm()
-            .bg(rgb(BG_MODAL))
+            .bg(rgb(palette().modal))
             .shadow_md()
             .child(self.title.clone())
     }
@@ -221,7 +212,7 @@ fn search_spinner(sz: f32, angle: f32, color: Hsla) -> impl IntoElement {
                 }
             }
             if let Ok(path) = track.build() {
-                window.paint_path(path, rgba(0xd8d0ff24));
+                window.paint_path(path, rgba(accent_rgba(0x24)));
             }
 
             let mut arc = gpui::PathBuilder::stroke(stroke_w);
@@ -252,7 +243,7 @@ fn cover_tile(cover: Option<Arc<RenderImage>>, size_px: f32, radius_px: f32) -> 
     div()
         .size(px(size_px))
         .rounded(px(radius_px))
-        .bg(rgb(BG_ACTIVE))
+        .bg(rgb(palette().active))
         .overflow_hidden()
         .flex_shrink_0()
         .flex()
@@ -268,7 +259,7 @@ fn cover_tile(cover: Option<Arc<RenderImage>>, size_px: f32, radius_px: f32) -> 
             None => el.child(draw_icon(
                 Icon::Note,
                 (size_px * 0.45).max(14.),
-                rgb(TEXT_DIM).into(),
+                rgb(palette().dim).into(),
             )),
         })
 }
@@ -280,8 +271,8 @@ fn liked_badge(size_px: f32, radius_px: f32) -> Div {
         .flex_shrink_0()
         .bg(linear_gradient(
             135.,
-            linear_color_stop(rgb(0x3a14a8), 0.),
-            linear_color_stop(rgb(0x1f6e5c), 1.),
+            linear_color_stop(rgb(palette().home_line), 0.),
+            linear_color_stop(rgb(palette().home_glow), 1.),
         ))
         .border_1()
         .border_color(rgba(0xffffff16))
@@ -291,7 +282,7 @@ fn liked_badge(size_px: f32, radius_px: f32) -> Div {
         .child(draw_icon(
             Icon::Heart(true),
             size_px * 0.42,
-            rgb(TEXT).into(),
+            rgb(palette().text).into(),
         ))
 }
 
@@ -309,7 +300,7 @@ pub(super) fn playlist_mosaic(
             div()
                 .size(px(half))
                 .rounded(px(cell_radius))
-                .bg(rgb(BG_ACTIVE))
+                .bg(rgb(palette().active))
                 .overflow_hidden()
                 .child(img(img_rc).size(px(half)).object_fit(ObjectFit::Cover))
         };
@@ -322,7 +313,7 @@ pub(super) fn playlist_mosaic(
             .relative()
             .size(px(size_px))
             .rounded(px(radius_px))
-            .bg(rgb(0x0b0b11))
+            .bg(rgb(palette().panel))
             .overflow_hidden()
             .flex_shrink_0()
             .flex()
@@ -351,12 +342,12 @@ fn input_display(input: &Input, focused: bool, placeholder: &str) -> impl IntoEl
             .min_w_0()
             .overflow_hidden()
             .when(focused, |el| {
-                el.child(div().w(px(1.5)).h(px(16.)).bg(rgb(TEXT)).mr(px(1.)))
+                el.child(div().w(px(1.5)).h(px(16.)).bg(rgb(palette().text)).mr(px(1.)))
             })
             .child(
                 div()
                     .text_sm()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(palette().muted))
                     .whitespace_nowrap()
                     .child(SharedString::from(placeholder.to_owned())),
             );
@@ -372,9 +363,9 @@ fn input_display(input: &Input, focused: bool, placeholder: &str) -> impl IntoEl
                 div()
                     .px_1()
                     .rounded(px(3.))
-                    .bg(rgb(0x285680))
+                    .bg(rgb(palette().active))
                     .text_sm()
-                    .text_color(rgb(TEXT))
+                    .text_color(rgb(palette().text))
                     .whitespace_nowrap()
                     .child(input.value.clone()),
             );
@@ -391,11 +382,11 @@ fn input_display(input: &Input, focused: bool, placeholder: &str) -> impl IntoEl
         .min_w_0()
         .overflow_hidden()
         .text_sm()
-        .text_color(rgb(TEXT))
+        .text_color(rgb(palette().text))
         .whitespace_nowrap()
         .when(!before.is_empty(), |el| el.child(before.to_owned()))
         .when(focused, |el| {
-            el.child(div().w(px(1.5)).h(px(16.)).bg(rgb(TEXT)).flex_shrink_0())
+            el.child(div().w(px(1.5)).h(px(16.)).bg(rgb(palette().text)).flex_shrink_0())
         })
         .when(!after.is_empty(), |el| el.child(after.to_owned()))
 }
@@ -434,13 +425,17 @@ fn bar_icon_btn(
         .relative()
         .size(even_px(box_sz))
         .rounded_full()
-        .when(active, |el| el.bg(rgba(0xd8d0ff1a)))
+        .when(active, |el| el.bg(rgba(accent_rgba(0x1a))))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
         .hover(|s| {
-            s.bg(rgba(if active { 0xd8d0ff28 } else { 0xffffff14 }))
+            s.bg(rgba(if active {
+                accent_rgba(0x28)
+            } else {
+                0xffffff14
+            }))
         })
         .child(draw_icon(kind, sz, rgb(color).into()))
         .on_click(on_click)
@@ -467,10 +462,10 @@ pub(super) fn apply_shuffle_badge(btn: Stateful<Div>, mode: ShuffleMode) -> Stat
                     .items_center()
                     .justify_center()
                     .rounded_full()
-                    .bg(rgb(ACCENT))
+                    .bg(rgb(palette().accent))
                     .text_size(px(9.))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(BG_SHELL))
+                    .text_color(rgb(palette().shell))
                     .child("∞"),
             )
         })
@@ -493,19 +488,19 @@ pub(super) fn switch_pill(
         .rounded_full()
         .border_1()
         .border_color(if on {
-            rgba(0xd8d0ffaa)
+            rgba(accent_rgba(0xaa))
         } else {
             rgba(0xffffff22)
         })
-        .bg(rgb(if on { ACCENT } else { 0x262434 }))
+        .bg(rgb(if on { palette().accent } else { palette().active }))
         .flex()
         .items_center()
         .when(on, |el| el.justify_end())
         .cursor_pointer()
         .hover(|s| {
-            s.bg(rgb(if on { ACCENT_HOVER } else { 0x312e42 }))
+            s.bg(rgb(if on { palette().accent_hover } else { palette().outline }))
                 .border_color(if on {
-                    rgba(0xe9e3ffff)
+                    rgb(palette().accent_hover).into()
                 } else {
                     rgba(0xffffff38)
                 })
@@ -514,7 +509,7 @@ pub(super) fn switch_pill(
             div()
                 .size(px(16.))
                 .rounded_full()
-                .bg(rgb(if on { 0x151320 } else { TEXT_MUTED }))
+                .bg(rgb(if on { palette().on_accent } else { palette().muted }))
                 .shadow_xs(),
         )
         .on_click(on_click)
@@ -533,16 +528,26 @@ fn pill_btn(
         .rounded(px(4.))
         .border_1()
         .border_color(if primary {
-            rgb(ACCENT).into()
+            rgb(palette().accent).into()
         } else {
             rgba(0xffffff16)
         })
         .cursor_pointer()
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
-        .bg(rgb(if primary { ACCENT } else { BG_PILL }))
-        .text_color(rgb(if primary { 0x050506 } else { TEXT }))
-        .hover(|s| s.bg(rgb(if primary { ACCENT_HOVER } else { BG_ACTIVE })))
+        .bg(rgb(if primary {
+            palette().accent
+        } else {
+            palette().pill
+        }))
+        .text_color(rgb(if primary { palette().on_accent } else { palette().text }))
+        .hover(|s| {
+            s.bg(rgb(if primary {
+                palette().accent_hover
+            } else {
+                palette().active
+            }))
+        })
         .child(label.into())
         .on_click(on_click)
 }
@@ -608,8 +613,8 @@ impl Desk {
                             .rounded(px(3.))
                             .cursor_pointer()
                             .hover(|el| {
-                                el.text_color(rgb(ACCENT))
-                                    .bg(rgba(0xd8d0ff1a))
+                                el.text_color(rgb(palette().accent))
+                                    .bg(rgba(accent_rgba(0x1a)))
                                     .underline()
                             })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -666,13 +671,17 @@ impl Desk {
             .px(px(10.))
             .rounded(px(9.))
             .border_1()
-            .border_color(rgba(if selected { 0xd8d0ff38 } else { 0x00000000 }))
+            .border_color(rgba(if selected {
+                accent_rgba(0x38)
+            } else {
+                0x00000000
+            }))
             .flex()
             .gap_3()
             .items_center()
             .cursor_pointer()
-            .when(selected, |el| el.bg(rgb(0x232234)))
-            .hover(|s| s.bg(rgb(0x1f1e2e)))
+            .when(selected, |el| el.bg(rgb(palette().active)))
+            .hover(|s| s.bg(rgb(palette().hover)))
             .on_hover(cx.listener(move |s, entered, _, _| {
                 if *entered {
                     s.preload_artist(
@@ -715,16 +724,16 @@ impl Desk {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(if selected { ACCENT } else { TEXT }))
+                            .text_color(rgb(if selected { palette().accent } else { palette().text }))
                             .truncate()
                             .child(name),
                     )
-                    .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child("Artist")),
+                    .child(div().text_xs().text_color(rgb(palette().muted)).child("Artist")),
             )
             .child(draw_icon(
                 Icon::Forward,
                 13.,
-                rgb(if selected { ACCENT } else { TEXT_DIM }).into(),
+                rgb(if selected { palette().accent } else { palette().dim }).into(),
             ))
     }
 
@@ -756,6 +765,7 @@ impl Desk {
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| "Album".into()),
             Page::Recent => "Recently Played".into(),
+            Page::Profile => "Profile".into(),
             Page::Downloads => "Downloads".into(),
             Page::Settings => "Settings".into(),
             Page::Lyrics => "Lyrics".into(),
@@ -792,11 +802,11 @@ impl Desk {
         let height = 41. + (44. - 41.) * open_t;
         let gap = 17. * text_t;
         let icon_color = if active {
-            ACCENT
+            palette().accent
         } else if dimmed {
-            TEXT_DIM
+            palette().dim
         } else {
-            TEXT
+            palette().text
         };
         div()
             .id(id)
@@ -809,8 +819,14 @@ impl Desk {
             .gap(px(gap))
             .flex_shrink_0()
             .cursor_pointer()
-            .when(active, |el| el.bg(rgb(BG_ACTIVE)))
-            .hover(|s| s.bg(rgb(if active { BG_ACTIVE } else { BG_HOVER })))
+            .when(active, |el| el.bg(rgb(palette().active)))
+            .hover(|s| {
+                s.bg(rgb(if active {
+                    palette().active
+                } else {
+                    palette().hover
+                }))
+            })
             .child(draw_icon(icon, 21., rgb(icon_color).into()))
             .when(text_t > 0.01, |el| {
                 el.child(
@@ -834,7 +850,7 @@ impl Desk {
                         .h(px(28.))
                         .px(px(4. * text_t))
                         .rounded_full()
-                        .bg(rgb(BG_ACTIVE))
+                        .bg(rgb(palette().active))
                         .overflow_hidden()
                         .opacity(label_alpha)
                         .flex()
@@ -880,13 +896,9 @@ impl Desk {
             .items_center()
             .gap(px(gap))
             .cursor_pointer()
-            .when(page == self.page, |el| el.bg(rgb(BG_ACTIVE)))
-            .hover(|s| s.bg(rgb(BG_HOVER)))
-            .child(
-                cover
-                    .flex_shrink_0()
-                    .when(dimmed, |el| el.opacity(0.45)),
-            )
+            .when(page == self.page, |el| el.bg(rgb(palette().active)))
+            .hover(|s| s.bg(rgb(palette().hover)))
+            .child(cover.flex_shrink_0().when(dimmed, |el| el.opacity(0.45)))
             .when(text_t > 0.01, |el| {
                 el.child(
                     labeled_tile(title, label)
@@ -914,9 +926,9 @@ impl Desk {
                 .id(id)
                 .size(px(30.))
                 .rounded(px(8.))
-                .bg(rgb(0x14141e))
+                .bg(rgb(palette().elevated))
                 .border_1()
-                .border_color(rgb(if enabled { 0x252436 } else { 0x1b1b26 }))
+                .border_color(rgb(if enabled { palette().outline } else { palette().border }))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
@@ -925,7 +937,7 @@ impl Desk {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .when(enabled, |el| {
                     el.cursor_pointer()
-                        .hover(|s| s.bg(rgb(BG_HOVER)).border_color(rgb(0x36344d)))
+                        .hover(|s| s.bg(rgb(palette().hover)).border_color(rgb(palette().outline)))
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.travel(back);
                             cx.notify();
@@ -934,7 +946,7 @@ impl Desk {
                 .child(draw_icon(
                     icon,
                     14.,
-                    rgb(if enabled { TEXT } else { 0x4b495c }).into(),
+                    rgb(if enabled { palette().text } else { palette().dim }).into(),
                 ))
         };
 
@@ -950,7 +962,7 @@ impl Desk {
             .gap(px(if compact { 8. } else { 10. }))
             .cursor_pointer()
             .occlude()
-            .hover(|s| s.bg(rgb(0x181724)))
+            .hover(|s| s.bg(rgb(palette().hover)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|s, _, _, cx| {
                 s.navigate(Page::Home);
@@ -961,9 +973,9 @@ impl Desk {
                     .w(px(if compact { 42. } else { 46. }))
                     .h(px(if compact { 30. } else { 32. }))
                     .rounded(px(9.))
-                    .bg(rgb(0x191629))
+                    .bg(rgb(palette().active))
                     .border_1()
-                    .border_color(rgb(0x322d4c))
+                    .border_color(rgba(accent_rgba(0x22)))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -972,7 +984,7 @@ impl Desk {
                             .path("logo.svg")
                             .w(px(if compact { 30. } else { 33. }))
                             .h(px(if compact { 19. } else { 21. }))
-                            .text_color(rgb(ACCENT))
+                            .text_color(rgb(palette().accent))
                             .flex_shrink_0(),
                     ),
             )
@@ -980,7 +992,7 @@ impl Desk {
                 div()
                     .text_size(px(15.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(TEXT))
+                    .text_color(rgb(palette().text))
                     .child("Sona"),
             );
 
@@ -1017,9 +1029,9 @@ impl Desk {
             .h(px(38.))
             .px(px(14.))
             .rounded_full()
-            .bg(rgb(if search_focused { 0x191826 } else { 0x14141f }))
+            .bg(rgb(if search_focused { palette().hover } else { palette().elevated }))
             .border_1()
-            .border_color(rgb(if search_focused { 0x8e80bd } else { 0x282738 }))
+            .border_color(rgb(if search_focused { palette().home_line } else { palette().border }))
             .overflow_hidden()
             .flex()
             .items_center()
@@ -1028,10 +1040,10 @@ impl Desk {
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .hover(|s| {
-                s.bg(rgb(0x191926)).border_color(rgb(if search_focused {
-                    0x8e80bd
+                s.bg(rgb(palette().hover)).border_color(rgb(if search_focused {
+                    palette().home_line
                 } else {
-                    0x37354b
+                    palette().outline
                 }))
             })
             .on_click(cx.listener(|s, _, window, cx| {
@@ -1041,7 +1053,12 @@ impl Desk {
             .child(draw_icon(
                 Icon::Search,
                 16.,
-                rgb(if search_focused { ACCENT } else { TEXT_MUTED }).into(),
+                rgb(if search_focused {
+                    palette().accent
+                } else {
+                    palette().muted
+                })
+                .into(),
             ))
             .child(
                 div()
@@ -1055,7 +1072,7 @@ impl Desk {
                     )),
             )
             .when_some(spinner_angle, |el, angle| {
-                el.child(search_spinner(15., angle, rgb(ACCENT).into()))
+                el.child(search_spinner(15., angle, rgb(palette().accent).into()))
             })
             .when(self.search_input.value.is_empty() && !compact, |el| {
                 el.child(
@@ -1063,11 +1080,11 @@ impl Desk {
                         .rounded(px(6.))
                         .px(px(7.))
                         .py(px(2.))
-                        .bg(rgb(0x1f1e2e))
+                        .bg(rgb(palette().hover))
                         .border_1()
-                        .border_color(rgb(0x312f44))
+                        .border_color(rgb(palette().outline))
                         .text_size(px(11.))
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(palette().muted))
                         .child("Ctrl K"),
                 )
             })
@@ -1076,7 +1093,7 @@ impl Desk {
                     "clear-search",
                     Icon::Close,
                     13.,
-                    TEXT_MUTED,
+                    palette().muted,
                     cx.listener(|s, _, window, cx| {
                         cx.stop_propagation();
                         s.open_search(window);
@@ -1117,9 +1134,9 @@ impl Desk {
                 .justify_center()
                 .cursor_pointer()
                 .occlude()
-                .hover(|s| s.bg(rgb(BG_HOVER)))
+                .hover(|s| s.bg(rgb(palette().hover)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(draw_icon(Icon::Bell, 18., rgb(TEXT_MUTED).into()))
+                .child(draw_icon(Icon::Bell, 18., rgb(palette().muted).into()))
                 .on_click(cx.listener(move |s, _, _, cx| {
                     s.close_search();
                     s.notifications_unread = false;
@@ -1143,24 +1160,25 @@ impl Desk {
                     s.bg(rgb(if area == WindowControlArea::Close {
                         0x9e2a3f
                     } else {
-                        BG_HOVER
+                        palette().hover
                     }))
                 })
-                .child(draw_icon(kind, 15., rgb(TEXT_MUTED).into()))
+                .child(draw_icon(kind, 15., rgb(palette().muted).into()))
                 .on_click(move |_, window, _| window_button_action(window, area))
         };
 
+        let profile = self.profile_button(cx);
         div()
             .id("topbar")
             .h(px(60.))
             .pl(px(if compact { 12. } else { 18. }))
             .flex_shrink_0()
             .border_b_1()
-            .border_color(rgb(0x21202e))
+            .border_color(rgb(palette().border))
             .bg(linear_gradient(
                 180.,
-                linear_color_stop(rgb(0x13131e), 0.),
-                linear_color_stop(rgb(BG_SHELL), 1.),
+                linear_color_stop(rgb(palette().chrome), 0.),
+                linear_color_stop(rgb(palette().shell), 1.),
             ))
             .window_control_area(WindowControlArea::Drag)
             .flex()
@@ -1187,7 +1205,7 @@ impl Desk {
                                         .right(px(7.))
                                         .size(px(6.))
                                         .rounded_full()
-                                        .bg(rgb(ACCENT)),
+                                        .bg(rgb(palette().accent)),
                                 )
                             }),
                     )
@@ -1197,9 +1215,9 @@ impl Desk {
                             Icon::Settings,
                             18.,
                             if self.page == Page::Settings {
-                                ACCENT
+                                palette().accent
                             } else {
-                                TEXT_MUTED
+                                palette().muted
                             },
                             cx.listener(|s, _, _, cx| {
                                 s.settings_section = SettingsSection::Audio;
@@ -1209,12 +1227,13 @@ impl Desk {
                         )
                         .occlude(),
                     )
+                    .child(div().ml(px(4.)).flex_shrink_0().child(profile))
                     .child(
                         div()
                             .w(px(1.))
                             .h(px(18.))
                             .mx(px(if compact { 4. } else { 8. }))
-                            .bg(rgb(0x262535)),
+                            .bg(rgb(palette().active)),
                     )
                     .child(window_button(
                         "window-minimize",
@@ -1353,7 +1372,7 @@ impl Desk {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(palette().text))
                             .child(kicker),
                     )
                     .child(
@@ -1361,7 +1380,7 @@ impl Desk {
                             .text_size(px(if compact { 28. } else { 42. }))
                             .line_height(px(if compact { 34. } else { 48. }))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(palette().text))
                             .truncate()
                             .child(title),
                     )
@@ -1369,7 +1388,7 @@ impl Desk {
                         div()
                             .w_full()
                             .text_sm()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette().muted))
                             .truncate()
                             .child(subtitle),
                     ),
@@ -1379,13 +1398,17 @@ impl Desk {
             .id("hero-play")
             .size(even_px(52.))
             .rounded_full()
-            .bg(rgb(if count > 0 { ACCENT } else { 0x2e2e2e }))
+            .bg(rgb(if count > 0 {
+                palette().accent
+            } else {
+                0x2e2e2e
+            }))
             .flex()
             .items_center()
             .justify_center()
             .when(count > 0, |el| {
                 el.cursor_pointer()
-                    .hover(|s| s.bg(rgb(ACCENT_HOVER)))
+                    .hover(|s| s.bg(rgb(palette().accent_hover)))
                     .when(!is_this_loaded, |el| {
                         el.on_hover(cx.listener(|s, hovered: &bool, _, _| {
                             if *hovered {
@@ -1431,9 +1454,9 @@ impl Desk {
                     Icon::Shuffle,
                     21.,
                     if self.shuffle.is_active() {
-                        ACCENT
+                        palette().accent
                     } else {
-                        TEXT_MUTED
+                        palette().muted
                     },
                     cx.listener(|s, _, _, cx| {
                         s.toggle_shuffle();
@@ -1448,7 +1471,7 @@ impl Desk {
                 "hero-fav",
                 Icon::Heart(is_fav),
                 24.,
-                if is_fav { ACCENT } else { TEXT_MUTED },
+                if is_fav { palette().accent } else { palette().muted },
                 cx.listener(|s, _, _, cx| {
                     s.favorite();
                     cx.notify();
@@ -1462,7 +1485,7 @@ impl Desk {
                     "pl-rename",
                     Icon::Edit,
                     18.,
-                    TEXT_MUTED,
+                    palette().muted,
                     cx.listener(move |s, _, _, cx| {
                         s.name_dialog(Some(id), None);
                         cx.notify();
@@ -1472,7 +1495,7 @@ impl Desk {
                     "pl-delete",
                     Icon::Trash,
                     18.,
-                    TEXT_MUTED,
+                    palette().muted,
                     cx.listener(move |s, _, _, cx| {
                         s.dialog = Some(Dialog::Delete(id));
                         cx.notify();
@@ -1487,11 +1510,11 @@ impl Desk {
                 .pt_4()
                 .rounded(px(13.))
                 .border_1()
-                .border_color(rgb(BORDER_PANEL))
+                .border_color(rgb(palette().border))
                 .bg(linear_gradient(
                     125.,
-                    linear_color_stop(rgb(0x242034), 0.),
-                    linear_color_stop(rgb(BG_ELEVATED), 1.),
+                    linear_color_stop(rgb(palette().home_glow), 0.),
+                    linear_color_stop(rgb(palette().elevated), 1.),
                 ))
                 .flex()
                 .flex_col()
@@ -1596,11 +1619,16 @@ impl Desk {
                         .items_center()
                         .justify_center()
                         .child(if is_playing {
-                            draw_icon(Icon::Pause, 13., rgb(ACCENT).into()).into_any_element()
+                            draw_icon(Icon::Pause, 13., rgb(palette().accent).into())
+                                .into_any_element()
                         } else {
                             div()
                                 .text_sm()
-                                .text_color(rgb(if is_current { ACCENT } else { TEXT_MUTED }))
+                                .text_color(rgb(if is_current {
+                                    palette().accent
+                                } else {
+                                    palette().muted
+                                }))
                                 .child(format!("{}", i + 1))
                                 .into_any_element()
                         }),
@@ -1621,7 +1649,7 @@ impl Desk {
                             .w_full()
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(if is_current { ACCENT } else { TEXT }))
+                            .text_color(rgb(if is_current { palette().accent } else { palette().text }))
                             .truncate()
                             .child(track.title.clone()),
                     )
@@ -1629,7 +1657,7 @@ impl Desk {
                         div()
                             .w_full()
                             .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette().muted))
                             .child(Self::artist_links("row-artists", &track.credits_cow(), cx)),
                     ),
             )
@@ -1651,7 +1679,7 @@ impl Desk {
                             .text_right()
                             .pr_3()
                             .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette().muted))
                             .truncate()
                             .child(plays),
                     )
@@ -1662,12 +1690,12 @@ impl Desk {
                         .id("row-album")
                         .flex_shrink_0()
                         .text_xs()
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(palette().muted))
                         .truncate()
                         .child(track.album.clone())
                         .when_some(album_release, |el, release| {
                             el.cursor_pointer()
-                                .hover(|style| style.text_color(rgb(ACCENT)).underline())
+                                .hover(|style| style.text_color(rgb(palette().accent)).underline())
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     cx.stop_propagation();
@@ -1687,7 +1715,7 @@ impl Desk {
             .flex()
             .items_center()
             .gap_2()
-            .hover(|s| s.bg(rgb(BG_HOVER)))
+            .hover(|s| s.bg(rgb(palette().hover)))
             .when(self.page == Page::Queue, |el| {
                 let drag = QueueDrag {
                     index: i,
@@ -1695,7 +1723,7 @@ impl Desk {
                     title: track.title.clone(),
                 };
                 let target_id = drag.id.clone();
-                el.drag_over(|style, _: &QueueDrag, _, _| style.bg(rgb(BG_ACTIVE)))
+                el.drag_over(|style, _: &QueueDrag, _, _| style.bg(rgb(palette().active)))
                     .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
                     .on_drop(cx.listener(move |s, drag: &QueueDrag, _, cx| {
                         s.move_queue_track(drag.index, &drag.id, i, &target_id);
@@ -1721,7 +1749,7 @@ impl Desk {
                         ("row-like", i),
                         Icon::Heart(liked),
                         16.,
-                        if liked { ACCENT } else { TEXT_MUTED },
+                        if liked { palette().accent } else { palette().muted },
                         cx.listener(move |s, _, _, cx| {
                             s.like((*t_like).clone());
                             cx.notify();
@@ -1731,7 +1759,7 @@ impl Desk {
                         ("row-add", i),
                         Icon::Plus,
                         15.,
-                        TEXT_MUTED,
+                        palette().muted,
                         cx.listener(move |s, _, _, cx| {
                             s.dialog = Some(Dialog::AddTo((*t_add).clone()));
                             cx.notify();
@@ -1742,14 +1770,14 @@ impl Desk {
                             .w(px(44.))
                             .text_right()
                             .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette().muted))
                             .child(dur),
                     )
                     .child(icon_btn(
                         ("row-more", i),
                         Icon::Dots,
                         15.,
-                        TEXT_MUTED,
+                        palette().muted,
                         cx.listener(move |s, _, window, cx| {
                             s.dialog = Some(Dialog::Track(
                                 (*t_more).clone(),
@@ -1775,7 +1803,7 @@ impl Desk {
             .items_center()
             .gap_2()
             .text_xs()
-            .text_color(rgb(TEXT_MUTED))
+            .text_color(rgb(palette().muted))
             .child(div().w(px(28.)).text_center().child("#"))
             .child(div().flex_1().min_w_0().child("Title"))
             .when(!compact, |el| {
@@ -1789,7 +1817,7 @@ impl Desk {
                     .items_center()
                     .justify_end()
                     .pr(px(33.))
-                    .child(draw_icon(Icon::Clock, 14., rgb(TEXT_MUTED).into())),
+                    .child(draw_icon(Icon::Clock, 14., rgb(palette().muted).into())),
             )
             .into_any_element()
     }
@@ -1880,11 +1908,11 @@ impl Desk {
             .opacity(alpha)
             .rounded(px(14.))
             .border_1()
-            .border_color(rgb(0x2e2c40))
+            .border_color(rgb(palette().outline))
             .bg(linear_gradient(
                 180.,
-                linear_color_stop(rgb(0x181825), 0.),
-                linear_color_stop(rgb(0x12121b), 1.),
+                linear_color_stop(rgb(palette().elevated), 0.),
+                linear_color_stop(rgb(palette().chrome), 1.),
             ))
             .shadow_2xl()
             .overflow_hidden()
@@ -1929,7 +1957,7 @@ impl Desk {
                 .pb(px(3.))
                 .text_size(text_px(10.5))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(TEXT_DIM))
+                .text_color(rgb(palette().dim))
                 .child(title)
         };
 
@@ -1993,15 +2021,15 @@ impl Desk {
                         .rounded(px(9.))
                         .border_1()
                         .border_color(rgba(if selected {
-                            0xd8d0ff38
+                            accent_rgba(0x38)
                         } else if is_current {
-                            0xd8d0ff18
+                            accent_rgba(0x18)
                         } else {
                             0x00000000
                         }))
-                        .when(selected, |el| el.bg(rgb(0x232234)))
-                        .when(!selected && is_current, |el| el.bg(rgba(0xd8d0ff0c)))
-                        .hover(|s| s.bg(rgb(0x1f1e2e)))
+                        .when(selected, |el| el.bg(rgb(palette().active)))
+                        .when(!selected && is_current, |el| el.bg(rgba(accent_rgba(0x0c))))
+                        .hover(|s| s.bg(rgb(palette().hover)))
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Right,
@@ -2040,14 +2068,14 @@ impl Desk {
                                         .text_sm()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(if is_current || selected {
-                                            ACCENT
+                                            palette().accent
                                         } else {
-                                            TEXT
+                                            palette().text
                                         }))
                                         .truncate()
                                         .child(title),
                                 )
-                                .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(
+                                .child(div().text_xs().text_color(rgb(palette().muted)).child(
                                     artist_links,
                                 )),
                         )
@@ -2055,7 +2083,7 @@ impl Desk {
                             el.child(
                                 div()
                                     .text_size(text_px(11.5))
-                                    .text_color(rgb(TEXT_DIM))
+                                    .text_color(rgb(palette().dim))
                                     .flex_shrink_0()
                                     .child(dur),
                             )
@@ -2069,7 +2097,7 @@ impl Desk {
                                 .items_center()
                                 .justify_center()
                                 .bg(rgba(if selected || is_playing {
-                                    0xd8d0ff24
+                                    accent_rgba(0x24)
                                 } else {
                                     0xffffff12
                                 }))
@@ -2077,16 +2105,12 @@ impl Desk {
                                     el.opacity(0.).group_hover(row_group, |s| s.opacity(1.))
                                 })
                                 .child(draw_icon(
-                                    if is_playing {
-                                        Icon::Pause
-                                    } else {
-                                        Icon::Play
-                                    },
+                                    if is_playing { Icon::Pause } else { Icon::Play },
                                     11.,
                                     rgb(if selected || is_current {
-                                        ACCENT
+                                        palette().accent
                                     } else {
-                                        TEXT
+                                        palette().text
                                     })
                                     .into(),
                                 )),
@@ -2119,21 +2143,22 @@ impl Desk {
                             .gap(px(7.))
                             .child(match spinner_angle {
                                 Some(angle) => {
-                                    search_spinner(13., angle, rgb(ACCENT).into()).into_any_element()
+                                    search_spinner(13., angle, rgb(palette().accent).into())
+                                        .into_any_element()
                                 }
                                 None => div()
                                     .size(px(6.))
                                     .rounded_full()
-                                    .bg(rgb(0x524d6b))
+                                    .bg(rgb(palette().outline))
                                     .into_any_element(),
                             })
                             .child(
                                 div()
                                     .text_size(text_px(12.))
                                     .text_color(rgb(if self.search_pending {
-                                        ACCENT
+                                        palette().accent
                                     } else {
-                                        TEXT_MUTED
+                                        palette().muted
                                     }))
                                     .child(header_status),
                             ),
@@ -2144,23 +2169,26 @@ impl Desk {
                             .px(px(10.))
                             .py(px(4.))
                             .rounded_full()
-                            .bg(rgba(0xd8d0ff16))
+                            .bg(rgba(accent_rgba(0x16)))
                             .border_1()
-                            .border_color(rgba(0xd8d0ff2b))
+                            .border_color(rgba(accent_rgba(0x2b)))
                             .flex()
                             .items_center()
                             .gap(px(4.))
                             .text_size(text_px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(ACCENT))
-                            .hover(|s| s.bg(rgba(0xd8d0ff28)).border_color(rgba(0xd8d0ff44)))
+                            .text_color(rgb(palette().accent))
+                            .hover(|s| {
+                                s.bg(rgba(accent_rgba(0x28)))
+                                    .border_color(rgba(accent_rgba(0x44)))
+                            })
                             .cursor_pointer()
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.submit(cx);
                                 cx.notify();
                             }))
                             .child("See all")
-                            .child(draw_icon(Icon::Forward, 11., rgb(ACCENT).into())),
+                            .child(draw_icon(Icon::Forward, 11., rgb(palette().accent).into())),
                     ),
             )
             .child(results)
@@ -2171,12 +2199,12 @@ impl Desk {
                         .py(px(7.))
                         .border_t_1()
                         .border_color(rgba(0xffffff0c))
-                        .bg(rgba(0x0b0b1255))
+                        .bg(rgba((palette().panel << 8) | 0x55))
                         .flex()
                         .items_center()
                         .justify_between()
                         .text_size(text_px(11.))
-                        .text_color(rgb(TEXT_DIM))
+                        .text_color(rgb(palette().dim))
                         .child("↑↓ Navigate  ·  ↵ Play  ·  Right-click Options")
                         .child("Esc Close"),
                 )
@@ -2196,9 +2224,9 @@ impl Desk {
             let artist = self.found_artists[index].clone();
             artist_cards.push(
                 self.search_artist_row(&artist, false, window, cx)
-                    .bg(rgb(BG_ELEVATED))
+                    .bg(rgb(palette().elevated))
                     .border_1()
-                    .border_color(rgb(BORDER_PANEL))
+                    .border_color(rgb(palette().border))
                     .into_any_element(),
             );
         }
@@ -2240,11 +2268,11 @@ impl Desk {
             .p_3()
             .rounded(px(9.))
             .border_1()
-            .border_color(rgba(0xb7c3ff25))
+            .border_color(rgba(accent_rgba(0x25)))
             .bg(linear_gradient(
                 112.,
-                linear_color_stop(rgb(0x242039), 0.),
-                linear_color_stop(rgb(BG_ELEVATED), 1.),
+                linear_color_stop(rgb(palette().home_glow), 0.),
+                linear_color_stop(rgb(palette().elevated), 1.),
             ))
             .flex()
             .items_center()
@@ -2284,14 +2312,14 @@ impl Desk {
                                     .truncate()
                                     .child(first.title.clone()),
                             )
-                            .child(div().text_sm().text_color(rgb(TEXT_MUTED)).child(
+                            .child(div().text_sm().text_color(rgb(palette().muted)).child(
                                 Self::artist_links("search-best-artists", &first.credits_cow(), cx),
                             ))
                             .when(!first.album.is_empty(), |el| {
                                 el.child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(TEXT_MUTED))
+                                        .text_color(rgb(palette().muted))
                                         .truncate()
                                         .child(first.album.clone()),
                                 )
@@ -2304,8 +2332,8 @@ impl Desk {
                     .size(even_px(if compact { 35. } else { 42. }))
                     .flex_shrink_0()
                     .rounded_full()
-                    .bg(rgb(SEARCH_ACCENT))
-                    .hover(|s| s.bg(rgb(0xd8ddff)))
+                    .bg(rgb(palette().accent))
+                    .hover(|s| s.bg(rgb(palette().accent_hover)))
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -2329,14 +2357,14 @@ impl Desk {
                     .child(draw_icon(
                         if is_playing { Icon::Pause } else { Icon::Play },
                         17.,
-                        rgb(0x191d30).into(),
+                        rgb(palette().panel).into(),
                     )),
             )
             .child(icon_btn(
                 "search-best-more",
                 Icon::Dots,
                 16.,
-                TEXT_MUTED,
+                palette().muted,
                 cx.listener(move |s, _, window, cx| {
                     if s.page == Page::Search
                         && s.found
@@ -2374,7 +2402,7 @@ impl Desk {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette().muted))
                             .child(self.notice.clone()),
                     ),
             )
@@ -2416,17 +2444,16 @@ impl Desk {
                     div()
                         .size(even_px(30.))
                         .rounded(px(8.))
-                        .bg(rgb(0x1f1d2e))
+                        .bg(rgb(palette().hover))
                         .border_1()
-                        .border_color(rgba(0xd8d0ff22))
+                        .border_color(rgba(accent_rgba(0x22)))
                         .flex()
                         .items_center()
                         .justify_center()
                         .child(match spinner_angle {
-                            Some(angle) => {
-                                search_spinner(15., angle, rgb(ACCENT).into()).into_any_element()
-                            }
-                            None => draw_icon(Icon::Search, 14., rgb(TEXT_MUTED).into())
+                            Some(angle) => search_spinner(15., angle, rgb(palette().accent).into())
+                                .into_any_element(),
+                            None => draw_icon(Icon::Search, 14., rgb(palette().muted).into())
                                 .into_any_element(),
                         }),
                 )
@@ -2434,9 +2461,9 @@ impl Desk {
                     div()
                         .text_sm()
                         .text_color(rgb(if self.search_pending {
-                            ACCENT
+                            palette().accent
                         } else {
-                            TEXT_MUTED
+                            palette().muted
                         }))
                         .child(if self.search_pending || self.search_failed {
                             self.notice.clone()
@@ -2513,7 +2540,7 @@ impl Desk {
                         div()
                             .size(even_px(if dropdown { 30. } else { 34. }))
                             .rounded(px(8.))
-                            .bg(rgb(if has_history { 0x1d1c2b } else { 0x191826 }))
+                            .bg(rgb(if has_history { palette().active } else { palette().hover }))
                             .border_1()
                             .border_color(rgba(0xffffff0e))
                             .flex_shrink_0()
@@ -2527,7 +2554,7 @@ impl Desk {
                                     Icon::Note
                                 },
                                 13.,
-                                rgb(if has_history { TEXT_MUTED } else { TEXT_DIM }).into(),
+                                rgb(if has_history { palette().muted } else { palette().dim }).into(),
                             ))
                             .into_any_element(),
                         entry.query.clone(),
@@ -2564,7 +2591,7 @@ impl Desk {
                     .items_center()
                     .gap(px(10.))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x1f1e2e)).border_color(rgba(0xd8d0ff18)))
+                    .hover(|s| s.bg(rgb(palette().hover)).border_color(rgba(accent_rgba(0x18))))
                     .on_click(cx.listener(move |s, _, window, cx| {
                         let clicked = click_entry.clone();
                         s.record_search_entry(clicked.clone());
@@ -2606,7 +2633,7 @@ impl Desk {
                                     } else {
                                         FontWeight::NORMAL
                                     })
-                                    .text_color(rgb(TEXT))
+                                    .text_color(rgb(palette().text))
                                     .truncate()
                                     .child(primary),
                             )
@@ -2614,7 +2641,7 @@ impl Desk {
                                 el.child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(TEXT_DIM))
+                                        .text_color(rgb(palette().dim))
                                         .truncate()
                                         .child(sub),
                                 )
@@ -2624,7 +2651,7 @@ impl Desk {
                         el.child(
                             div()
                                 .text_size(text_px(11.5))
-                                .text_color(rgb(TEXT_DIM))
+                                .text_color(rgb(palette().dim))
                                 .flex_shrink_0()
                                 .child(dur),
                         )
@@ -2655,10 +2682,10 @@ impl Desk {
                                     s.remove_search_history(i);
                                     cx.notify();
                                 }))
-                                .child(draw_icon(Icon::Close, 11., rgb(TEXT_MUTED).into())),
+                                .child(draw_icon(Icon::Close, 11., rgb(palette().muted).into())),
                         )
                     })
-                    .child(draw_icon(Icon::Forward, 12., rgb(TEXT_DIM).into())),
+                    .child(draw_icon(Icon::Forward, 12., rgb(palette().dim).into())),
             );
         }
 
@@ -2671,7 +2698,7 @@ impl Desk {
                 div()
                     .text_size(text_px(if dropdown { 11. } else { 12. }))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(TEXT_DIM))
+                    .text_color(rgb(palette().dim))
                     .child(if has_history {
                         "RECENT SEARCHES"
                     } else {
@@ -2690,9 +2717,9 @@ impl Desk {
                         .py(px(3.))
                         .rounded_full()
                         .text_size(text_px(11.5))
-                        .text_color(rgb(TEXT_DIM))
+                        .text_color(rgb(palette().dim))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgba(0xffffff0e)).text_color(rgb(ACCENT)))
+                        .hover(|s| s.bg(rgba(0xffffff0e)).text_color(rgb(palette().accent)))
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.clear_search_history();
                             cx.notify();
@@ -2729,13 +2756,13 @@ impl Desk {
                         div()
                             .text_size(px(20.))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(palette().text))
                             .child("Find a song, artist, or album"),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette().muted))
                             .child(if has_history {
                                 "Pick up where you left off or type in the search bar above."
                             } else {
@@ -2770,7 +2797,7 @@ impl Desk {
                         .text_size(px(32.))
                         .line_height(px(40.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT_HEADING))
+                        .text_color(rgb(palette().heading))
                         .child("Queue"),
                 )
                 .when(self.size_of(Page::Queue) > 0, |el| {
@@ -2822,7 +2849,7 @@ impl Desk {
                         .pb_2()
                         .text_sm()
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(palette().muted))
                         .child("Now playing"),
                 )
                 .child(
@@ -2832,7 +2859,7 @@ impl Desk {
                         .mb_4()
                         .p_2()
                         .rounded_md()
-                        .bg(rgb(BG_ELEVATED))
+                        .bg(rgb(palette().elevated))
                         .flex()
                         .items_center()
                         .gap_3()
@@ -2859,11 +2886,11 @@ impl Desk {
                                     div()
                                         .text_sm()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(ACCENT))
+                                        .text_color(rgb(palette().accent))
                                         .truncate()
                                         .child(current.title),
                                 )
-                                .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(
+                                .child(div().text_xs().text_color(rgb(palette().muted)).child(
                                     current_artists,
                                 )),
                         ),
@@ -2878,7 +2905,7 @@ impl Desk {
                     .pb_2()
                     .text_sm()
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(palette().muted))
                     .child("Next in queue"),
             );
             body = body.child(self.render_collection_rows(0..q_len, compact, window, cx));
@@ -2899,9 +2926,9 @@ impl Desk {
                     .text_sm()
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(if self.shuffle == ShuffleMode::Endless {
-                        ACCENT
+                        palette().accent
                     } else {
-                        TEXT_MUTED
+                        palette().muted
                     }))
                     .child(upcoming_label),
             );
@@ -2916,7 +2943,7 @@ impl Desk {
                     .px_6()
                     .py_8()
                     .text_sm()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(palette().muted))
                     .child("Nothing queued yet. Play a playlist or add songs from Search."),
             );
         }
@@ -2938,6 +2965,7 @@ impl Desk {
         let mut content = div().flex().flex_col().pb_6().pt(px(30.));
         let content = match self.page {
             Page::Home => self.render_home(compact, side_width, window, cx),
+            Page::Profile => self.render_listener(compact, side_width, window, cx).into_any_element(),
             Page::Browse
             | Page::Radio
             | Page::Playlists
@@ -2990,9 +3018,9 @@ impl Desk {
                             .p_6()
                             .rounded(px(11.))
                             .border_1()
-                            .border_color(rgb(BORDER_PANEL))
-                            .bg(rgb(BG_ELEVATED))
-                            .text_color(rgb(TEXT_MUTED))
+                            .border_color(rgb(palette().border))
+                            .bg(rgb(palette().elevated))
+                            .text_color(rgb(palette().muted))
                             .child(empty_msg),
                     );
                 } else {
@@ -3029,7 +3057,7 @@ impl Desk {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .bg(rgb(BG_PANEL))
+            .bg(rgb(palette().panel))
             .overflow_y_scroll()
             .child(wrapper.child(content))
             .into_any_element()
@@ -3088,7 +3116,7 @@ impl Desk {
             .text_size(px(32.))
             .line_height(px(40.))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(TEXT_HEADING))
+            .text_color(rgb(palette().heading))
             .child(title.into())
     }
     fn device_seek_width(&self, window: &Window) -> f32 {
@@ -3123,7 +3151,7 @@ impl Desk {
             .shadow_md()
             .when(self.state.track.is_some(), |el| {
                 el.cursor_pointer()
-                    .hover(|s| s.opacity(0.88).border_color(rgba(0xd8d0ff55)))
+                    .hover(|s| s.opacity(0.88).border_color(rgba(accent_rgba(0x55))))
                     .tooltip(|_, cx| {
                         cx.new(|_| settings::SidebarTooltip("Lyrics theater".into()))
                             .into()
@@ -3172,7 +3200,7 @@ impl Desk {
                             .text_size(text_px(14.5))
                             .line_height(text_px(20.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(palette().text))
                             .truncate()
                             .child(title),
                     )
@@ -3181,7 +3209,7 @@ impl Desk {
                             .w_full()
                             .text_size(text_px(12.5))
                             .line_height(text_px(17.))
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette().muted))
                             .child(
                                 match track
                                     .as_ref()
@@ -3212,7 +3240,7 @@ impl Desk {
                                 Icon::Heart(liked),
                                 17.,
                                 30.,
-                                if liked { ACCENT } else { TEXT_MUTED },
+                                if liked { palette().accent } else { palette().muted },
                                 liked,
                                 cx.listener(move |s, _, _, cx| {
                                     s.like(t.clone());
@@ -3239,7 +3267,7 @@ impl Desk {
                                 Icon::Plus,
                                 17.,
                                 30.,
-                                TEXT_MUTED,
+                                palette().muted,
                                 false,
                                 cx.listener(move |s, _, _, cx| {
                                     s.dialog = Some(Dialog::AddTo(t_add.clone()));
@@ -3328,9 +3356,9 @@ impl Desk {
                     17.,
                     32.,
                     if self.shuffle.is_active() {
-                        ACCENT
+                        palette().accent
                     } else {
-                        TEXT_MUTED
+                        palette().muted
                     },
                     self.shuffle.is_active(),
                     cx.listener(|s, _, _, cx| {
@@ -3346,7 +3374,7 @@ impl Desk {
                     Icon::Prev,
                     18.,
                     32.,
-                    TEXT,
+                    palette().text,
                     false,
                     cx.listener(|s, _, _, cx| {
                         s.previous();
@@ -3366,15 +3394,15 @@ impl Desk {
                     .rounded_full()
                     .bg(linear_gradient(
                         135.,
-                        linear_color_stop(rgb(0xe8e1ff), 0.),
-                        linear_color_stop(rgb(0xcac0f7), 1.),
+                        linear_color_stop(rgb(palette().accent_hover), 0.),
+                        linear_color_stop(rgb(palette().accent), 1.),
                     ))
                     .shadow_md()
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(ACCENT_HOVER)))
+                    .hover(|s| s.bg(rgb(palette().accent_hover)))
                     .child(draw_icon(
                         if self.state.playing {
                             Icon::Pause
@@ -3382,7 +3410,7 @@ impl Desk {
                             Icon::Play
                         },
                         18.,
-                        rgb(0x111018).into(),
+                        rgb(palette().shell).into(),
                     ))
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.toggle();
@@ -3395,7 +3423,7 @@ impl Desk {
                     Icon::Next,
                     18.,
                     32.,
-                    TEXT,
+                    palette().text,
                     false,
                     cx.listener(|s, _, _, cx| {
                         s.next(false);
@@ -3414,9 +3442,9 @@ impl Desk {
                     17.,
                     32.,
                     if self.repeat != crate::library::Repeat::Off {
-                        ACCENT
+                        palette().accent
                     } else {
-                        TEXT_MUTED
+                        palette().muted
                     },
                     self.repeat != crate::library::Repeat::Off,
                     cx.listener(|s, _, _, cx| {
@@ -3435,10 +3463,10 @@ impl Desk {
                             .items_center()
                             .justify_center()
                             .rounded_full()
-                            .bg(rgb(ACCENT))
+                            .bg(rgb(palette().accent))
                             .text_size(px(8.))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(BG_SHELL))
+                            .text_color(rgb(palette().shell))
                             .child("1"),
                     )
                 })
@@ -3517,7 +3545,11 @@ impl Desk {
                                     window.paint_quad(gpui::quad(
                                         fill_bounds,
                                         gpui::Corners::all(track_r),
-                                        rgb(if hovered { ACCENT_HOVER } else { ACCENT }),
+                                        rgb(if hovered {
+                                            palette().accent_hover
+                                        } else {
+                                            palette().accent
+                                        }),
                                         gpui::Edges::all(gpui::px(0.)),
                                         gpui::transparent_black(),
                                         gpui::BorderStyle::default(),
@@ -3533,7 +3565,7 @@ impl Desk {
                                             gpui::size(thumb_sz, thumb_sz),
                                         ),
                                         gpui::Corners::all(thumb_sz * 0.5),
-                                        rgb(TEXT),
+                                        rgb(palette().text),
                                         gpui::Edges::all(gpui::px(1.)),
                                         rgba(0x00000038),
                                         gpui::BorderStyle::default(),
@@ -3552,7 +3584,7 @@ impl Desk {
                 .flex_shrink_0()
                 .text_size(text_px(11.5))
                 .line_height(text_px(16.))
-                .text_color(rgb(TEXT_DIM))
+                .text_color(rgb(palette().dim))
         };
         let end_time = if self.show_remaining && duration > 0. {
             format!("-{}", timestamp((duration - shown_pos).max(0.)))
@@ -3580,7 +3612,7 @@ impl Desk {
                         time_label()
                             .id("bar-duration-toggle")
                             .cursor_pointer()
-                            .hover(|s| s.text_color(rgb(TEXT)))
+                            .hover(|s| s.text_color(rgb(palette().text)))
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.show_remaining = !s.show_remaining;
                                 cx.notify();
@@ -3634,8 +3666,8 @@ impl Desk {
                                     .h_full()
                                     .w(relative(vol_ratio))
                                     .rounded_full()
-                                    .bg(rgb(ACCENT))
-                                    .group_hover("vol", |s| s.bg(rgb(ACCENT_HOVER)))
+                                    .bg(rgb(palette().accent))
+                                    .group_hover("vol", |s| s.bg(rgb(palette().accent_hover)))
                                     .child(
                                         div()
                                             .absolute()
@@ -3643,7 +3675,7 @@ impl Desk {
                                             .top(px(-2.5))
                                             .size(px(10.))
                                             .rounded_full()
-                                            .bg(rgb(TEXT))
+                                            .bg(rgb(palette().text))
                                             .border_1()
                                             .border_color(rgba(0x00000030))
                                             .shadow_sm()
@@ -3670,9 +3702,9 @@ impl Desk {
                     17.,
                     32.,
                     if self.page == Page::Lyrics {
-                        ACCENT
+                        palette().accent
                     } else {
-                        TEXT_MUTED
+                        palette().muted
                     },
                     self.page == Page::Lyrics,
                     cx.listener(|s, _, _, cx| {
@@ -3692,9 +3724,9 @@ impl Desk {
                     17.,
                     32.,
                     if self.page == Page::Queue {
-                        ACCENT
+                        palette().accent
                     } else {
-                        TEXT_MUTED
+                        palette().muted
                     },
                     self.page == Page::Queue,
                     cx.listener(|s, _, _, cx| {
@@ -3723,9 +3755,9 @@ impl Desk {
                     17.,
                     32.,
                     if self.volume <= 0. {
-                        TEXT_DIM
+                        palette().dim
                     } else {
-                        TEXT_MUTED
+                        palette().muted
                     },
                     false,
                     cx.listener(|s, _, _, cx| {
@@ -3755,7 +3787,7 @@ impl Desk {
                         .flex_shrink_0()
                         .text_right()
                         .text_size(text_px(11.5))
-                        .text_color(rgb(if dragging_vol { TEXT } else { TEXT_DIM }))
+                        .text_color(rgb(if dragging_vol { palette().text } else { palette().dim }))
                         .child(format!("{:.0}%", self.volume * 100.)),
                 )
             });
@@ -3766,8 +3798,8 @@ impl Desk {
             .px(px(if compact { 14. } else { 24. }))
             .bg(linear_gradient(
                 180.,
-                linear_color_stop(rgb(0x13131d), 0.),
-                linear_color_stop(rgb(BG_SHELL), 1.),
+                linear_color_stop(rgb(palette().chrome), 0.),
+                linear_color_stop(rgb(palette().shell), 1.),
             ))
             .border_t_1()
             .border_color(rgba(0xffffff14))
@@ -3844,7 +3876,7 @@ impl Desk {
                     .w(px(290.))
                     .max_h(window.viewport_size().height - px(12.))
                     .overflow_y_scroll()
-                    .bg(rgb(BG_MODAL))
+                    .bg(rgb(palette().modal))
                     .rounded(px(6.))
                     .p_2p5()
                     .shadow_2xl()
@@ -3877,7 +3909,7 @@ impl Desk {
                                             .truncate()
                                             .child(t.title),
                                     )
-                                    .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(
+                                    .child(div().text_xs().text_color(rgb(palette().muted)).child(
                                         header_artists,
                                     )),
                             ),
@@ -3886,7 +3918,7 @@ impl Desk {
                         "dlg-play",
                         "Play now".into(),
                         Icon::Play,
-                        TEXT,
+                        palette().text,
                         Box::new(move |s, _| {
                             s.play(t1.clone());
                             s.dialog = None;
@@ -3896,7 +3928,7 @@ impl Desk {
                         "dlg-next",
                         "Play next".into(),
                         Icon::Queue,
-                        TEXT,
+                        palette().text,
                         Box::new(move |s, _| {
                             s.queue.insert(0, t2.clone());
                             s.sync_preload();
@@ -3907,7 +3939,7 @@ impl Desk {
                         "dlg-queue",
                         "Add to queue".into(),
                         Icon::Plus,
-                        TEXT,
+                        palette().text,
                         Box::new(move |s, _| {
                             s.queue.push(t3.clone());
                             s.sync_preload();
@@ -3922,7 +3954,7 @@ impl Desk {
                             "Save to your Liked Songs".into()
                         },
                         Icon::Heart(liked),
-                        if liked { ACCENT } else { TEXT },
+                        if liked { palette().accent } else { palette().text },
                         Box::new(move |s, _| {
                             s.like(t4.clone());
                             s.dialog = None;
@@ -3932,7 +3964,7 @@ impl Desk {
                         "dlg-addto",
                         "Add to playlist".into(),
                         Icon::Library,
-                        TEXT,
+                        palette().text,
                         Box::new(move |s, _| {
                             s.dialog = Some(Dialog::AddTo(t5.clone()));
                         }),
@@ -3942,7 +3974,7 @@ impl Desk {
                             "dlg-album",
                             "Go to album".into(),
                             Icon::Library,
-                            TEXT,
+                            palette().text,
                             Box::new(move |s, cx| {
                                 s.open_album(release.clone(), album_artist.clone(), cx);
                             }),
@@ -3952,7 +3984,7 @@ impl Desk {
                         "dlg-copy-link",
                         "Copy song link".into(),
                         Icon::Forward,
-                        TEXT,
+                        palette().text,
                         Box::new(move |s, cx| {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                                 song_link.clone(),
@@ -3970,7 +4002,7 @@ impl Desk {
                                 "Download".into()
                             },
                             Icon::Download,
-                            TEXT,
+                            palette().text,
                             Box::new(move |s, _| {
                                 if downloaded {
                                     s.remove_download(&download_track);
@@ -3986,7 +4018,7 @@ impl Desk {
                                 .px_3()
                                 .py_2()
                                 .text_sm()
-                                .text_color(rgb(TEXT_MUTED))
+                                .text_color(rgb(palette().muted))
                                 .child("Download in progress"),
                         )
                     });
@@ -4030,7 +4062,7 @@ impl Desk {
                     .w(px(230.))
                     .max_h((window.viewport_size().height - px(16.)).max(px(140.)))
                     .overflow_y_scroll()
-                    .bg(rgb(BG_MODAL))
+                    .bg(rgb(palette().modal))
                     .rounded(px(6.))
                     .p_2()
                     .shadow_2xl()
@@ -4049,7 +4081,7 @@ impl Desk {
                             .border_color(rgba(BORDER_SUBTLE))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette().muted))
                             .truncate()
                             .child(title),
                     )
@@ -4057,7 +4089,7 @@ impl Desk {
                         "sb-open",
                         "Open".into(),
                         Icon::Forward,
-                        TEXT,
+                        palette().text,
                         Box::new(move |s, _| {
                             s.navigate(page);
                         }),
@@ -4068,7 +4100,7 @@ impl Desk {
                             "sb-play",
                             "Play".into(),
                             Icon::Play,
-                            TEXT,
+                            palette().text,
                             Box::new(move |s, _| {
                                 s.play_from(page, 0);
                                 s.dialog = None;
@@ -4078,7 +4110,7 @@ impl Desk {
                             "sb-shuffle",
                             "Shuffle".into(),
                             Icon::Shuffle,
-                            TEXT,
+                            palette().text,
                             Box::new(move |s, _| {
                                 s.shuffle_play(page);
                                 s.dialog = None;
@@ -4098,7 +4130,7 @@ impl Desk {
                             "sb-rename",
                             "Rename".into(),
                             Icon::Edit,
-                            TEXT,
+                            palette().text,
                             Box::new(move |s, _| {
                                 s.name_dialog(Some(id), None);
                             }),
@@ -4111,7 +4143,7 @@ impl Desk {
                                 "Pin to Quick Access".into()
                             },
                             Icon::Heart(fav),
-                            if fav { ACCENT } else { TEXT },
+                            if fav { palette().accent } else { palette().text },
                             Box::new(move |s, _| {
                                 s.edit(|lib| {
                                     let p = lib.playlist_mut(id)?;
@@ -4139,7 +4171,7 @@ impl Desk {
                         "Hide from sidebar".into()
                     },
                     if hidden { Icon::Check } else { Icon::Close },
-                    if hidden { ACCENT } else { TEXT_MUTED },
+                    if hidden { palette().accent } else { palette().muted },
                     Box::new(move |s, _| {
                         s.edit(|lib| {
                             if lib.sidebar.hidden_items.contains(&item) {
@@ -4159,7 +4191,7 @@ impl Desk {
                 let mut modal = div()
                     .w(px(340.))
                     .max_h(px(440.))
-                    .bg(rgb(BG_MODAL))
+                    .bg(rgb(palette().modal))
                     .rounded(px(6.))
                     .p_4()
                     .shadow_2xl()
@@ -4184,7 +4216,7 @@ impl Desk {
                                 "addto-x",
                                 Icon::Close,
                                 15.,
-                                TEXT_MUTED,
+                                palette().muted,
                                 cx.listener(|s, _, _, cx| {
                                     s.dialog = None;
                                     cx.notify();
@@ -4195,7 +4227,7 @@ impl Desk {
                         "addto-new",
                         "New playlist".into(),
                         Icon::Plus,
-                        ACCENT,
+                        palette().accent,
                         Box::new(move |s, _| s.name_dialog(None, Some(t_new.clone()))),
                     ));
                 let playlists: Vec<_> = self
@@ -4232,7 +4264,7 @@ impl Desk {
                             }))
                             .child(div().text_sm().truncate().child(name))
                             .when(present, |el| {
-                                el.child(draw_icon(Icon::Check, 15., rgb(ACCENT).into()))
+                                el.child(draw_icon(Icon::Check, 15., rgb(palette().accent).into()))
                             }),
                     );
                 }
@@ -4242,7 +4274,7 @@ impl Desk {
             Dialog::Name { rename, .. } => {
                 div()
                     .w(px(360.))
-                    .bg(rgb(BG_MODAL))
+                    .bg(rgb(palette().modal))
                     .rounded(px(6.))
                     .p_5()
                     .shadow_2xl()
@@ -4264,7 +4296,7 @@ impl Desk {
                             .px_3()
                             .py_2()
                             .rounded(px(4.))
-                            .bg(rgb(0x1b1b21))
+                            .bg(rgb(palette().elevated))
                             .border_1()
                             .border_color(rgba(0xffffff26))
                             .child(input_display(&self.name_input, true, "My Playlist")),
@@ -4309,7 +4341,7 @@ impl Desk {
                 let name = self.page_title(Page::Playlist(id));
                 div()
                     .w(px(360.))
-                    .bg(rgb(BG_MODAL))
+                    .bg(rgb(palette().modal))
                     .rounded(px(6.))
                     .p_5()
                     .shadow_2xl()
@@ -4325,7 +4357,7 @@ impl Desk {
                             .font_weight(FontWeight::BOLD)
                             .child("Delete from Your Library?"),
                     )
-                    .child(div().text_sm().text_color(rgb(TEXT_MUTED)).child(format!(
+                    .child(div().text_sm().text_color(rgb(palette().muted)).child(format!(
                         "This will delete {name} from Your Library on this PC."
                     )))
                     .child(
@@ -4372,8 +4404,8 @@ impl Desk {
                 .p_4()
                 .rounded(px(12.))
                 .border_1()
-                .border_color(rgb(BORDER_PANEL))
-                .bg(rgb(BG_MODAL))
+                .border_color(rgb(palette().border))
+                .bg(rgb(palette().modal))
                 .shadow_2xl()
                 .flex()
                 .flex_col()
@@ -4394,7 +4426,7 @@ impl Desk {
                             "close-desk-menu",
                             Icon::Close,
                             17.,
-                            TEXT,
+                            palette().text,
                             cx.listener(|s, _, _, cx| {
                                 s.dialog = None;
                                 cx.notify();
@@ -4406,7 +4438,7 @@ impl Desk {
                         div()
                             .pb_2()
                             .text_sm()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette().muted))
                             .child("No new notifications"),
                     )
                 })
@@ -4424,7 +4456,7 @@ impl Desk {
                                     .px_3()
                                     .py_2()
                                     .rounded_md()
-                                    .bg(rgb(BG_ELEVATED))
+                                    .bg(rgb(palette().elevated))
                                     .text_sm()
                                     .child(message.clone())
                             })),
@@ -4488,6 +4520,12 @@ impl Desk {
 impl Render for Desk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         profile_scope!("render");
+        theme::set_theme(
+            self.library.data.theme,
+            self.library.data.custom_theme,
+            self.library.data.dark_accent,
+        );
+        theme::sync_window_border(window, &mut self.window_border_color);
         #[cfg(feature = "profiling")]
         if self.benchmark {
             crate::profile::record_draw();
@@ -4551,8 +4589,8 @@ impl Render for Desk {
             .size_full()
             // The entire theater pane is opaque. Its base can be painted once
             // behind the opaque title, sidebar and transport surfaces.
-            .bg(rgb(if self.page == Page::Lyrics { 0x111018 } else { BG_SHELL }))
-            .text_color(rgb(TEXT))
+            .bg(rgb(palette().shell))
+            .text_color(rgb(palette().text))
             .font_family(self.library.data.ui_font.family())
             .flex()
             .flex_col()

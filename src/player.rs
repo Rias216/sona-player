@@ -87,6 +87,7 @@ impl Default for State {
 
 pub enum Event {
     Player(State),
+    Listen(Track),
     PlaybackFailed(String),
     Download(Track, Result<()>),
     Ended,
@@ -109,6 +110,7 @@ pub enum Event {
 
 #[derive(Clone, Copy)]
 enum Timeout {
+    Listening,
     Opening,
     Paused,
 }
@@ -273,7 +275,36 @@ pub fn track_gain_for(
     10.0_f64.powf(clamped_db / 20.0).clamp(0.12, 2.0)
 }
 
+pub(crate) const MIN_LISTEN_SECONDS: u64 = 20;
+
+#[derive(Default)]
+struct ListeningProgress {
+    last: Option<(Instant, f64)>,
+    seconds: f64,
+    counted: bool,
+    seeking: bool,
+}
+
+impl ListeningProgress {
+    fn sample(&mut self, now: Instant, position: f64) -> bool {
+        if let Some((at, prior)) = self.last.replace((now, position)) {
+            let elapsed = now.duration_since(at).as_secs_f64();
+            let advance = position - prior;
+            // Count audio advancement, never the distance jumped by a seek.
+            if advance > 0. && advance <= elapsed + 0.35 {
+                self.seconds += advance.min(elapsed + 0.05);
+            }
+        }
+        if !self.counted && self.seconds >= MIN_LISTEN_SECONDS as f64 {
+            self.counted = true;
+            return true;
+        }
+        false
+    }
+}
+
 struct Player {
+    listening: ListeningProgress,
     volume: f64,
     track_gain: f64,
     current_loudness_db: Option<f32>,
@@ -381,6 +412,7 @@ impl Player {
         self.state.status = status.into();
         self.deadline = timeout.map(|why| {
             let secs = match why {
+                Timeout::Listening => 1,
                 Timeout::Opening => 35,
                 Timeout::Paused => 30,
             };
@@ -394,6 +426,8 @@ impl Player {
     }
 
     fn release_source(&mut self, async_dispose: bool, keep_engine: bool) {
+        self.listening.last = None;
+        self.listening.seeking = false;
         // Ignore callbacks still in flight from the old source, including EOF.
         self.generation = self.next_gen();
         if let Some(tok) = self.active_token.take() {
@@ -760,6 +794,31 @@ impl Player {
         }
     }
 
+    fn tracks_listening(&self) -> bool {
+        self.opened
+            && self.state.playing
+            && !self.listening.counted
+            && !self.listening.seeking
+            && self
+                .state
+                .track
+                .as_ref()
+                .is_some_and(|track| track.id != "fixture")
+    }
+
+    fn sample_listening(&mut self) {
+        if self.tracks_listening() {
+            self.read_clock();
+            if self.listening.sample(Instant::now(), self.state.position)
+                && let Some(track) = self.state.track.clone()
+            {
+                let _ = self.ui.send_blocking(Event::Listen(track));
+            }
+        } else {
+            self.listening.last = None;
+        }
+    }
+
     fn failure(&mut self, reason: &str) {
         if self.active_from_cache
             && !self.retried_uncached
@@ -863,6 +922,8 @@ impl Player {
                 self.sync_playback_state()?;
             }
             AudioEvent::Seeked => {
+                self.listening.seeking = false;
+                self.listening.last = None;
                 self.read_clock();
                 self.advanced = Some((Instant::now(), self.state.position));
                 if self.benchmark {
@@ -925,6 +986,8 @@ impl Player {
                 }
             }
             EngineEvent::Seeked(actual) => {
+                self.listening.seeking = false;
+                self.listening.last = None;
                 self.state.position = actual;
                 self.advanced = Some((Instant::now(), actual));
                 if self.benchmark {
@@ -947,6 +1010,7 @@ impl Player {
                         (self.state.track.clone(), self.preload_target.clone())
                     && let Some(prepared) = self.prepared_cache.take(&next.id)
                 {
+                    self.listening = ListeningProgress::default();
                     self.adopt_prepared(next, prepared, Some(seconds))?;
                     let next = self.state.track.clone().unwrap();
                     let _ = self.ui.send_blocking(Event::Blended(old, next));
@@ -1044,6 +1108,7 @@ impl Player {
         profile_scope!("handle");
         match msg {
             Message::Play(mut track) => {
+                self.listening = ListeningProgress::default();
                 self.retried_uncached = false;
                 self.resume_prepared = None;
 
@@ -1133,6 +1198,7 @@ impl Player {
                 }
             }
             Message::Resume(track, position) => {
+                self.listening = ListeningProgress::default();
                 self.retried_uncached = false;
                 self.resume_prepared = None;
                 self.state = State {
@@ -1412,6 +1478,8 @@ impl Player {
                 }
                 .clamp(0., self.state.duration);
                 if self.opened {
+                    self.listening.last = None;
+                    self.listening.seeking = true;
                     match &self.backend {
                         Backend::Engine => {
                             if let Some(engine) = &self.engine {
@@ -1462,13 +1530,22 @@ impl Player {
 
     fn run(mut self, rx: Receiver<Message>) {
         loop {
-            let msg = match self.deadline {
+            let listening_deadline = self.tracks_listening().then(|| {
+                (
+                    self.listening
+                        .last
+                        .map_or_else(Instant::now, |(at, _)| at + Duration::from_secs(1)),
+                    Timeout::Listening,
+                )
+            });
+            let msg = match self.deadline.or(listening_deadline) {
                 Some((at, why)) => {
                     match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
                         Ok(msg) => msg,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             match why {
+                                Timeout::Listening => self.sample_listening(),
                                 Timeout::Opening => self.failure("Audio playback timed out"),
                                 Timeout::Paused => {
                                     self.read_clock();
@@ -1492,11 +1569,27 @@ impl Player {
                     Err(_) => break,
                 },
             };
+            if matches!(
+                msg,
+                Message::Play(_)
+                    | Message::Resume(..)
+                    | Message::Toggle
+                    | Message::Seek(_)
+                    | Message::SeekTo(_)
+                    | Message::Engine(..)
+                    | Message::Audio(..)
+                    | Message::Quit
+            ) {
+                self.sample_listening();
+            }
             if matches!(msg, Message::Quit) {
                 break;
             }
             if let Err(e) = self.handle(msg) {
                 self.failure(&format!("{e:#}"));
+            }
+            if !self.state.playing || self.listening.last.is_none() {
+                self.sample_listening();
             }
         }
         self.warm_player = None;
@@ -1629,7 +1722,12 @@ pub fn start(
                 if !search_prepared.contains(&id)
                     && let Ok(stream) = search_resolver.warm_track(&id)
                 {
-                    search_prepared.prepare(&id, &stream, search_engine.as_deref(), PREPARED_LEAD_SECS);
+                    search_prepared.prepare(
+                        &id,
+                        &stream,
+                        search_engine.as_deref(),
+                        PREPARED_LEAD_SECS,
+                    );
                 }
             }
         }
@@ -1699,6 +1797,7 @@ pub fn start(
     });
 
     let player = Player {
+        listening: ListeningProgress::default(),
         volume: 1.,
         track_gain: 1.,
         current_loudness_db: None,
@@ -1869,6 +1968,7 @@ mod tests {
             }
         });
         let player = Player {
+            listening: ListeningProgress::default(),
             volume: 1.,
             track_gain: 1.,
             current_loudness_db: None,
