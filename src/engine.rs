@@ -228,6 +228,7 @@ pub enum EngineEvent {
     Buffering,
     Seeked(f64),
     Tempo(f32),
+    BlendReady,
     Ended,
     Failed(String),
 }
@@ -1404,6 +1405,8 @@ struct RingState {
     generation: u64,
     pcm: VecDeque<f32>,
     refill_at: usize,
+    blend_frames: usize,
+    blend_notified: bool,
     playing: bool,
     volume: f32,
     seek_base_secs: f64,
@@ -1474,6 +1477,8 @@ impl AudioEngine {
                 pcm: VecDeque::with_capacity(mix.sample_rate as usize * mix.channels as usize * 2),
                 // Let the decoder refill in batches while keeping over a second of audio ready.
                 refill_at: mix.sample_rate as usize * mix.channels as usize * 5 / 4,
+                blend_frames: 0,
+                blend_notified: false,
                 playing: false,
                 volume: 1.0,
                 seek_base_secs: 0.0,
@@ -1790,13 +1795,17 @@ impl AudioEngine {
         }
     }
 
-    pub fn stop_and_clear(&self) {
+    fn cancel_decoder(&self) {
         if let Some(ab) = self.feeder_abort.lock().unwrap().take() {
             ab.store(true, Ordering::Relaxed);
         }
         if let Some(st) = self.feeder_stream.lock().unwrap().take() {
             st.wake_waiters();
         }
+    }
+
+    pub fn stop_and_clear(&self) {
+        self.cancel_decoder();
         self.active_gen.fetch_add(1, Ordering::AcqRel);
         {
             let mut g = self.shared.0.lock().unwrap();
@@ -1804,6 +1813,8 @@ impl AudioEngine {
                 g.keep_output_until = Some(Instant::now() + OUTPUT_KEEPALIVE);
             }
             g.generation = 0;
+            g.blend_frames = 0;
+            g.blend_notified = false;
             g.playing = false;
             g.pcm.clear();
             g.eof = false;
@@ -1840,9 +1851,25 @@ impl AudioEngine {
         g.eq_version = g.eq_version.wrapping_add(1);
     }
 
+    pub fn arm_blend(&self, seconds: f64) {
+        let frames = (seconds * f64::from(self.mix.sample_rate)) as usize;
+        let mut g = self.shared.0.lock().unwrap();
+        if g.blend_frames != frames {
+            g.blend_frames = frames;
+            g.blend_notified = false;
+            self.shared.1.notify_all();
+        }
+    }
+
+    pub fn blend_ready(&self) -> bool {
+        let g = self.shared.0.lock().unwrap();
+        g.playing && g.eof && g.blend_notified && !g.pcm.is_empty()
+    }
+
     pub fn pause(&self) {
         let mut g = self.shared.0.lock().unwrap();
         g.playing = false;
+        g.blend_notified = false;
         g.keep_output_until = None;
         self.shared.1.notify_all();
     }
@@ -1871,6 +1898,7 @@ impl AudioEngine {
         g.rendered_frames = 0;
         g.eof = false;
         g.seeking = true;
+        g.blend_notified = false;
         g.ended_notified = false;
         g.seek_request = Some(target_secs.max(0.0));
         self.shared.1.notify_all();
@@ -1881,9 +1909,9 @@ impl AudioEngine {
         mut prepared: PreparedAudio,
         generation: u64,
         volume: f64,
-        autoplay: bool,
+        blend_seconds: f64,
     ) {
-        self.stop_and_clear();
+        self.cancel_decoder();
         self.active_gen.store(generation, Ordering::Release);
 
         let abort = Arc::new(AtomicBool::new(false));
@@ -1896,12 +1924,25 @@ impl AudioEngine {
         }
         *self.feeder_abort.lock().unwrap() = Some(Arc::clone(&abort));
 
-        let old_pcm = {
+        {
             let mut g = self.shared.0.lock().unwrap();
+            let volume = volume.clamp(0.0, 2.0) as f32;
+            if g.playing && !g.seeking && blend_seconds > 0. {
+                blend_pcm(
+                    &g.pcm,
+                    &mut prepared.lead_pcm,
+                    self.mix,
+                    blend_seconds,
+                    g.volume,
+                    volume,
+                );
+            }
             g.generation = generation;
-            let old_pcm = std::mem::replace(&mut g.pcm, VecDeque::from(prepared.lead_pcm));
-            g.playing = autoplay;
-            g.volume = volume.clamp(0.0, 2.0) as f32;
+            g.pcm = VecDeque::from(prepared.lead_pcm);
+            g.blend_frames = 0;
+            g.blend_notified = false;
+            g.playing = true;
+            g.volume = volume;
             g.seek_base_secs = prepared.start_secs;
             g.rendered_frames = 0;
             g.duration_secs = prepared.duration;
@@ -1912,9 +1953,7 @@ impl AudioEngine {
             g.seek_request = None;
             g.wake_requested = true;
             self.shared.1.notify_all();
-            old_pcm
-        };
-        drop(old_pcm);
+        }
 
         let _ = self.tx.send(Message::Engine(
             generation,
@@ -2036,7 +2075,7 @@ fn run_feeder_loop(
     mix: MixFormat,
 ) {
     const BATCH_FLOATS: usize = 8192;
-    let high_water_floats = (mix.sample_rate as usize * 3 / 2) * mix.channels as usize;
+    let normal_high_water = (mix.sample_rate as usize * 3 / 2) * mix.channels as usize;
     let mut tmp = Vec::with_capacity(BATCH_FLOATS + 4096);
     let mut tempo = crate::mixes::TempoAnalysis::new(mix.sample_rate, mix.channels);
     let mut refilling = true;
@@ -2057,9 +2096,12 @@ fn run_feeder_loop(
                     need_immediate = true;
                     break Some(target);
                 }
+                let refill_at = g.refill_at + g.blend_frames * mix.channels as usize;
                 if !g.eof
-                    && (g.pcm.len() <= g.refill_at
-                        || (refilling && g.pcm.len() < high_water_floats))
+                    && (g.pcm.len() <= refill_at
+                        || (refilling
+                            && g.pcm.len()
+                                < normal_high_water + g.blend_frames * mix.channels as usize))
                 {
                     refilling = true;
                     if g.pcm.is_empty() {
@@ -2121,9 +2163,7 @@ fn run_feeder_loop(
             }
         }
         if let Some(e) = decode_err {
-            if !abort.load(Ordering::Relaxed)
-                && active_gen.load(Ordering::Acquire) == generation
-            {
+            if !abort.load(Ordering::Relaxed) && active_gen.load(Ordering::Acquire) == generation {
                 let _ = tx.send(Message::Engine(
                     generation,
                     EngineEvent::Failed(format!("{e:#}")),
@@ -2157,6 +2197,92 @@ fn run_feeder_loop(
             if g.generation == generation && g.seek_request.is_none() {
                 g.eof = true;
                 sh.1.notify_all();
+            }
+        }
+    }
+}
+
+fn blend_pcm(
+    outgoing: &VecDeque<f32>,
+    incoming: &mut [f32],
+    mix: MixFormat,
+    seconds: f64,
+    old_volume: f32,
+    new_volume: f32,
+) {
+    let channels = mix.channels as usize;
+    let rate = mix.sample_rate as f32;
+    let frames = ((seconds * f64::from(mix.sample_rate)) as usize)
+        .min(outgoing.len() / channels)
+        .min(incoming.len() / channels);
+    if frames < 2 || new_volume == 0. {
+        return;
+    }
+    let relative_gain = old_volume / new_volume;
+    let low_pass = 1. - (-std::f32::consts::TAU * 165. / rate).exp();
+    let smooth = |t: f32| {
+        let t = t.clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    };
+
+    // Find a quiet pocket in the bass across both songs to trade the low end.
+    // Sample the envelope at a lower rate so longer blends stay cheap.
+    let mut exchange = 0.56;
+    let mut best_cost = f32::INFINITY;
+    let envelope_filter = 1. - (1. - low_pass).powi(8);
+    let mut old_bass = 0.;
+    let mut new_bass = 0.;
+    let mut energy = 0.;
+    let mut count = 0;
+    let window = (rate / 32.) as usize / 8;
+    for frame in (0..(frames * 3 / 4)).step_by(8) {
+        let i = frame * channels;
+        old_bass += envelope_filter * (outgoing[i] * relative_gain - old_bass);
+        new_bass += envelope_filter * (incoming[i] - new_bass);
+        energy += old_bass * old_bass + new_bass * new_bass;
+        count += 1;
+        if count >= window.max(1) {
+            let phase = frame as f32 / (frames - 1) as f32;
+            if phase >= 0.39 {
+                let cost = energy / count as f32 + 0.08 * (phase - 0.56).powi(2);
+                if cost < best_cost {
+                    best_cost = cost;
+                    exchange = phase;
+                }
+            }
+            energy = 0.;
+            count = 0;
+        }
+    }
+
+    let mut old_lows = vec![0.; channels];
+    let mut new_lows = vec![0.; channels];
+    for (frame, samples) in incoming[..frames * channels]
+        .chunks_exact_mut(channels)
+        .enumerate()
+    {
+        let progress = frame as f32 / (frames - 1) as f32;
+        let fade = smooth(progress);
+        let (out_gain, in_gain) = ((1. - fade).sqrt(), fade.sqrt());
+        let bass_in = smooth((progress - exchange + 0.19) / 0.38);
+        let mut peak: f32 = 0.;
+        for (ch, sample) in samples.iter_mut().enumerate() {
+            let old = outgoing[frame * channels + ch] * relative_gain;
+            let new = *sample;
+            old_lows[ch] += low_pass * (old - old_lows[ch]);
+            new_lows[ch] += low_pass * (new - new_lows[ch]);
+            *sample = out_gain * (old - old_lows[ch])
+                + in_gain * (new - new_lows[ch])
+                + (1. - bass_in) * old_lows[ch]
+                + bass_in * new_lows[ch];
+            peak = peak.max(sample.abs());
+        }
+        // Leave the ends at their original levels and contain peaks where the songs overlap.
+        let headroom = (1. - 0.06 * out_gain * in_gain) / new_volume;
+        if peak > headroom && frame > 0 && frame + 1 < frames {
+            let scale = headroom / peak;
+            for sample in samples {
+                *sample *= scale;
             }
         }
     }
@@ -2201,6 +2327,16 @@ fn fill_wasapi_buffer(
         }
 
         if take_frames > 0 {
+            if g.eof
+                && g.blend_frames > 0
+                && !g.blend_notified
+                && g.started_notified
+                && avail_pcm_frames <= g.blend_frames
+                && avail_pcm_frames > (sess.mix.sample_rate / 20) as usize
+            {
+                g.blend_notified = true;
+                notify_event = Some((generation, EngineEvent::BlendReady));
+            }
             let take_floats = take_frames as usize * ch;
             let step = ch.saturating_mul(8).max(1);
             let (first, second) = g.pcm.as_slices();
@@ -2291,7 +2427,8 @@ fn fill_wasapi_buffer(
                         g.started_notified = true;
                         notify_event = Some((generation, EngineEvent::Playing));
                     }
-                    if before > g.refill_at && g.pcm.len() <= g.refill_at {
+                    let refill_at = g.refill_at + g.blend_frames * ch;
+                    if before > refill_at && g.pcm.len() <= refill_at {
                         sh.1.notify_all();
                     }
                 }
@@ -2365,10 +2502,16 @@ mod tests {
         let low = eq_magnitude_db(&eq, 60.0, 48_000.0);
         let mid = eq_magnitude_db(&eq, 1000.0, 48_000.0);
         let high = eq_magnitude_db(&eq, 15_000.0, 48_000.0);
-        assert!(sub > 5.0, "25Hz low-shelf boost should be near +6dB, got {sub}");
+        assert!(
+            sub > 5.0,
+            "25Hz low-shelf boost should be near +6dB, got {sub}"
+        );
         assert!(low > 2.5, "60Hz shelf corner should be ~+3dB, got {low}");
         assert!(mid.abs() < 1.0, "1kHz should remain near 0 dB, got {mid}");
-        assert!(high < -2.5, "15kHz high-shelf cut should be ~-3dB, got {high}");
+        assert!(
+            high < -2.5,
+            "15kHz high-shelf cut should be ~-3dB, got {high}"
+        );
 
         let mut proc = EqProcessor::default();
         proc.update(&eq, 48_000.0, 1);

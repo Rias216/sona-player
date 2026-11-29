@@ -45,9 +45,10 @@ pub enum Message {
         boost_quiet: bool,
     },
     Equalizer(EqualizerPreferences),
+    SongBlend(u8),
     Sample,
     Resolved(u64, Result<Stream>),
-    Preloaded(u64, Track, Result<Stream>),
+    Preloaded(u64, Track, Result<Option<Stream>>),
     Audio(u64, AudioEvent),
     Engine(u64, EngineEvent),
     Quit,
@@ -89,6 +90,7 @@ pub enum Event {
     PlaybackFailed(String),
     Download(Track, Result<()>),
     Ended,
+    Blended(Track, Track),
     Search(u64, Result<SearchResults>),
     Artist(u64, Result<ArtistProfile>),
     Album(u64, Result<AlbumDetails>),
@@ -100,6 +102,7 @@ pub enum Event {
     Discord(crate::discord::Status),
     Tempo(String, f32),
     MixRadio(String, Result<Vec<Track>>),
+    Audience(String, Result<crate::mixes::audience::Matches>),
     MixGenres(String, Result<Vec<String>>),
     Bench(String),
 }
@@ -137,6 +140,13 @@ struct Standby {
 const MAX_PREPARED_TRACKS: usize = 6;
 const PREPARED_LEAD_SECS: f64 = 0.25;
 
+struct PreloadJob {
+    sequence: u64,
+    track: Track,
+    lead_secs: f64,
+    local_path: Option<PathBuf>,
+}
+
 struct PreparedCache {
     entries: Mutex<VecDeque<PreparedAudio>>,
 }
@@ -156,9 +166,28 @@ impl PreparedCache {
             .any(|p| p.track_id == id && p.is_usable())
     }
 
+    fn lead_frames(&self, id: &str, channels: usize, offline: bool) -> usize {
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.track_id == id && (!offline || !p.from_cache) && p.is_usable())
+            .map_or(0, |p| p.lead_pcm.len() / channels)
+    }
+
     fn put(&self, item: PreparedAudio) {
         let mut g = self.entries.lock().unwrap();
-        g.retain(|p| p.track_id != item.track_id);
+        if let Some(pos) = g.iter().position(|p| p.track_id == item.track_id) {
+            let previous = &g[pos];
+            if previous.is_usable()
+                && (item.from_cache && !previous.from_cache
+                    || previous.from_cache == item.from_cache
+                        && previous.lead_pcm.len() >= item.lead_pcm.len())
+            {
+                return;
+            }
+            g.remove(pos);
+        }
         g.push_back(item);
         while g.len() > MAX_PREPARED_TRACKS {
             g.pop_front();
@@ -171,10 +200,13 @@ impl PreparedCache {
         g.remove(pos).filter(PreparedAudio::is_usable)
     }
 
-    fn prepare(&self, id: &str, stream: &Stream, engine: Option<&AudioEngine>) {
-        if let (Some(active), Some(engine)) = (&stream.active, engine)
-            && !self.contains(id)
-        {
+    fn prepare(&self, id: &str, stream: &Stream, engine: Option<&AudioEngine>, lead_secs: f64) {
+        if let (Some(active), Some(engine)) = (&stream.active, engine) {
+            let mix = engine.mix_format();
+            let frames = (lead_secs * f64::from(mix.sample_rate)) as usize;
+            if self.lead_frames(id, mix.channels as usize, false) >= frames {
+                return;
+            }
             // Speculative decoding uses its own decoder so the active track always
             // gets first access to the prewarmed one.
             if let Ok(mut prepared) = PreparedAudio::from_mp4(
@@ -186,7 +218,7 @@ impl PreparedCache {
                 stream.artist.clone(),
                 stream.duration,
                 0.0,
-                PREPARED_LEAD_SECS,
+                lead_secs,
                 true,
             ) {
                 prepared.loudness_db = stream.loudness_db;
@@ -248,6 +280,7 @@ struct Player {
     loudness_enabled: bool,
     loudness_target_lufs: f64,
     loudness_boost: bool,
+    blend_seconds: u8,
     engine: Option<Arc<AudioEngine>>,
     backend: Backend,
     active_token: Option<u64>,
@@ -269,7 +302,7 @@ struct Player {
     preload_seq: u64,
     warm_seq: Arc<AtomicU64>,
     resolve: Sender<(u64, Request)>,
-    preload_tx: Sender<(u64, Track)>,
+    preload_tx: Sender<PreloadJob>,
     warm_tx: Sender<String>,
     search_warm_tx: UiSender<Vec<String>>,
     download_tx: Sender<Track>,
@@ -357,6 +390,10 @@ impl Player {
     }
 
     fn release_active(&mut self, async_dispose: bool) {
+        self.release_source(async_dispose, false);
+    }
+
+    fn release_source(&mut self, async_dispose: bool, keep_engine: bool) {
         // Ignore callbacks still in flight from the old source, including EOF.
         self.generation = self.next_gen();
         if let Some(tok) = self.active_token.take() {
@@ -368,7 +405,7 @@ impl Player {
         match std::mem::replace(&mut self.backend, Backend::None) {
             Backend::None => {}
             Backend::Engine => {
-                if let Some(engine) = &self.engine {
+                if !keep_engine && let Some(engine) = &self.engine {
                     engine.stop_and_clear();
                 }
             }
@@ -441,7 +478,26 @@ impl Player {
         Ok(())
     }
 
-    fn adopt_prepared(&mut self, mut track: Track, prep: PreparedAudio) -> Result<()> {
+    fn adopt_prepared(
+        &mut self,
+        mut track: Track,
+        prep: PreparedAudio,
+        automatic_blend: Option<f64>,
+    ) -> Result<()> {
+        let blend_seconds = automatic_blend.unwrap_or_else(|| {
+            if self.state.playing
+                && prep.start_secs == 0.
+                && self
+                    .state
+                    .track
+                    .as_ref()
+                    .is_some_and(|current| current.id != track.id)
+            {
+                f64::from(self.blend_seconds) * 0.2
+            } else {
+                0.
+            }
+        });
         if track.title == track.id
             && let Some(t) = &prep.title
         {
@@ -467,7 +523,7 @@ impl Player {
             self.refresh_track_gain();
         }
 
-        self.release_active(true);
+        self.release_source(true, blend_seconds > 0.);
         self.state = State {
             track: Some(track),
             position: start_secs,
@@ -489,7 +545,12 @@ impl Player {
         if let Some(engine) = &self.engine {
             self.backend = Backend::Engine;
             self.opened = true;
-            engine.start_prepared(prep, self.generation, self.effective_volume(), true);
+            engine.start_prepared(
+                prep,
+                self.generation,
+                self.effective_volume(),
+                blend_seconds,
+            );
         } else {
             bail!("AudioEngine unavailable");
         }
@@ -577,35 +638,104 @@ impl Player {
         Ok(())
     }
 
+    fn offline_path(&self, id: &str) -> Option<PathBuf> {
+        self.downloads
+            .as_ref()
+            .and_then(|downloads| downloads.path(id))
+    }
+
+    fn next_blend_seconds(&self) -> f64 {
+        let (Some(engine), Some(next), Some(current)) = (
+            self.engine.as_ref(),
+            self.preload_target.as_ref(),
+            self.state.track.as_ref(),
+        ) else {
+            return 0.;
+        };
+        if self.blend_seconds == 0
+            || current.id == next.id
+            || !matches!(self.backend, Backend::Engine)
+        {
+            return 0.;
+        }
+        let mix = engine.mix_format();
+        let ready_seconds = self.prepared_cache.lead_frames(
+            &next.id,
+            mix.channels as usize,
+            self.offline_path(&next.id).is_some(),
+        ) as f64
+            / f64::from(mix.sample_rate);
+        // Keep some clean audio after the overlap, and leave most of a short track intact.
+        let mut seconds = f64::from(self.blend_seconds).min(ready_seconds - 0.15);
+        if next.duration > 0 {
+            seconds = seconds.min(f64::from(next.duration) * 0.25);
+        }
+        if self.state.duration > 0. {
+            seconds = seconds.min(self.state.duration * 0.25);
+        }
+        if seconds >= 0.15 { seconds } else { 0. }
+    }
+
+    fn sync_blend(&self) {
+        if let Some(engine) = &self.engine {
+            engine.arm_blend(self.next_blend_seconds());
+        }
+    }
+
     fn maybe_start_preload(&mut self) {
+        self.sync_blend();
         let Some(target) = self.preload_target.clone() else {
             return;
         };
-        if target.id == "fixture"
-            || self
-                .downloads
+        let local_path = self.offline_path(&target.id);
+        let lead_secs = if self.blend_seconds != 0
+            && self.engine.is_some()
+            && self
+                .state
+                .track
                 .as_ref()
-                .is_some_and(|downloads| downloads.path(&target.id).is_some())
+                .is_none_or(|current| current.id != target.id)
         {
+            f64::from(self.blend_seconds) + 0.25
+        } else {
+            PREPARED_LEAD_SECS
+        };
+        if target.id == "fixture" || local_path.is_some() && lead_secs == PREPARED_LEAD_SECS {
             return;
         }
-        if self.prepared_cache.contains(&target.id) {
-            return;
+        if let Some(engine) = &self.engine {
+            let mix = engine.mix_format();
+            let requested = if target.duration > 0 {
+                lead_secs.min(f64::from(target.duration))
+            } else {
+                lead_secs
+            };
+            if self.prepared_cache.lead_frames(
+                &target.id,
+                mix.channels as usize,
+                local_path.is_some(),
+            ) >= (requested * f64::from(mix.sample_rate)) as usize
+            {
+                return;
+            }
         }
         if self
             .standby
             .as_ref()
             .is_some_and(|s| s.track.id == target.id)
+            || self.preload_in_flight_id.as_deref() == Some(target.id.as_str())
         {
-            return;
-        }
-        if self.preload_in_flight_id.as_deref() == Some(target.id.as_str()) {
             return;
         }
         self.preload_seq += 1;
         self.preload_in_flight_id = Some(target.id.clone());
         self.warm_seq.store(self.preload_seq, Ordering::Release);
-        let _ = self.preload_tx.send((self.preload_seq, target));
+        let _ = self.preload_tx.send(PreloadJob {
+            sequence: self.preload_seq,
+            track: target,
+            lead_secs,
+            local_path,
+        });
     }
 
     fn read_clock(&mut self) {
@@ -805,6 +935,23 @@ impl Player {
                 }
                 self.publish();
             }
+            EngineEvent::BlendReady => {
+                let seconds = self.next_blend_seconds();
+                if seconds > 0.
+                    && self.want_playing
+                    && self
+                        .engine
+                        .as_ref()
+                        .is_some_and(|engine| engine.blend_ready())
+                    && let (Some(old), Some(next)) =
+                        (self.state.track.clone(), self.preload_target.clone())
+                    && let Some(prepared) = self.prepared_cache.take(&next.id)
+                {
+                    self.adopt_prepared(next, prepared, Some(seconds))?;
+                    let next = self.state.track.clone().unwrap();
+                    let _ = self.ui.send_blocking(Event::Blended(old, next));
+                }
+            }
             EngineEvent::Ended => {
                 self.state.position = self.state.duration;
                 self.idle("Ended");
@@ -900,23 +1047,21 @@ impl Player {
                 self.retried_uncached = false;
                 self.resume_prepared = None;
 
-                if self
-                    .downloads
-                    .as_ref()
-                    .is_some_and(|downloads| downloads.path(&track.id).is_some())
+                let offline = self.offline_path(&track.id).is_some();
+                if self.engine.is_some()
+                    && let Some(prep) = self.prepared_cache.take(&track.id)
+                    && (!offline || !prep.from_cache)
                 {
+                    self.adopt_prepared(track, prep, None)?;
+                    return Ok(());
+                }
+
+                if offline {
                     self.state = State {
                         track: Some(track),
                         ..Default::default()
                     };
                     return self.load();
-                }
-
-                if self.engine.is_some()
-                    && let Some(prep) = self.prepared_cache.take(&track.id)
-                {
-                    self.adopt_prepared(track, prep)?;
-                    return Ok(());
                 }
 
                 if self
@@ -1047,7 +1192,7 @@ impl Player {
                     if let Some(tok) = stream.token {
                         self.resolver.release_token(tok);
                     }
-                    self.adopt_prepared(track, prep)?;
+                    self.adopt_prepared(track, prep, None)?;
                     return Ok(());
                 }
                 if let Some(t) = self.state.track.as_mut() {
@@ -1127,9 +1272,10 @@ impl Player {
                         .is_some_and(|t| t.id == track.id);
                 if still_wanted {
                     self.preload_in_flight_id = None;
+                    self.sync_blend();
                 }
                 match result {
-                    Ok(stream) if still_wanted => {
+                    Ok(Some(stream)) if still_wanted => {
                         let Some(url) = stream.url else { return Ok(()) };
                         self.release_standby(true);
                         if let Some(title) = stream.title.filter(|_| track.title == track.id) {
@@ -1168,12 +1314,12 @@ impl Player {
                             }
                         }
                     }
-                    Ok(stream) => {
+                    Ok(Some(stream)) => {
                         if let Some(tok) = stream.token {
                             self.resolver.release_token(tok);
                         }
                     }
-                    Err(_) => {}
+                    Ok(None) | Err(_) => {}
                 }
             }
             Message::Toggle if self.state.track.is_some() => {
@@ -1219,7 +1365,7 @@ impl Player {
                     {
                         let (_, _, prep) = self.resume_prepared.take().unwrap();
                         let track = self.state.track.clone().unwrap();
-                        self.adopt_prepared(track, prep)?;
+                        self.adopt_prepared(track, prep, None)?;
                     } else {
                         self.resume_prepared = None;
                         self.load()?;
@@ -1242,6 +1388,13 @@ impl Player {
                 self.loudness_boost = boost_quiet;
                 self.refresh_track_gain();
                 self.apply_volume()?;
+            }
+            Message::SongBlend(seconds) => {
+                let seconds = seconds.min(crate::library::MAX_SONG_BLEND_SECONDS);
+                if self.blend_seconds != seconds {
+                    self.blend_seconds = seconds;
+                    self.maybe_start_preload();
+                }
             }
             Message::Equalizer(eq) => {
                 if let Some(engine) = &self.engine {
@@ -1363,7 +1516,7 @@ pub fn start(
 ) -> (Sender<Message>, thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
     let (resolve, jobs) = mpsc::channel::<(u64, Request)>();
-    let (preload_tx, preload_jobs) = mpsc::channel::<(u64, Track)>();
+    let (preload_tx, preload_jobs) = mpsc::channel::<PreloadJob>();
     let (warm_tx, warm_jobs) = mpsc::channel::<String>();
     let (search_warm_tx, search_warm_jobs) = async_channel::bounded::<Vec<String>>(1);
     let (download_tx, download_jobs) = mpsc::channel::<Track>();
@@ -1457,7 +1610,7 @@ pub fn start(
             if !warm_prepared.contains(&id)
                 && let Ok(stream) = warm_resolver.warm_track(&id)
             {
-                warm_prepared.prepare(&id, &stream, warm_engine.as_deref());
+                warm_prepared.prepare(&id, &stream, warm_engine.as_deref(), PREPARED_LEAD_SECS);
             }
         }
     });
@@ -1476,7 +1629,7 @@ pub fn start(
                 if !search_prepared.contains(&id)
                     && let Ok(stream) = search_resolver.warm_track(&id)
                 {
-                    search_prepared.prepare(&id, &stream, search_engine.as_deref());
+                    search_prepared.prepare(&id, &stream, search_engine.as_deref(), PREPARED_LEAD_SECS);
                 }
             }
         }
@@ -1489,16 +1642,53 @@ pub fn start(
     let preload_engine = engine.clone();
     thread::spawn(move || {
         ensure_com_mta();
-        while let Ok((seq, track)) = preload_jobs.recv() {
+        while let Ok(job) = preload_jobs.recv() {
+            let PreloadJob {
+                sequence: seq,
+                track,
+                lead_secs,
+                local_path,
+            } = job;
             if preload_seq.load(Ordering::Acquire) != seq {
                 continue;
             }
-            let result = preload_resolver.warm_track(&track.id);
-            if preload_seq.load(Ordering::Acquire) == seq
-                && let Ok(stream) = &result
+            let result = if let (Some(path), Some(engine)) = (local_path, preload_engine.as_deref())
             {
-                preload_prepared.prepare(&track.id, stream, preload_engine.as_deref());
-            }
+                preload_resolver
+                    .open_local_aac(&path)
+                    .and_then(|stream| {
+                        PreparedAudio::from_mp4(
+                            track.id.clone(),
+                            stream,
+                            None,
+                            engine.mix_format(),
+                            None,
+                            None,
+                            None,
+                            0.,
+                            lead_secs,
+                            false,
+                        )
+                    })
+                    .map(|prepared| {
+                        if preload_seq.load(Ordering::Acquire) == seq {
+                            preload_prepared.put(prepared);
+                        }
+                        None
+                    })
+            } else {
+                preload_resolver.warm_track(&track.id).map(|stream| {
+                    if preload_seq.load(Ordering::Acquire) == seq {
+                        preload_prepared.prepare(
+                            &track.id,
+                            &stream,
+                            preload_engine.as_deref(),
+                            lead_secs,
+                        );
+                    }
+                    Some(stream)
+                })
+            };
             if preload_reply
                 .send(Message::Preloaded(seq, track, result))
                 .is_err()
@@ -1515,6 +1705,7 @@ pub fn start(
         loudness_enabled: true,
         loudness_target_lufs: -14.0,
         loudness_boost: false,
+        blend_seconds: 0,
         engine,
         backend: Backend::None,
         active_token: None,
@@ -1684,6 +1875,7 @@ mod tests {
             loudness_enabled: true,
             loudness_target_lufs: -14.0,
             loudness_boost: false,
+            blend_seconds: 0,
             engine: engine.clone(),
             backend: Backend::None,
             active_token: None,
@@ -1756,8 +1948,8 @@ mod tests {
             ..Default::default()
         };
         tx.send(Message::Preload(Some(track_b.clone()))).unwrap();
-        let (seq, target) = preload_jobs.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(target.id, "standby_b");
+        let job = preload_jobs.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(job.track.id, "standby_b");
 
         if let Some(eng) = &engine {
             let mut prep =
@@ -1768,9 +1960,9 @@ mod tests {
             prepared_cache.put(prep);
         } else {
             tx.send(Message::Preloaded(
-                seq,
+                job.sequence,
                 track_b.clone(),
-                Ok(Stream {
+                Ok(Some(Stream {
                     active: None,
                     url: Some(url_b),
                     format: "local wav",
@@ -1782,7 +1974,7 @@ mod tests {
                     token: None,
                     from_cache: false,
                     timing: None,
-                }),
+                })),
             ))
             .unwrap();
             thread::sleep(Duration::from_millis(200));
@@ -1799,6 +1991,37 @@ mod tests {
             switch_elapsed < Duration::from_millis(80),
             "standby switch took {switch_elapsed:?}"
         );
+
+        if let Some(engine) = &engine {
+            let next = Track {
+                id: "blend_return".into(),
+                title: "Track A".into(),
+                duration: 6,
+                ..Default::default()
+            };
+            prepared_cache.put(
+                PreparedAudio::from_wav(next.id.clone(), &wav_a, engine.mix_format(), 0.0, 2.25)
+                    .unwrap(),
+            );
+            tx.send(Message::SongBlend(2)).unwrap();
+            tx.send(Message::Preload(Some(next.clone()))).unwrap();
+            tx.send(Message::SeekTo(5.8)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                match ui_rx.try_recv() {
+                    Ok(Event::Blended(old, new)) => {
+                        assert_eq!(old.id, "standby_b");
+                        assert_eq!(new.id, next.id);
+                        break;
+                    }
+                    Ok(Event::Ended) => panic!("track ended before the prepared blend"),
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                    _ => {}
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for blend");
+            }
+            wait_until(&|s| s.playing && s.track.as_ref().is_some_and(|t| t.id == next.id));
+        }
 
         let _ = tx.send(Message::Quit);
         let _ = worker.join();

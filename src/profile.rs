@@ -64,6 +64,32 @@ impl Drop for Span {
     }
 }
 
+// Both the renderer and the benchmark command run on the UI thread. Start
+// a fresh interval on each snapshot to exclude the gap before a workload.
+thread_local! {
+    static DRAW_TIMES: std::cell::RefCell<(Option<Instant>, Vec<u64>)> = const {
+        std::cell::RefCell::new((None, Vec::new()))
+    };
+}
+
+pub fn record_draw() {
+    DRAW_TIMES.with_borrow_mut(|(last, intervals)| {
+        let now = Instant::now();
+        if let Some(previous) = last.replace(now) {
+            if intervals.len() < 65_536 {
+                intervals.push(now.duration_since(previous).as_micros() as u64);
+            }
+        }
+    });
+}
+
+pub fn take_draw_intervals() -> Vec<u64> {
+    DRAW_TIMES.with_borrow_mut(|(last, intervals)| {
+        *last = None;
+        std::mem::take(intervals)
+    })
+}
+
 pub fn snapshot() -> serde_json::Value {
     let mut scopes = serde_json::Map::new();
     for site in SITES.lock().unwrap().iter() {

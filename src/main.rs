@@ -258,6 +258,7 @@ struct Desk {
     daily_day: u64,
     mix_discovery: mixes::MixDiscovery,
     mix_jobs: async_channel::Sender<mixes::MixJob>,
+    audience_jobs: async_channel::Sender<Track>,
     stations: [Vec<Track>; 3],
     downloads: downloads::Downloads,
     offline_tracks: Vec<Track>,
@@ -1127,13 +1128,12 @@ impl Desk {
         } else {
             self.elapsed()
         };
-        self.session_taste
-            .record_outcome(track, listen_secs, ended, &self.library.data.taste);
+        self.session_taste.record_outcome(track, listen_secs, ended);
     }
 
     fn request_endless_seed(&mut self, track: &Track) {
         if track.id != "fixture"
-            && !track.artist.is_empty()
+            && !track.id.is_empty()
             && !self.mix_discovery.requested.contains(&track.id)
             && self
                 .mix_jobs
@@ -1141,6 +1141,27 @@ impl Desk {
                 .is_ok()
         {
             self.mix_discovery.requested.insert(track.id.clone());
+        }
+        if track.id != "fixture"
+            && !track.id.is_empty()
+            && !track.artist.is_empty()
+            && !track.title.is_empty()
+            && !self.mix_discovery.audience_requests.contains(&track.id)
+            && self
+                .library
+                .data
+                .taste
+                .audience
+                .get(&track.id)
+                .is_none_or(|data| mixes::current_day().saturating_sub(data.day) >= 7)
+            && let Ok(displaced) = self.audience_jobs.force_send(track.clone())
+        {
+            if let Some(old) = displaced {
+                self.mix_discovery.audience_requests.remove(&old.id);
+            }
+            self.mix_discovery
+                .audience_requests
+                .insert(track.id.clone());
         }
         if let Some(credit) = track.credits().into_iter().next() {
             let key = mixes::identity(&credit.name);
@@ -1156,13 +1177,11 @@ impl Desk {
         }
     }
 
-    fn refresh_endless_queue(&mut self, current_override: Option<&str>) {
+    fn refresh_endless_queue(&mut self, current_override: Option<&Track>) {
         if self.shuffle != ShuffleMode::Endless {
             return;
         }
-        let active_id = current_override
-            .map(str::to_owned)
-            .or_else(|| self.state.track.as_ref().map(|t| t.id.clone()));
+        let current = current_override.or(self.state.track.as_ref());
         self.upcoming = mixes::build_endless_queue(
             &self.session_taste,
             &self.library.data,
@@ -1172,7 +1191,7 @@ impl Desk {
             &self.featured,
             &self.mixes,
             &self.stations,
-            active_id.as_deref(),
+            current,
             &self.queue,
             18,
         );
@@ -1183,10 +1202,20 @@ impl Desk {
     }
 
     fn play_at(&mut self, t: Track, position: f64) {
-        self.play_at_with(t, position, Some(false));
+        self.play_at_with(t, position, Some(false), true);
     }
 
-    fn play_at_with(&mut self, t: Track, position: f64, ended: Option<bool>) {
+    fn play_at_with(&mut self, t: Track, position: f64, ended: Option<bool>, selected: bool) {
+        self.record_track_switch(&t, ended, selected);
+        let message = if position > 0. {
+            Message::Resume(t.clone(), position)
+        } else {
+            Message::Play(t.clone())
+        };
+        let _ = self.player.send(message);
+        self.sync_preload_for(Some(&t));
+    }
+    fn record_track_switch(&mut self, t: &Track, ended: Option<bool>, selected: bool) {
         if let Some(old) = self.state.track.clone().filter(|old| old.id != t.id) {
             if let Some(ended) = ended {
                 self.record_track_outcome(&old, ended);
@@ -1196,21 +1225,35 @@ impl Desk {
                 self.played.remove(0);
             }
         }
-        self.session_taste.record_play(&t);
+        self.session_taste.record_play(t, selected);
         if self.shuffle == ShuffleMode::Endless {
-            self.request_endless_seed(&t);
-            self.refresh_endless_queue(Some(&t.id));
+            self.request_endless_seed(t);
+            self.refresh_endless_queue(Some(t));
         }
         self.close_search();
         self.last_warm = Some(t.id.clone());
-        let message = if position > 0. {
-            Message::Resume(t.clone(), position)
-        } else {
-            Message::Play(t.clone())
-        };
-        let _ = self.player.send(message);
-        self.sync_preload_for(Some(&t));
     }
+
+    fn on_song_blended(&mut self, old: Track, next: Track) {
+        let manual = self.queue.first().is_some_and(|t| t.id == next.id);
+        if manual {
+            self.queue.remove(0);
+        } else if self.upcoming.first().is_some_and(|t| t.id == next.id) {
+            self.upcoming.remove(0);
+        } else if self.queue.is_empty()
+            && self.upcoming.is_empty()
+            && self.repeat == Repeat::All
+            && self.shuffle == ShuffleMode::Off
+            && self.playback_cycle.first().is_some_and(|t| t.id == next.id)
+        {
+            self.upcoming = self.playback_cycle[1..].to_vec();
+        }
+        if self.state.track.as_ref().is_some_and(|t| t.id == old.id) {
+            self.record_track_switch(&next, Some(true), manual);
+        }
+        self.sync_preload_for(Some(&next));
+    }
+
     fn play_from(&mut self, page: Page, i: usize) {
         self.play_from_at(page, i, 0.);
     }
@@ -1251,31 +1294,29 @@ impl Desk {
     fn next(&mut self, ended: bool) {
         if ended && self.repeat == Repeat::One {
             if let Some(t) = self.state.track.clone() {
-                self.play_at_with(t, 0., None);
+                self.play_at_with(t, 0., None, false);
             }
             return;
         }
         if !self.queue.is_empty() {
             let t = self.queue.remove(0);
-            self.play_at_with(t, 0., Some(ended));
+            self.play_at_with(t, 0., Some(ended), true);
             return;
         }
         if self.shuffle == ShuffleMode::Endless {
             if let Some(old) = self.state.track.clone() {
                 self.record_track_outcome(&old, ended);
             }
-            if self.upcoming.is_empty() {
-                self.refresh_endless_queue(None);
-            }
+            self.refresh_endless_queue(None);
             if !self.upcoming.is_empty() {
                 let t = self.upcoming.remove(0);
-                self.play_at_with(t, 0., None);
+                self.play_at_with(t, 0., None, false);
             }
             return;
         }
         if !self.upcoming.is_empty() {
             let t = self.upcoming.remove(0);
-            self.play_at_with(t, 0., Some(ended));
+            self.play_at_with(t, 0., Some(ended), false);
         } else if self.repeat == Repeat::All && !self.playback_cycle.is_empty() {
             self.upcoming.clone_from(&self.playback_cycle);
             if self.shuffle == ShuffleMode::On {
@@ -1291,7 +1332,7 @@ impl Desk {
                 }
             }
             let track = self.upcoming.remove(0);
-            self.play_at_with(track, 0., Some(ended));
+            self.play_at_with(track, 0., Some(ended), false);
         } else if matches!(self.context, Page::Station(_)) {
             self.play_from(self.context, 0);
         }
@@ -1302,6 +1343,11 @@ impl Desk {
         } else if let Some(t) = self.played.pop() {
             if let Some(current) = self.state.track.clone() {
                 self.queue.insert(0, current);
+            }
+            self.session_taste.record_play(&t, true);
+            if self.shuffle == ShuffleMode::Endless {
+                self.request_endless_seed(&t);
+                self.refresh_endless_queue(Some(&t));
             }
             let _ = self.player.send(Message::Play(t.clone()));
             self.sync_preload_for(Some(&t));
@@ -1339,6 +1385,17 @@ impl Desk {
             target_lufs: playback.loudness_target_lufs,
             boost_quiet: playback.loudness_boost,
         });
+    }
+
+    fn set_song_blend(&mut self, seconds: u8) {
+        let seconds = seconds.min(library::MAX_SONG_BLEND_SECONDS);
+        if self.library.data.playback.song_blend_seconds != seconds {
+            self.edit(|lib| {
+                lib.playback.song_blend_seconds = seconds;
+                Ok(())
+            });
+            let _ = self.player.send(Message::SongBlend(seconds));
+        }
     }
 
     fn sync_equalizer(&self) {
@@ -1395,7 +1452,7 @@ impl Desk {
             }
             ShuffleMode::Endless => {
                 if let Some(current) = self.state.track.clone() {
-                    self.session_taste.record_play(&current);
+                    self.session_taste.record_play(&current, true);
                     self.request_endless_seed(&current);
                 }
                 self.refresh_endless_queue(None);
@@ -1454,8 +1511,7 @@ impl Desk {
             }
             Ok(())
         });
-        self.session_taste
-            .record_like(&t, now_liked, &self.library.data.taste);
+        self.session_taste.record_like(&t, now_liked);
         if self.shuffle == ShuffleMode::Endless {
             if now_liked {
                 self.request_endless_seed(&t);
@@ -1835,6 +1891,7 @@ impl Desk {
                     _ => None,
                 };
                 println!("{}", json!({"event":"profile","scopes":profile::snapshot(),
+                    "draw_intervals_us":profile::take_draw_intervals(),
                     "page":self.page_title(self.page), "scroll":f32::from(self.scroll.offset().y),
                     "width":f32::from(window.viewport_size().width), "height":f32::from(window.viewport_size().height),
                     "scale":window.scale_factor(),"fullscreen":window.is_fullscreen(),"detail":detail,
@@ -2276,6 +2333,7 @@ fn run() -> Result<()> {
             boost_quiet: playback.loudness_boost,
         });
     }
+    let _ = player.send(Message::SongBlend(playback.song_blend_seconds));
     if playback.equalizer.enabled {
         let _ = player.send(Message::Equalizer(playback.equalizer));
     }
@@ -2413,6 +2471,7 @@ fn run() -> Result<()> {
                                         desk.sync_discord(cx);
                                     }
                                     Event::Ended => desk.next(true),
+                                    Event::Blended(old, next) => desk.on_song_blended(old, next),
                                     Event::Search(id, result) if id == desk.request => {
                                         desk.apply_search_results(result)
                                     }
@@ -2442,18 +2501,9 @@ fn run() -> Result<()> {
                                                 Ok(())
                                             });
                                         }
-                                        if let Some(track) = desk
-                                            .state
-                                            .track
-                                            .as_ref()
-                                            .filter(|t| t.id == id)
-                                            .cloned()
-                                        {
-                                            desk.session_taste.observe_tempo(&track, bpm);
-                                            if desk.shuffle == ShuffleMode::Endless {
-                                                desk.refresh_endless_queue(None);
-                                                desk.sync_preload();
-                                            }
+                                        if desk.shuffle == ShuffleMode::Endless {
+                                            desk.refresh_endless_queue(None);
+                                            desk.sync_preload();
                                         }
                                     }
                                     Event::MixRadio(seed, Ok(tracks)) => {
@@ -2481,6 +2531,22 @@ fn run() -> Result<()> {
                                             desk.refresh_endless_queue(None);
                                             desk.sync_preload();
                                         }
+                                    }
+                                    Event::Audience(seed, result) => {
+                                        desk.mix_discovery.audience_requests.remove(&seed);
+                                        if let Ok(matches) = result {
+                                            desk.edit(move |lib| {
+                                                matches.save(seed, &mut lib.taste);
+                                                Ok(())
+                                            });
+                                            if desk.shuffle == ShuffleMode::Endless {
+                                                desk.refresh_endless_queue(None);
+                                                desk.sync_preload();
+                                            }
+                                        }
+                                    }
+                                    Event::MixRadio(seed, Err(_)) => {
+                                        desk.mix_discovery.requested.remove(&seed);
                                     }
                                     Event::MixGenres(artist, Ok(genres)) => {
                                         desk.edit(|library| {
@@ -2537,6 +2603,7 @@ fn run() -> Result<()> {
                     mixes,
                     daily_day,
                     mix_discovery,
+                    audience_jobs: mixes::audience::worker(app_catalog.clone(), ui_events_tx.clone()),
                     mix_jobs: mixes::workers(app_catalog.clone(), ui_events_tx.clone()),
                     stations,
                     downloads,

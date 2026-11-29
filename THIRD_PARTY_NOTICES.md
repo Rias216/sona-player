@@ -1,19 +1,19 @@
 # Third-party notices
 
 Sona includes or links the following third-party components. This file is a
-summary; the release folder contains the full license texts under `licenses/`.
+summary; the license collector writes full license texts under `dist/licenses/`.
 
 ## Application framework
 
 **GPUI 0.2.2** — Copyright Zed Industries, Inc. — Apache License 2.0.
-The unmodified crates.io release is pinned by Cargo.lock. Its license is
-collected into `licenses/gpui-0.2.2` with the other Rust dependency licenses.
+Sona vendors the crates.io release with a Windows render-target clear optimization.
+Its license is collected into `dist/licenses/gpui-0.2.2` with the other Rust dependency
+licenses.
 
 ## Fonts
 
 The following fonts are embedded in the executable under the SIL Open Font
-License 1.1. The license texts are in `assets/fonts` and are copied to
-`licenses/fonts` in the release folder.
+License 1.1. The license texts are in `assets/fonts` and must accompany redistributed copies.
 
 | Font | Files |
 | --- | --- |
@@ -36,7 +36,7 @@ compatible licenses. The exact set is pinned by `Cargo.lock`. Run
 .\scripts\collect-licenses.ps1
 ```
 
-to regenerate `licenses/INDEX.md` and copy each crate's license and notice
+to regenerate `dist/licenses/INDEX.md` and copy each crate's license and notice
 files. The index records the SPDX license expression and the files shipped by
 each crate.
 

@@ -32,7 +32,6 @@ use windows::Win32::{
 };
 
 const PROGRESS_PIXEL_STEP: f32 = 0.5;
-const PROGRESS_FRAME_INTERVAL: f64 = 0.025;
 
 pub(crate) struct ProgressDisplay {
     track: String,
@@ -3276,18 +3275,11 @@ impl Desk {
         };
         let now = Instant::now();
         let track_key = track.as_ref().map_or("", |t| t.id.as_str());
-        let seek_bounds = self.seek_bar.get();
         let device_width = self.device_seek_width(window).max(1.);
-        let interactive =
-            seek_bounds.is_some_and(|bounds| bounds.contains(&window.mouse_position()));
         let motion = self.drag_seek.is_none() && !self.library.data.lyrics.reduce_motion;
         let continuous = motion
             && self.state.playing
-            && (!self.benchmark || self.benchmark_foreground)
-            && (interactive
-                || (duration > 0.
-                    && duration * f64::from(PROGRESS_PIXEL_STEP)
-                        <= f64::from(device_width) * PROGRESS_FRAME_INTERVAL));
+            && (!self.benchmark || self.benchmark_foreground);
         if self.progress_display.as_ref().is_none_or(|previous| previous.track != track_key) {
             self.progress_display = Some(ProgressDisplay {
                 track: track_key.to_owned(),
@@ -3305,8 +3297,7 @@ impl Desk {
         } else {
             0.
         };
-        // Keep seek corrections and hovered transport controls animated. Steady
-        // playback can use the media clock directly between visible changes.
+        // Continue easing large clock corrections even if playback pauses during a seek.
         let correcting = motion
             && ((previous.fraction - previous.target).abs() > tolerance
                 || (advance.abs() > tolerance && (advance - clock_advance).abs() > tolerance));
@@ -4497,6 +4488,10 @@ impl Desk {
 impl Render for Desk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         profile_scope!("render");
+        #[cfg(feature = "profiling")]
+        if self.benchmark {
+            crate::profile::record_draw();
+        }
         self.raf_requested = false;
         self.update_sidebar_motion(window);
         let show_lyrics = self.page == Page::Lyrics || self.library.data.lyrics.mini;

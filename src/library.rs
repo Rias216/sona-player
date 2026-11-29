@@ -321,6 +321,8 @@ impl Default for EqualizerPreferences {
     }
 }
 
+pub const MAX_SONG_BLEND_SECONDS: u8 = 6;
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlaybackPreferences {
@@ -332,6 +334,7 @@ pub struct PlaybackPreferences {
     pub loudness_normalization: bool,
     pub loudness_target_lufs: f64,
     pub loudness_boost: bool,
+    pub song_blend_seconds: u8,
     pub equalizer: EqualizerPreferences,
 }
 
@@ -345,6 +348,7 @@ impl Default for PlaybackPreferences {
             loudness_normalization: true,
             loudness_target_lufs: -14.0,
             loudness_boost: false,
+            song_blend_seconds: 0,
             equalizer: EqualizerPreferences::default(),
         }
     }

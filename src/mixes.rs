@@ -1,3 +1,5 @@
+pub mod audience;
+
 use crate::{
     Desk,
     catalog::{Catalog, Track},
@@ -21,6 +23,7 @@ pub struct Taste {
     pub tempos: HashMap<String, f32>,
     pub genres: HashMap<String, Vec<String>>,
     pub radio_cache: HashMap<String, Vec<Track>>,
+    pub audience: HashMap<String, audience::Matches>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -44,6 +47,7 @@ pub struct MixDiscovery {
     pub radio: HashMap<String, Vec<Track>>,
     pub requested: HashSet<String>,
     pub genre_requests: HashSet<String>,
+    pub audience_requests: HashSet<String>,
 }
 
 pub fn identity_into(name: &str, out: &mut String) {
@@ -104,6 +108,65 @@ struct Candidate<'a> {
     tempo_weight: f32,
     taste: f32,
     radio_seed: Option<&'a str>,
+}
+
+fn artist_tempos<'a>(
+    tracks: impl Iterator<Item = &'a Track>,
+    taste: &Taste,
+) -> HashMap<String, Vec<f32>> {
+    let mut artist_tempos = HashMap::<String, Vec<f32>>::new();
+    let mut observed_tempos = HashSet::new();
+    for track in tracks {
+        if let Some(bpm) = taste
+            .tempos
+            .get(&track.id)
+            .copied()
+            .filter(|bpm| (40. ..=240.).contains(bpm))
+            && observed_tempos.insert(track.id.as_str())
+        {
+            artist_tempos.entry(primary(track)).or_default().push(bpm);
+        }
+    }
+    for values in artist_tempos.values_mut() {
+        values.sort_by(f32::total_cmp);
+    }
+    artist_tempos
+}
+
+impl<'a> Candidate<'a> {
+    fn new(track: &'a Track, taste: &Taste, artist_tempos: &HashMap<String, Vec<f32>>) -> Self {
+        let artist = primary(track);
+        let genre = artist_genres_for(&artist, taste)
+            .map(str::to_owned)
+            .collect();
+        let measured_bpm = taste
+            .tempos
+            .get(&track.id)
+            .copied()
+            .filter(|value| (40. ..=240.).contains(value));
+        let inferred_bpm = artist_tempos
+            .get(&artist)
+            .filter(|_| !artist.is_empty())
+            .filter(|values| values.len() >= 2)
+            .map(|values| values[values.len() / 2]);
+        Self {
+            track,
+            artist,
+            genre,
+            bpm: measured_bpm.or(inferred_bpm),
+            tempo_weight: if measured_bpm.is_some() { 1. } else { 0.55 },
+            taste: 0.,
+            radio_seed: None,
+        }
+    }
+    fn with_tags(mut self, tags: &HashMap<&str, &Vec<String>>) -> Self {
+        if let Some(recording) = tags.get(self.track.id.as_str()) {
+            let mut genre = (*recording).clone();
+            genre.extend(self.genre.drain(..).filter(|tag| !recording.contains(tag)));
+            self.genre = genre;
+        }
+        self
+    }
 }
 
 fn genre_affinity(a: &[String], b: &[String]) -> f32 {
@@ -174,22 +237,7 @@ pub fn recommend(
     let mut genre_taste = HashMap::<String, f32>::new();
 
     let taste = &library.taste;
-    let mut artist_tempos = HashMap::<String, Vec<f32>>::new();
-    let mut observed_tempos = HashSet::new();
-    for track in library.recent.iter().chain(&library.liked) {
-        if let Some(bpm) = taste
-            .tempos
-            .get(&track.id)
-            .copied()
-            .filter(|bpm| (40. ..=240.).contains(bpm))
-            && observed_tempos.insert(track.id.as_str())
-        {
-            artist_tempos.entry(primary(track)).or_default().push(bpm);
-        }
-    }
-    for values in artist_tempos.values_mut() {
-        values.sort_by(f32::total_cmp);
-    }
+    let artist_tempos = artist_tempos(library.recent.iter().chain(&library.liked), taste);
     let user_weight = |track: &Track| {
         let recent = history
             .get(track.id.as_str())
@@ -208,28 +256,10 @@ pub fn recommend(
         if !seen.insert(track.id.as_str()) {
             return;
         }
-        let artist = primary(track);
-        let genre = artist_genres_for(&artist, taste)
-            .map(str::to_owned)
-            .collect();
-        let measured_bpm = taste
-            .tempos
-            .get(&track.id)
-            .copied()
-            .filter(|value| (40. ..=240.).contains(value));
-        let inferred_bpm = artist_tempos
-            .get(&artist)
-            .filter(|values| values.len() >= 2)
-            .map(|values| values[values.len() / 2]);
-        pool.push(Candidate {
-            track,
-            artist,
-            genre,
-            bpm: measured_bpm.or(inferred_bpm),
-            tempo_weight: if measured_bpm.is_some() { 1. } else { 0.55 },
-            taste: user_weight(track),
-            radio_seed,
-        });
+        let mut candidate = Candidate::new(track, taste, &artist_tempos);
+        candidate.taste = user_weight(track);
+        candidate.radio_seed = radio_seed;
+        pool.push(candidate);
     };
     for track in library.recent.iter().chain(&library.liked) {
         add(track, None);
@@ -704,13 +734,6 @@ fn artist_genres_for<'a>(
         .chain(curated.iter().copied())
 }
 
-fn track_genres(track: &Track, taste: &Taste) -> Vec<String> {
-    let artist = primary(track);
-    artist_genres_for(&artist, taste)
-        .map(str::to_owned)
-        .collect()
-}
-
 fn daily_jitter(id: &str, salt: u64) -> f32 {
     let mixed =
         (crate::key_hash(id).wrapping_add(salt.wrapping_mul(0x9e3779b97f4a7c15)) >> 17) % 1000;
@@ -888,166 +911,62 @@ pub fn build_stations(
 
 #[derive(Default)]
 pub struct SessionTaste {
-    artist_scores: HashMap<String, f32>,
-    genre_scores: HashMap<String, f32>,
-    target_bpm: Option<f32>,
-    bpm_weight: f32,
-    avoid_bpms: Vec<f32>,
-    skipped_fast: HashSet<String>,
-    completed: HashSet<String>,
-    played_recent: VecDeque<String>,
-    positive_seeds: HashSet<String>,
-    negative_seeds: HashSet<String>,
+    // One vote per recording. The newest intent comes first, including explicit choices
+    // that have no genre or tempo metadata yet.
+    feedback: VecDeque<(Track, f32, Instant)>,
+    played_recent: VecDeque<Track>,
     generation: u64,
 }
 
 impl SessionTaste {
-    fn blend_bpm(&mut self, bpm: f32, weight: f32) {
-        if !(40. ..=240.).contains(&bpm) {
+    fn signal(&mut self, track: &Track, strength: f32) {
+        if track.id.is_empty() || track.id == "fixture" {
             return;
         }
-        self.target_bpm = Some(match self.target_bpm {
-            Some(prev) => {
-                let alpha = (weight / (self.bpm_weight + weight)).clamp(0.18, 0.75);
-                prev + (bpm - prev) * alpha
-            }
-            None => bpm,
-        });
-        self.bpm_weight = (self.bpm_weight + weight).min(10.);
+        self.feedback
+            .retain(|(previous, ..)| previous.id != track.id);
+        self.feedback
+            .push_front((track.clone(), strength, Instant::now()));
+        self.feedback.truncate(8);
+        self.generation = self.generation.wrapping_add(1);
     }
 
-    pub fn record_play(&mut self, track: &Track) {
+    pub fn record_play(&mut self, track: &Track, selected: bool) {
         if track.id == "fixture" || track.id.is_empty() {
             return;
         }
-        self.played_recent.retain(|id| id != &track.id);
-        self.played_recent.push_back(track.id.clone());
+        if self.played_recent.is_empty() {
+            self.generation = fastrand::u64(..);
+        }
+        self.played_recent
+            .retain(|previous| previous.id != track.id);
+        self.played_recent.push_back(track.clone());
         while self.played_recent.len() > 45 {
             self.played_recent.pop_front();
         }
-        if !self.skipped_fast.contains(&track.id) {
-            self.positive_seeds.insert(track.id.clone());
+        if selected {
+            self.signal(track, 1.25);
         }
         self.generation = self.generation.wrapping_add(1);
     }
 
-    pub fn record_outcome(&mut self, track: &Track, listen_secs: f64, ended: bool, taste: &Taste) {
-        if track.id == "fixture" || track.id.is_empty() {
-            return;
-        }
+    pub fn record_outcome(&mut self, track: &Track, listen_secs: f64, ended: bool) {
         let duration = f64::from(track.duration);
-        let ratio = if duration > 0. {
-            listen_secs / duration
-        } else {
-            0.
-        };
-        let completed =
-            ended || (duration > 0. && ratio >= 0.72) || listen_secs >= 120.0;
-        let skipped_fast =
-            !ended && listen_secs < 18.0 && (duration <= 0. || duration > 22.0);
-        let genres = track_genres(track, taste);
-        let bpm = taste
-            .tempos
-            .get(&track.id)
-            .copied()
-            .filter(|v| (40. ..=240.).contains(v));
-
-        if completed {
-            self.skipped_fast.remove(&track.id);
-            self.negative_seeds.remove(&track.id);
-            self.completed.insert(track.id.clone());
-            self.positive_seeds.insert(track.id.clone());
-            for (idx, credit) in track.credits().into_iter().enumerate() {
-                let delta = if idx == 0 { 3.0 } else { 1.6 };
-                let entry = self.artist_scores.entry(identity(&credit.name)).or_default();
-                *entry = (*entry + delta).clamp(-8., 12.);
-            }
-            for (idx, genre) in genres.into_iter().enumerate() {
-                let delta = 2.2 / (1. + idx as f32 * 0.45);
-                let entry = self.genre_scores.entry(genre).or_default();
-                *entry = (*entry + delta).clamp(-6., 10.);
-            }
-            if let Some(bpm) = bpm {
-                self.blend_bpm(bpm, 2.2);
-            }
-        } else if skipped_fast {
-            self.completed.remove(&track.id);
-            self.positive_seeds.remove(&track.id);
-            self.skipped_fast.insert(track.id.clone());
-            self.negative_seeds.insert(track.id.clone());
-            for (idx, credit) in track.credits().into_iter().enumerate() {
-                let delta = if idx == 0 { -2.5 } else { -1.2 };
-                let entry = self.artist_scores.entry(identity(&credit.name)).or_default();
-                *entry = (*entry + delta).clamp(-8., 12.);
-            }
-            for (idx, genre) in genres.into_iter().enumerate() {
-                let delta = -1.1 / (1. + idx as f32 * 0.45);
-                let entry = self.genre_scores.entry(genre).or_default();
-                *entry = (*entry + delta).clamp(-6., 10.);
-            }
-            if let Some(bpm) = bpm {
-                self.avoid_bpms.push(bpm);
-                if self.avoid_bpms.len() > 8 {
-                    self.avoid_bpms.remove(0);
-                }
-            }
-        } else if listen_secs >= 18.0 {
-            for (idx, credit) in track.credits().into_iter().enumerate() {
-                let delta = if idx == 0 { 0.85 } else { 0.45 };
-                let entry = self.artist_scores.entry(identity(&credit.name)).or_default();
-                *entry = (*entry + delta).clamp(-8., 12.);
-            }
-            for (idx, genre) in genres.into_iter().enumerate() {
-                let delta = 0.55 / (1. + idx as f32 * 0.45);
-                let entry = self.genre_scores.entry(genre).or_default();
-                *entry = (*entry + delta).clamp(-6., 10.);
-            }
-            if let Some(bpm) = bpm {
-                self.blend_bpm(bpm, 0.8);
-            }
+        if ended || (duration > 0. && listen_secs >= duration * 0.72) || listen_secs >= 120. {
+            self.signal(track, 1.);
+        } else if listen_secs < 18. && (duration <= 0. || duration > 22.) {
+            self.signal(track, -0.9);
+        } else if listen_secs >= 18. {
+            self.signal(track, 0.35);
         }
-        self.generation = self.generation.wrapping_add(1);
     }
 
-    pub fn record_like(&mut self, track: &Track, liked: bool, taste: &Taste) {
-        if track.id == "fixture" || track.id.is_empty() {
-            return;
-        }
-        let genres = track_genres(track, taste);
-        let bpm = taste
-            .tempos
-            .get(&track.id)
-            .copied()
-            .filter(|v| (40. ..=240.).contains(v));
-        let mult = if liked { 1. } else { -0.5 };
+    pub fn record_like(&mut self, track: &Track, liked: bool) {
         if liked {
-            self.skipped_fast.remove(&track.id);
-            self.negative_seeds.remove(&track.id);
-            self.completed.insert(track.id.clone());
-            self.positive_seeds.insert(track.id.clone());
-            if let Some(bpm) = bpm {
-                self.blend_bpm(bpm, 2.5);
-            }
+            self.signal(track, 1.5);
         } else {
-            self.positive_seeds.remove(&track.id);
-        }
-        for (idx, credit) in track.credits().into_iter().enumerate() {
-            let delta = (if idx == 0 { 3.6 } else { 1.8 }) * mult;
-            let entry = self.artist_scores.entry(identity(&credit.name)).or_default();
-            *entry = (*entry + delta).clamp(-8., 12.);
-        }
-        for (idx, genre) in genres.into_iter().enumerate() {
-            let delta = (2.6 / (1. + idx as f32 * 0.45)) * mult;
-            let entry = self.genre_scores.entry(genre).or_default();
-            *entry = (*entry + delta).clamp(-6., 10.);
-        }
-        self.generation = self.generation.wrapping_add(1);
-    }
-
-    pub fn observe_tempo(&mut self, track: &Track, bpm: f32) {
-        if !self.skipped_fast.contains(&track.id) {
-            self.blend_bpm(bpm, 1.5);
-            self.generation = self.generation.wrapping_add(1);
+            self.feedback
+                .retain(|(previous, ..)| previous.id != track.id);
         }
     }
 }
@@ -1062,7 +981,7 @@ pub fn build_endless_queue(
     featured: &[Track],
     mixes: &[Mix; 3],
     stations: &[Vec<Track>; 3],
-    current_id: Option<&str>,
+    current: Option<&Track>,
     manual_queue: &[Track],
     limit: usize,
 ) -> Vec<Track> {
@@ -1071,55 +990,107 @@ pub fn build_endless_queue(
     let cycle_ids: HashSet<&str> = playback_cycle.iter().map(|t| t.id.as_str()).collect();
     let liked_ids: HashSet<&str> = library.liked.iter().map(|t| t.id.as_str()).collect();
     let recent_ids: HashSet<&str> = library.recent.iter().map(|t| t.id.as_str()).collect();
-    let very_recent_played: HashSet<&str> = session
+    let play_age: HashMap<_, _> = session
         .played_recent
         .iter()
         .rev()
-        .take(5)
-        .map(String::as_str)
+        .enumerate()
+        .map(|(age, track)| (track.id.as_str(), age))
         .collect();
-    let all_recent_played: HashSet<&str> =
-        session.played_recent.iter().map(String::as_str).collect();
+    let current_id = current.map(|track| track.id.as_str());
 
-    struct PoolItem<'a> {
-        track: &'a Track,
-        from_positive_seed: bool,
-        from_negative_seed_only: bool,
+    let taste = &library.taste;
+    let tempos = artist_tempos(
+        library
+            .recent
+            .iter()
+            .chain(&library.liked)
+            .chain(playback_cycle),
+        taste,
+    );
+    let mut recording_tags = HashMap::new();
+    for data in taste.audience.values() {
+        for (id, tags) in &data.tags {
+            // A recording can be discovered through several seeds.
+            recording_tags.entry(id.as_str()).or_insert(tags);
+        }
+    }
+    let mut seeds = HashMap::new();
+    let mut anchors = Vec::new();
+    let mut recency = 1.;
+    let now = Instant::now();
+    for (track, strength, when) in &session.feedback {
+        // After a break, yesterday's skips and discoveries should carry little influence.
+        let half_hours = now.duration_since(*when).as_secs_f32() / 1800.;
+        let weight = strength * recency * (-half_hours).exp2();
+        if weight.abs() < 0.02 {
+            continue;
+        }
+        seeds.insert(track.id.as_str(), weight);
+        anchors.push((
+            Candidate::new(track, taste, &tempos).with_tags(&recording_tags),
+            weight,
+        ));
+        recency *= 0.45;
     }
 
-    let mut pool_map: HashMap<&str, usize> = HashMap::new();
-    let mut pool: Vec<PoolItem<'_>> = Vec::new();
-    let mut insert_track = |track, seed: Option<&str>| {
+    let mut pool: HashMap<&str, (&Track, f32)> = HashMap::new();
+    let mut insert_track = |track, radio_weight: f32| {
         let track: &Track = track;
         if track.id.is_empty()
             || track.id == "fixture"
             || current_id == Some(track.id.as_str())
             || manual_ids.contains(track.id.as_str())
-            || session.skipped_fast.contains(&track.id)
+            || seeds
+                .get(track.id.as_str())
+                .is_some_and(|weight| *weight < 0.)
         {
             return;
         }
-        let pos = seed.is_some_and(|s| session.positive_seeds.contains(s));
-        let neg = seed.is_some_and(|s| session.negative_seeds.contains(s));
-        let index = *pool_map.entry(track.id.as_str()).or_insert_with(|| {
-            let index = pool.len();
-            pool.push(PoolItem {
-                track,
-                from_positive_seed: false,
-                from_negative_seed_only: true,
-            });
-            index
-        });
-        pool[index].from_positive_seed |= pos;
-        pool[index].from_negative_seed_only &= neg && !pos;
+        let entry = pool.entry(track.id.as_str()).or_insert((track, 0.));
+        entry.1 += radio_weight;
     };
 
     for track in playback_cycle {
-        insert_track(track, None);
+        insert_track(track, 0.);
     }
-    for (seed, tracks) in discovery.radio.iter().chain(&library.taste.radio_cache) {
-        for track in tracks {
-            insert_track(track, Some(seed.as_str()));
+    // Live radio supersedes its cached copy. Agreement across distinct recent
+    // seeds is evidence even for a new artist with no known tags or measured BPM.
+    for (seed, tracks) in discovery.radio.iter().chain(
+        taste
+            .radio_cache
+            .iter()
+            .filter(|(id, _)| !discovery.radio.contains_key(*id)),
+    ) {
+        // Skipping several songs from the same radio should cool that whole
+        // direction, even when those artists have no tags or tempo data.
+        let related_feedback: f32 = tracks
+            .iter()
+            .enumerate()
+            .filter_map(|(rank, t)| {
+                seeds
+                    .get(t.id.as_str())
+                    .map(|weight| weight / (1. + rank as f32 * 0.08))
+            })
+            .sum();
+        let weight = seeds.get(seed.as_str()).copied().unwrap_or_default()
+            + 0.5 * related_feedback.clamp(-2., 2.);
+        for (rank, track) in tracks.iter().enumerate() {
+            insert_track(track, weight / (1. + rank as f32 * 0.08));
+        }
+    }
+    let mut fan_artists = HashMap::<&str, f32>::new();
+    for (seed, weight) in &seeds {
+        if let Some(data) = taste.audience.get(*seed) {
+            for (rank, artist) in data.artists.iter().enumerate() {
+                *fan_artists.entry(artist).or_default() += weight / (1. + rank as f32 * 0.18);
+            }
+            for (rank, track) in data.recordings.iter().enumerate() {
+                insert_track(track, 1.45 * weight / (1. + rank as f32 * 0.18));
+            }
+            for track in &data.artist_tracks {
+                insert_track(track, 0.);
+            }
         }
     }
     for track in library
@@ -1131,97 +1102,51 @@ pub fn build_endless_queue(
         .chain(featured)
         .chain(starters)
     {
-        insert_track(track, None);
+        insert_track(track, 0.);
     }
 
-    let fresh_count = pool
-        .iter()
-        .filter(|item| !all_recent_played.contains(item.track.id.as_str()))
-        .count();
-    let allow_older_played = fresh_count < limit;
-
-    let mut artist_tempos: HashMap<String, f32> = HashMap::new();
-    let mut artist_bpm_lists: HashMap<String, Vec<f32>> = HashMap::new();
-    for track in library
-        .recent
-        .iter()
-        .chain(&library.liked)
-        .chain(playback_cycle)
-    {
-        if let Some(bpm) = library
-            .taste
-            .tempos
-            .get(&track.id)
-            .copied()
-            .filter(|v| (40. ..=240.).contains(v))
-        {
-            artist_bpm_lists
-                .entry(primary(track))
-                .or_default()
-                .push(bpm);
-        }
-    }
-    for (artist, mut vals) in artist_bpm_lists {
-        vals.sort_by(f32::total_cmp);
-        if let Some(&med) = vals.get(vals.len() / 2) {
-            artist_tempos.insert(artist, med);
-        }
-    }
-
-    struct ScoredTrack<'a> {
-        track: &'a Track,
-        artist: String,
-        score: f32,
-    }
-    let mut id_scratch = String::with_capacity(64);
+    let mut tag_counts = HashMap::<String, usize>::new();
+    let mut tagged = 0;
+    let pool: Vec<_> = pool
+        .into_values()
+        .map(|(track, weight)| {
+            let item = Candidate::new(track, taste, &tempos).with_tags(&recording_tags);
+            if !item.genre.is_empty() {
+                tagged += 1;
+                for tag in &item.genre {
+                    *tag_counts.entry(tag.clone()).or_default() += 1;
+                }
+            }
+            (item, weight)
+        })
+        .collect();
     let mut candidates: Vec<_> = pool
         .into_iter()
-        .filter(|item| {
-            let id = item.track.id.as_str();
-            !very_recent_played.contains(id)
-                && (allow_older_played || !all_recent_played.contains(id))
-        })
-        .map(|item| {
-            let t = item.track;
-            let artist = primary(t);
-            let artist_score = t
-                .credit_names()
-                .filter_map(|name| {
-                    identity_into(name, &mut id_scratch);
-                    session.artist_scores.get(id_scratch.as_str()).copied()
-                })
-                .sum::<f32>()
-                .clamp(-6., 9.);
-            let genre_score = artist_genres_for(&artist, &library.taste)
-                .filter_map(|g| session.genre_scores.get(g).copied())
-                .sum::<f32>()
-                .clamp(-3., 6.);
-            let bpm = library
-                .taste
-                .tempos
-                .get(&t.id)
-                .copied()
-                .or_else(|| artist_tempos.get(&artist).copied());
-            let bpm_boost = session
-                .target_bpm
-                .map_or(0., |target| tempo_affinity(bpm, Some(target)) * 3.2);
-            let avoid_penalty = if let Some(cand_bpm) = bpm {
-                session
-                    .avoid_bpms
+        .map(|(mut candidate, radio_weight)| {
+            let t = candidate.track;
+            let mut mood_score = 0.;
+            for (anchor, weight) in &anchors {
+                let artist_match =
+                    !candidate.artist.is_empty() && candidate.artist == anchor.artist;
+                // A shared niche tag distinguishes two songs more than a tag
+                // carried by almost everything in this particular pool.
+                let genres = anchor
+                    .genre
                     .iter()
-                    .map(|&bad| tempo_affinity(Some(cand_bpm), Some(bad)))
-                    .fold(0., f32::max)
-                    * 1.4
-            } else {
-                0.
-            };
-            let seed_score = if item.from_positive_seed {
-                2.3
-            } else if item.from_negative_seed_only {
-                -2.2
-            } else {
-                0.
-            };
+                    .enumerate()
+                    .filter(|(_, tag)| candidate.genre.contains(tag))
+                    .map(|(rank, tag)| {
+                        let count = tag_counts.get(tag).copied().unwrap_or(0);
+                        let rarity = ((tagged + 1) as f32 / (count + 1) as f32).log2().min(3.);
+                        (0.55 + 0.5 * rarity) / (1. + rank as f32 * 0.25)
+                    })
+                    .sum::<f32>()
+                    .min(2.5);
+                let tempo = candidate.tempo_weight.min(anchor.tempo_weight)
+                    * tempo_affinity(candidate.bpm, anchor.bpm);
+                mood_score +=
+                    weight * (3. * genres + 1.2 * tempo + if artist_match { 2. } else { 0. });
+            }
             let context_score = if cycle_ids.contains(t.id.as_str()) {
                 1.1
             } else {
@@ -1234,57 +1159,87 @@ pub fn build_endless_queue(
             } else {
                 0.
             };
-            let jitter = daily_jitter(&t.id, session.generation.wrapping_add(37)) * 0.85;
-            let score = artist_score + genre_score + bpm_boost - avoid_penalty
-                + seed_score
+            let jitter =
+                fastrand::Rng::with_seed(crate::key_hash(&t.id) ^ session.generation).f32();
+            let age = play_age.get(t.id.as_str()).copied();
+            let repeat_cost = age.map_or(0., |age| 4. / (1. + age as f32 * 0.12));
+            candidate.taste = mood_score
+                + 5. * t
+                    .credit_names()
+                    .filter_map(|name| fan_artists.get(identity(name).as_str()).copied())
+                    .fold(0., |score: f32, weight| {
+                        if weight.abs() > score.abs() {
+                            weight
+                        } else {
+                            score
+                        }
+                    })
+                    .clamp(-2., 2.)
+                + 5. * radio_weight.clamp(-2., 2.)
                 + context_score
                 + lib_score
-                + jitter;
-            ScoredTrack {
-                track: t,
-                artist,
-                score,
-            }
+                + jitter
+                - repeat_cost;
+            // Reuse the oldest of the last five only when the pool is exhausted.
+            let freshness = age.unwrap_or(5).min(5);
+            (freshness, candidate)
         })
         .collect();
 
-    let mut chosen: Vec<ScoredTrack<'_>> = Vec::with_capacity(limit);
-    while chosen.len() < limit && !candidates.is_empty() {
-        let best_idx = candidates
+    // Seed the transition window with the tracks that actually precede autoplay.
+    let mut window: VecDeque<_> = manual_queue
+        .iter()
+        .rev()
+        .chain(current)
+        .chain(
+            session
+                .played_recent
+                .iter()
+                .rev()
+                .filter(|t| Some(t.id.as_str()) != current_id),
+        )
+        .take(4)
+        .map(|t| Candidate::new(t, taste, &tempos))
+        .collect();
+    let mut queue = Vec::with_capacity(limit.min(candidates.len()));
+    while queue.len() < limit && !candidates.is_empty() {
+        let best = candidates
             .iter()
             .enumerate()
-            .map(|(index, item)| {
-                let artist = &item.artist;
-                let album = &item.track.album;
-                let recent_artist = chosen
-                    .iter()
-                    .rev()
-                    .take(4)
-                    .filter(|c| !artist.is_empty() && c.artist == *artist)
-                    .count() as f32;
-                let same_last = chosen
-                    .last()
-                    .is_some_and(|c| !artist.is_empty() && c.artist == *artist);
-                let recent_album = chosen
-                    .iter()
-                    .rev()
-                    .take(4)
-                    .filter(|c| !album.is_empty() && c.track.album.eq_ignore_ascii_case(album))
-                    .count() as f32;
-                let score = item.score
-                    - recent_artist * 2.2
-                    - recent_album * 1.4
-                    - if same_last { 3.2 } else { 0. };
-                (index, score)
+            .map(|(index, (age, item))| {
+                let mut score = item.taste;
+                if let Some(last) = window.front().filter(|last| {
+                    seeds
+                        .get(last.track.id.as_str())
+                        .is_none_or(|weight| *weight >= 0.)
+                }) {
+                    score += genre_affinity(&last.genre, &item.genre)
+                        + 1.5
+                            * last.tempo_weight.min(item.tempo_weight)
+                            * tempo_affinity(last.bpm, item.bpm);
+                }
+                for (prior, weight) in window.iter().zip([1., 0.55, 0.3, 0.15]) {
+                    if !item.artist.is_empty() && prior.artist == item.artist {
+                        score -= 6. * weight;
+                    }
+                    if same_album(prior, item) {
+                        score -= 2. * weight;
+                    }
+                }
+                (index, *age, score, item.track.id.as_str())
             })
-            .max_by(|(_, left), (_, right)| left.total_cmp(right))
-            .map(|(i, _)| i);
-        let Some(idx) = best_idx else {
-            break;
-        };
-        chosen.push(candidates.swap_remove(idx));
+            .max_by(|a, b| {
+                a.1.cmp(&b.1)
+                    .then_with(|| a.2.total_cmp(&b.2))
+                    .then_with(|| a.3.cmp(b.3))
+            });
+        let Some((index, ..)) = best else { break };
+        let (_, next) = candidates.swap_remove(index);
+        queue.push(next.track.clone());
+        window.push_front(next);
+        window.truncate(4);
     }
-    chosen.into_iter().map(|item| item.track.clone()).collect()
+    queue
 }
 
 #[cfg(test)]
@@ -1305,9 +1260,18 @@ mod tests {
     #[test]
     fn endless_queue_penalizes_fast_skips_and_favors_full_listens_and_bpm() {
         let mut library = Library::default();
-        library.taste.genres.insert("kavinsky".into(), vec!["synthwave".into()]);
-        library.taste.genres.insert("the midnight".into(), vec!["synthwave".into()]);
-        library.taste.genres.insert("bladee".into(), vec!["cloud rap".into()]);
+        library
+            .taste
+            .genres
+            .insert("kavinsky".into(), vec!["synthwave".into()]);
+        library
+            .taste
+            .genres
+            .insert("the midnight".into(), vec!["synthwave".into()]);
+        library
+            .taste
+            .genres
+            .insert("bladee".into(), vec!["cloud rap".into()]);
         library.taste.tempos.insert("seed_synth".into(), 120.0);
         library.taste.tempos.insert("match_bpm".into(), 121.0);
         library.taste.tempos.insert("far_bpm".into(), 172.0);
@@ -1319,8 +1283,8 @@ mod tests {
         let far_bpm = track("far_bpm", "Other Artist", "Other Album", 210);
 
         let mut session = SessionTaste::default();
-        session.record_outcome(&seed, 230.0, true, &library.taste);
-        session.record_outcome(&skipped, 5.0, false, &library.taste);
+        session.record_outcome(&seed, 230.0, true);
+        session.record_outcome(&skipped, 5.0, false);
 
         let pool = vec![skipped.clone(), far_bpm.clone(), match_bpm.clone()];
         let discovery = MixDiscovery::default();
@@ -1335,13 +1299,55 @@ mod tests {
             &[],
             &empty_mixes,
             &empty_stations,
-            Some("seed_synth"),
+            Some(&seed),
             &[],
             10,
         );
 
         assert!(!queue.iter().any(|t| t.id == "skipped"));
         assert_eq!(queue.first().map(|t| t.id.as_str()), Some("match_bpm"));
+    }
+
+    #[test]
+    fn endless_queue_follows_a_change_of_mind_without_track_tags() {
+        let old = track("old", "First seed", "", 200);
+        let new = track("new", "Second seed", "", 200);
+        let first = track("first", "First discovery", "", 200);
+        let second = track("second", "Second discovery", "", 200);
+        let mut discovery = MixDiscovery::default();
+        discovery.radio.insert(old.id.clone(), vec![first.clone()]);
+        discovery.radio.insert(new.id.clone(), vec![second.clone()]);
+        let mut library = Library::default();
+        library.taste.radio_cache.clone_from(&discovery.radio);
+        let next = |session: &SessionTaste| {
+            build_endless_queue(
+                session,
+                &library,
+                &discovery,
+                &[],
+                &[],
+                &[],
+                &Default::default(),
+                &Default::default(),
+                None,
+                &[],
+                1,
+            )
+            .remove(0)
+        };
+
+        for salt in 0..32 {
+            let mut session = SessionTaste::default();
+            session.record_play(&old, true);
+            session.generation = salt;
+            assert_eq!(next(&session).id, first.id);
+            session.record_play(&new, false);
+            assert_eq!(next(&session).id, first.id);
+            session.record_play(&new, true);
+            assert_eq!(next(&session).id, second.id);
+            session.record_outcome(&new, 5., false);
+            assert_eq!(next(&session).id, first.id);
+        }
     }
 
     #[test]

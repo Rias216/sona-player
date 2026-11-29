@@ -15,7 +15,7 @@ flate2 = "1"
 # Windows-only build: the Linux/macOS default features (wayland, x11,
 # font-kit) are not needed, and the manifest is owned by build.rs so we can
 # declare the supported OS, DPI mode, execution level and long-path support.
-gpui = { version = "=0.2.2", default-features = false }
+gpui = { version = "=0.2.2", path = "vendor/gpui", default-features = false }
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2"] }

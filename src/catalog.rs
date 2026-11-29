@@ -877,10 +877,7 @@ impl Catalog {
         } else {
             std::thread::scope(|scope| {
                 let artists = scope.spawn(|| self.search_artists(q));
-                let songs = self.post_innertube(
-                    "search",
-                    json!({"query": q, "params": "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"}),
-                );
+                let songs = self.song_search_response(q);
                 (songs, artists.join().expect("artist search worker"))
             })
         };
@@ -898,6 +895,19 @@ impl Catalog {
             tracks,
             artists: artists.unwrap_or_default(),
         })
+    }
+
+    fn song_search_response(&self, query: &str) -> Result<Value> {
+        self.post_innertube(
+            "search",
+            json!({"query": query, "params": "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"}),
+        )
+    }
+
+    pub fn search_songs(&self, query: &str) -> Result<Vec<Track>> {
+        let mut tracks = Vec::new();
+        walk(&self.song_search_response(query)?, &mut HashSet::new(), &mut tracks);
+        Ok(tracks)
     }
 
     pub fn radio_for(&self, track: &Track) -> Result<Vec<Track>> {

@@ -1,8 +1,9 @@
 use super::*;
 use crate::lyrics::{
-    Background, Blur, Look, Morph, PrecomputedGlyph, PrecomputedLyric, Scene, ShapedLyric, Version,
+    Background, Blur, Look, Morph, PaintedLyric, PrecomputedGlyph, PrecomputedLyric, Scene,
+    ShapedLyric, Version,
 };
-use gpui::{Canvas, LineLayout, TextRun};
+use gpui::{Canvas, LineLayout, Point, TextRun, size};
 use std::{f32::consts::TAU, time::Instant};
 use unicode_linebreak::linebreaks;
 use unicode_segmentation::UnicodeSegmentation;
@@ -50,6 +51,11 @@ struct TheaterWords {
     emphasis: f32,
     inactive: f32,
     glow: f32,
+    capture: std::rc::Rc<std::cell::RefCell<Vec<PaintedLyric>>>,
+    index: usize,
+    active: bool,
+    reveal: Option<(Instant, usize)>,
+    insets: (f32, f32),
 }
 
 fn rebalance_lyric_end(
@@ -239,6 +245,81 @@ impl TheaterWords {
                     return;
                 }
                 let color = window.text_style().color;
+                self.capture.borrow_mut().push(PaintedLyric {
+                    active: self.active,
+                    bounds,
+                    viewport: mask,
+                    lyric: std::rc::Rc::clone(&lyric),
+                    font_size: self.font_size,
+                    line_height: self.line_height,
+                    alpha: color.a,
+                });
+                if let Some((since, first)) = self.reveal {
+                    let elapsed = since.elapsed().as_secs_f32() * 1000.;
+                    let rank = self.index.abs_diff(first);
+                    let mapped = (first..first + 3).contains(&self.index);
+                    let delay = if mapped {
+                        rank as f32 * 32.
+                    } else {
+                        180. + rank.min(6) as f32 * 28.
+                    };
+                    let duration = if mapped { 700. } else { 400. };
+                    let t = ((elapsed - delay) / duration).clamp(0., 1.);
+                    if t < 1. {
+                        let target = PaintedLyric {
+                            active: self.active,
+                            bounds,
+                            viewport: mask,
+                            lyric: std::rc::Rc::clone(&lyric),
+                            font_size: self.font_size,
+                            line_height: self.line_height,
+                            alpha: color.a,
+                        };
+                        let bar = lyric_bar(mask, self.insets, rank.min(2));
+                        let motion = lyric_curve(t, 0.22, 0.7, 0.18, 1.);
+                        let origin = if mapped {
+                            bar.origin + (bounds.origin - bar.origin) * motion
+                        } else {
+                            bounds.origin
+                        };
+                        if mapped {
+                            let rect = Bounds {
+                                origin,
+                                size: bar.size
+                                    + (bounds.size - bar.size).map(|value| value * motion),
+                            };
+                            paint_lyric_bar(rect, 1. - motion, t, window);
+                        }
+                        let opacity = if mapped {
+                            if t < 0.24 {
+                                t * 0.5
+                            } else {
+                                0.12 + 0.88 * ((t - 0.24) / 0.58).clamp(0., 1.)
+                            }
+                        } else {
+                            motion
+                        };
+                        if let Some(snapshot) = self.capture.borrow_mut().last_mut() {
+                            snapshot.bounds.origin = origin;
+                            snapshot.alpha *= opacity;
+                        }
+                        let clip = if mapped {
+                            Some(gpui::ContentMask {
+                                bounds: Bounds {
+                                    origin,
+                                    size: bar.size
+                                        + (bounds.size - bar.size).map(|value| value * motion),
+                                },
+                            })
+                        } else {
+                            None
+                        };
+                        window.with_content_mask(clip, |window| {
+                            paint_morph_words(&target, origin, opacity, 8. * (1. - motion), window);
+                        });
+                        return;
+                    }
+                }
                 let mut paint = |dx, dy, color, effect: bool| {
                     let origin = bounds.origin + point(gpui::px(dx), self.shift + gpui::px(dy));
                     let mut cached_row = u16::MAX;
@@ -304,6 +385,106 @@ fn progress(since: Instant, duration: u16) -> f32 {
     }
 }
 
+// The extension uses these two CSS curves for the word/bar handoff.
+fn lyric_curve(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    let bezier = |u: f32, a: f32, b: f32| {
+        3. * (1. - u).powi(2) * u * a + 3. * (1. - u) * u * u * b + u.powi(3)
+    };
+    let (mut low, mut high) = (0., 1.);
+    for _ in 0..12 {
+        let mid = (low + high) * 0.5;
+        if bezier(mid, x1, x2) < t {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    bezier((low + high) * 0.5, y1, y2)
+}
+
+fn lyric_bar(viewport: Bounds<Pixels>, insets: (f32, f32), index: usize) -> Bounds<Pixels> {
+    let width = (f32::from(viewport.size.width) - insets.0 - insets.1).clamp(0., 520.);
+    Bounds::new(
+        viewport.origin
+            + point(
+                gpui::px(insets.0),
+                viewport.size.height * 0.5 + gpui::px(40. + index as f32 * 30.),
+            ),
+        size(gpui::px(width * [0.88, 1., 0.64][index]), gpui::px(12.)),
+    )
+}
+
+fn paint_lyric_bar(bounds: Bounds<Pixels>, opacity: f32, phase: f32, window: &mut Window) {
+    window.paint_quad(
+        gpui::fill(bounds, alpha_color(0xffffff, 0.045 * opacity)).corner_radii(gpui::px(20.)),
+    );
+    let half = bounds.size.width * 0.35;
+    let center = bounds.origin.x + bounds.size.width * (phase.rem_euclid(1.) * 2. - 0.5);
+    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+        for (start, from, to) in [(center - half, 0., 0.085), (center, 0.085, 0.)] {
+            let stripe = Bounds::new(
+                point(start, bounds.origin.y),
+                size(half, bounds.size.height),
+            );
+            window.paint_quad(gpui::fill(
+                stripe,
+                linear_gradient(
+                    90.,
+                    linear_color_stop(alpha_color(0xffffff, from * opacity), 0.),
+                    linear_color_stop(alpha_color(0xffffff, to * opacity), 1.),
+                ),
+            ));
+        }
+    });
+}
+
+fn paint_morph_words(
+    row: &PaintedLyric,
+    origin: Point<Pixels>,
+    opacity: f32,
+    blur: f32,
+    window: &mut Window,
+) {
+    if opacity <= 0.001 {
+        return;
+    }
+    // GPUI paints cached glyph masks rather than CSS filters. A small fixed set
+    // of soft taps keeps the dissolve bounded without reshaping or rasterizing text.
+    let soft = blur > 0.5;
+    let taps: &[(f32, f32)] = if soft {
+        &[(0., 0.), (-0.55, 0.), (0.55, 0.), (0., -0.55), (0., 0.55)]
+    } else {
+        &[(0., 0.)]
+    };
+    for &(dx, dy) in taps {
+        let color = alpha_color(0xffffff, row.alpha * opacity / taps.len() as f32).into();
+        for glyph in &row.lyric.glyphs {
+            let r = usize::from(glyph.row);
+            let position = origin
+                + point(
+                    glyph.x + gpui::px(dx * blur),
+                    row.line_height * (r as f32 + 0.5)
+                        + row.lyric.row_baselines[r]
+                        + gpui::px(dy * blur),
+                );
+            if glyph.is_emoji {
+                if dx == 0. && dy == 0. && opacity > 0.5 {
+                    let _ =
+                        window.paint_emoji(position, glyph.font_id, glyph.glyph_id, row.font_size);
+                }
+            } else {
+                let _ = window.paint_glyph(
+                    position,
+                    glyph.font_id,
+                    glyph.glyph_id,
+                    row.font_size,
+                    color,
+                );
+            }
+        }
+    }
+}
+
 fn theater_button(
     id: impl Into<ElementId>,
     name: impl Into<SharedString>,
@@ -331,7 +512,11 @@ fn theater_button(
         } else {
             alpha_color(0xffffff, 0.06)
         })
-        .text_color(if active { rgb(TEXT) } else { alpha_color(0xf4f2ff, 0.80) })
+        .text_color(if active {
+            rgb(TEXT)
+        } else {
+            alpha_color(0xf4f2ff, 0.80)
+        })
         .hover(|el| {
             el.bg(if active {
                 alpha_color(ACCENT, 0.30)
@@ -1350,69 +1535,71 @@ fn backdrop(
     // With no visible tiles, avoid submitting transparent screen-sized sprites.
     if opacity > 0. && (artwork.is_some() || !soft_layers) {
         layer = match look.background {
-        Background::Fluid => layer
-            .child(tile(0, -0.30, -0.52, 1.43, 1.71, 0., 0.98))
-            .child(tile(1, 0.31, -0.26, 1.45, 1.52, 0., 0.91))
-            .child(tile(2, -0.15, 0.08, 1.73, 1.54, 0., 0.88)),
-        Background::Grid | Background::Mosaic => {
-            let stagger = look.background == Background::Mosaic;
-            layer.children((0..20).map(|slot| {
-                let i = slot % 5;
-                let j = slot / 5;
-                let x = i as f32 * 0.25 - 0.14 + if stagger && j % 2 == 0 { 0.12 } else { 0. };
+            Background::Fluid => layer
+                .child(tile(0, -0.30, -0.52, 1.43, 1.71, 0., 0.98))
+                .child(tile(1, 0.31, -0.26, 1.45, 1.52, 0., 0.91))
+                .child(tile(2, -0.15, 0.08, 1.73, 1.54, 0., 0.88)),
+            Background::Grid | Background::Mosaic => {
+                let stagger = look.background == Background::Mosaic;
+                layer.children((0..20).map(|slot| {
+                    let i = slot % 5;
+                    let j = slot / 5;
+                    let x = i as f32 * 0.25 - 0.14 + if stagger && j % 2 == 0 { 0.12 } else { 0. };
+                    tile(
+                        slot,
+                        x,
+                        j as f32 * 0.33 - 0.18,
+                        0.23,
+                        0.30,
+                        if stagger { 24. } else { 4. },
+                        0.8,
+                    )
+                }))
+            }
+            Background::Strips => layer.children((0..7).map(|slot| {
                 tile(
                     slot,
-                    x,
-                    j as f32 * 0.33 - 0.18,
-                    0.23,
-                    0.30,
-                    if stagger { 24. } else { 4. },
-                    0.8,
+                    slot as f32 * 0.20 - 0.15,
+                    if slot % 2 == 0 { -0.24 } else { -0.09 },
+                    0.185,
+                    1.27,
+                    8.,
+                    0.87,
                 )
-            }))
-        }
-        Background::Strips => layer.children((0..7).map(|slot| {
-            tile(
-                slot,
-                slot as f32 * 0.20 - 0.15,
-                if slot % 2 == 0 { -0.24 } else { -0.09 },
-                0.185,
-                1.27,
-                8.,
-                0.87,
-            )
-        })),
-        Background::Orbit => layer.children((0..8).map(|slot| {
-            let angle = slot as f32 * TAU / 8. + phase;
-            tile(
-                slot,
-                0.35 + angle.cos() * 0.46,
-                0.26 + angle.sin() * 0.52,
-                0.29,
-                0.47,
-                180.,
-                0.87,
-            )
-        })),
-        Background::Aurora => layer
-            .child(tile(0, -0.38, -0.31, 1.90, 0.96, 0., 0.96))
-            .child(tile(1, 0.18, 0.08, 1.45, 0.91, 0., 0.92))
-            .child(tile(2, -0.31, 0.40, 1.83, 0.92, 0., 0.90)),
-        Background::Prism => layer
-            .child(tile(0, -0.20, -0.20, 1.35, 1.50, 0., 0.53))
-            .child(tile(1, 0.57, -0.20, 0.63, 0.84, 38., 0.83))
-            .child(tile(2, -0.12, 0.54, 0.76, 0.65, 38., 0.83)),
-        Background::Focus => layer.child(tile(0, -0.17, -0.21, 1.34, 1.50, 0., 0.85)),
-    };
+            })),
+            Background::Orbit => layer.children((0..8).map(|slot| {
+                let angle = slot as f32 * TAU / 8. + phase;
+                tile(
+                    slot,
+                    0.35 + angle.cos() * 0.46,
+                    0.26 + angle.sin() * 0.52,
+                    0.29,
+                    0.47,
+                    180.,
+                    0.87,
+                )
+            })),
+            Background::Aurora => layer
+                .child(tile(0, -0.38, -0.31, 1.90, 0.96, 0., 0.96))
+                .child(tile(1, 0.18, 0.08, 1.45, 0.91, 0., 0.92))
+                .child(tile(2, -0.31, 0.40, 1.83, 0.92, 0., 0.90)),
+            Background::Prism => layer
+                .child(tile(0, -0.20, -0.20, 1.35, 1.50, 0., 0.53))
+                .child(tile(1, 0.57, -0.20, 0.63, 0.84, 38., 0.83))
+                .child(tile(2, -0.12, 0.54, 0.76, 0.65, 38., 0.83)),
+            Background::Focus => layer.child(tile(0, -0.17, -0.21, 1.34, 1.50, 0., 0.85)),
+        };
     }
     let tint = |color: u32, alpha: f32| alpha_color(color, alpha * opacity);
     let shade = f32::from(look.shade.min(100)) / 100.;
     layer
-        .when(opacity > 0., |el| el.child(div().absolute().inset_0().bg(linear_gradient(
-            115. + phase.sin() * 12.,
-            linear_color_stop(tint(colors[0], 0.34 + pulse * 0.09), 0.),
-            linear_color_stop(tint(colors[1], 0.27), 1.),
-        ))))
+        .when(opacity > 0., |el| {
+            el.child(div().absolute().inset_0().bg(linear_gradient(
+                115. + phase.sin() * 12.,
+                linear_color_stop(tint(colors[0], 0.34 + pulse * 0.09), 0.),
+                linear_color_stop(tint(colors[1], 0.27), 1.),
+            )))
+        })
         .child(div().absolute().inset_0().bg(linear_gradient(
             179.,
             linear_color_stop(alpha_color(0x0a0917, 0.19 + shade * 0.20), 0.),
@@ -1669,6 +1856,21 @@ impl Desk {
         let version = track.as_ref().and_then(|track| self.lyrics_version(track));
         let version_id = version.as_ref().map_or("", |version| version.id.as_str());
         let track_changed = self.theater.track_id != id;
+        if reduced {
+            self.theater.lyric_loading = None;
+            self.theater.lyric_reveal = None;
+            self.theater.outgoing_lyrics.clear();
+        }
+        if track_changed {
+            self.theater.outgoing_lyrics = if !reduced && self.theater.last_frame.is_some() {
+                self.theater.painted_lyrics.borrow().clone()
+            } else {
+                Vec::new()
+            };
+            self.theater.painted_lyrics.borrow_mut().clear();
+            self.theater.lyric_loading = (!reduced && track.is_some()).then_some(now);
+            self.theater.lyric_reveal = None;
+        }
         if track_changed || self.theater.version != version_id {
             self.theater.track_id = id.into();
             self.theater.version = version_id.into();
@@ -1909,7 +2111,39 @@ impl Desk {
             .pt(gpui::px(44.))
             .flex()
             .flex_col();
-        if let Some((track, version)) = track.as_ref().zip(version) {
+        let loading = track
+            .as_ref()
+            .and_then(|track| self.lyrics.entry(&track.id))
+            .is_some_and(|entry| entry.loading());
+        if !reduced && version.is_none() && loading && self.theater.lyric_loading.is_none() {
+            self.theater.lyric_loading = Some(now);
+            self.theater.lyric_reveal = None;
+        }
+        let departing = self.theater.lyric_loading.is_some_and(|since| {
+            !self.theater.outgoing_lyrics.is_empty() && since.elapsed() < Duration::from_millis(616)
+        });
+        if !departing && (version.is_some() || !loading) {
+            if self.theater.lyric_loading.take().is_some() && !reduced && version.is_some() {
+                self.theater.lyric_reveal = Some(now);
+            }
+            self.theater.outgoing_lyrics.clear();
+        }
+        if self
+            .theater
+            .lyric_reveal
+            .is_some_and(|since| since.elapsed() >= Duration::from_millis(1000))
+        {
+            self.theater.lyric_reveal = None;
+        }
+        if !reduced
+            && (departing || loading && version.is_none() || self.theater.lyric_reveal.is_some())
+        {
+            window.request_animation_frame();
+            self.raf_requested = true;
+        }
+        if departing || version.is_none() && loading {
+            content = content.child(self.theater_lyric_loader(reduced, window));
+        } else if let Some((track, version)) = track.as_ref().zip(version) {
             if version.instrumental {
                 content = content.child(Self::theater_empty("Instrumental track", window));
             } else {
@@ -1965,6 +2199,112 @@ impl Desk {
             synced,
         );
         (size, left, right, pane_width)
+    }
+
+    fn theater_lyric_loader(&self, reduced: bool, window: &Window) -> Div {
+        let (_, left, right, _) = self.theater_text_metrics(window, true);
+        let insets = (left + 8., right + 8.);
+        let outgoing = self.theater.outgoing_lyrics.clone();
+        let elapsed = self
+            .theater
+            .lyric_loading
+            .map_or(0., |since| since.elapsed().as_secs_f32() * 1000.);
+        let first = outgoing
+            .iter()
+            .position(|row| row.active)
+            .unwrap_or(0)
+            .min(outgoing.len().saturating_sub(3));
+        let copy_alpha = if reduced || outgoing.is_empty() {
+            1.
+        } else {
+            ((elapsed - 240.) / 320.).clamp(0., 1.)
+        };
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        for index in 0..3 {
+                            let bar = lyric_bar(bounds, insets, index);
+                            let source = outgoing.get(first + index);
+                            let t = if reduced {
+                                1.
+                            } else {
+                                ((elapsed - index as f32 * 28.) / 560.).clamp(0., 1.)
+                            };
+                            let motion = lyric_curve(t, 0.4, 0., 0.2, 1.);
+                            if let Some(row) = source {
+                                let from =
+                                    bounds.origin + (row.bounds.origin - row.viewport.origin);
+                                let rect = Bounds {
+                                    origin: from + (bar.origin - from) * motion,
+                                    size: row.bounds.size
+                                        + (bar.size - row.bounds.size).map(|value| value * motion),
+                                };
+                                paint_lyric_bar(
+                                    rect,
+                                    motion,
+                                    elapsed / 2200. - index as f32 * 0.055,
+                                    window,
+                                );
+                                paint_morph_words(
+                                    row,
+                                    rect.origin,
+                                    (1. - t / 0.6).max(0.),
+                                    6. * motion,
+                                    window,
+                                );
+                            } else {
+                                paint_lyric_bar(
+                                    bar,
+                                    1.,
+                                    if reduced {
+                                        0.
+                                    } else {
+                                        elapsed / 2200. - index as f32 * 0.055
+                                    },
+                                    window,
+                                );
+                            }
+                        }
+                        for (index, row) in outgoing.iter().enumerate() {
+                            if (first..first + 3).contains(&index) {
+                                continue;
+                            }
+                            let t = (elapsed / 240.).clamp(0., 1.);
+                            let origin = bounds.origin + (row.bounds.origin - row.viewport.origin)
+                                - point(gpui::px(0.), gpui::px(t * 6.));
+                            paint_morph_words(row, origin, 1. - t, 5. * t, window);
+                        }
+                    },
+                )
+                .size_full(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(relative(0.5))
+                    .mt(gpui::px(-90.))
+                    .left(gpui::px(insets.0))
+                    .right(gpui::px(insets.1))
+                    .opacity(copy_alpha)
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(draw_icon(Icon::Lyrics, 38., rgb(ACCENT).into()))
+                    .child(
+                        div()
+                            .font_family("Roboto")
+                            .text_size(gpui::px(32.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(TEXT))
+                            .child("Finding lyrics…"),
+                    ),
+            )
     }
 
     fn theater_empty(message: &'static str, window: &Window) -> Div {
@@ -2090,6 +2430,10 @@ impl Desk {
             .min_h_0()
             .opacity(0.55 + entrance * 0.45);
         let selected_line = self.theater.selected;
+        let capture = std::rc::Rc::default();
+        self.theater.painted_lyrics = std::rc::Rc::clone(&capture);
+        let reveal = self.theater.lyric_reveal;
+        let reveal_first = focus.min(version.lines.len().saturating_sub(3));
         let mut shape = |index: usize| -> ShapedLyric {
             std::rc::Rc::clone(self.theater.shaped_lines.entry(index).or_insert_with(|| {
                 let text = &version.lines[index].text;
@@ -2186,6 +2530,11 @@ impl Desk {
                         emphasis,
                         inactive,
                         glow,
+                        capture: std::rc::Rc::clone(&capture),
+                        index,
+                        active,
+                        reveal: reveal.map(|since| (since, reveal_first)),
+                        insets: (inset_start + 8., inset_end + 8.),
                     }
                     .render(lines),
                 )

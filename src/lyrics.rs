@@ -372,7 +372,7 @@ impl Loader {
         self.entries.iter().find(|entry| entry.track.id == id)
     }
 
-    pub fn load(&mut self, track: Track, force: bool) {
+    pub fn load(&mut self, track: &Track, duration: f64, force: bool) {
         let existing = self
             .entries
             .iter()
@@ -386,6 +386,10 @@ impl Loader {
             })
         {
             return;
+        }
+        let mut track = track.clone();
+        if duration > 0. {
+            track.duration = duration.round() as u32;
         }
         self.request += 1;
         let mut providers = existing
@@ -458,9 +462,24 @@ pub struct TheaterState {
     pub shaped_layout: Option<(gpui::Pixels, gpui::Pixels)>,
     pub shaped_version: Option<Arc<Version>>,
     pub shaped_lines: HashMap<usize, ShapedLyric>,
+    pub lyric_loading: Option<Instant>,
+    pub lyric_reveal: Option<Instant>,
+    pub outgoing_lyrics: Vec<PaintedLyric>,
+    pub painted_lyrics: std::rc::Rc<std::cell::RefCell<Vec<PaintedLyric>>>,
     pub advanced: bool,
     pub artwork: Option<crate::art::TheaterArtwork>,
     pub artwork_task: Option<((gpui::ImageId, Blur, u16), gpui::Task<()>)>,
+}
+
+#[derive(Clone)]
+pub struct PaintedLyric {
+    pub active: bool,
+    pub bounds: gpui::Bounds<gpui::Pixels>,
+    pub viewport: gpui::Bounds<gpui::Pixels>,
+    pub lyric: ShapedLyric,
+    pub font_size: gpui::Pixels,
+    pub line_height: gpui::Pixels,
+    pub alpha: f32,
 }
 
 pub struct PrecomputedGlyph {
@@ -507,11 +526,8 @@ impl Desk {
     }
 
     pub fn ensure_lyrics(&mut self, force: bool) {
-        if let Some(mut track) = self.state.track.clone() {
-            if self.state.duration > 0. {
-                track.duration = self.state.duration.round() as u32;
-            }
-            self.lyrics.load(track, force);
+        if let Some(track) = &self.state.track {
+            self.lyrics.load(track, self.state.duration, force);
         }
     }
 

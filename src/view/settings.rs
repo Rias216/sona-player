@@ -1076,6 +1076,8 @@ impl Desk {
 
     fn render_audio_settings(&mut self, cx: &mut Context<Self>) -> Div {
         let playback_pref = self.library.data.playback;
+        let max_blend = crate::library::MAX_SONG_BLEND_SECONDS;
+        let blend = playback_pref.song_blend_seconds.min(max_blend);
         let norm_enabled = playback_pref.loudness_normalization;
         let norm_target = playback_pref.loudness_target_lufs.round() as i32;
         let norm_boost = playback_pref.loudness_boost;
@@ -1200,6 +1202,21 @@ impl Desk {
             .child(Self::settings_group(
                 "PLAYBACK DEFAULTS",
                 vec![
+                    Self::inline_slider(
+                        "Song Blend",
+                        "Overlap songs and hand off the bass during a quieter moment. Higher settings allow longer blends.",
+                        i32::from(blend),
+                        0..=i32::from(max_blend),
+                        1,
+                        if blend == 0 {
+                            "Off".into()
+                        } else {
+                            format!("{blend} s")
+                        },
+                        |s, seconds| s.set_song_blend(seconds as u8),
+                        cx,
+                    )
+                    .into_any_element(),
                     Self::group_row(
                         "Shuffle mode",
                         "Off, standard shuffle, or endless session-adaptive queue.",

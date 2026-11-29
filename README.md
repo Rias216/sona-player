@@ -29,16 +29,8 @@ certificate before public distribution.
 
 ## Run
 
-For a normal installation, run `Sona-<version>-win64-setup.exe`. It installs
-per user under `%LOCALAPPDATA%\Programs\Sona`, adds a Start Menu shortcut and
-an Apps uninstall entry, and offers an optional desktop shortcut. No administrator
-rights are requested. Re-running setup uses the same installation identity.
-Uninstall preserves library data, downloads and settings in `%LOCALAPPDATA%\Sona`.
-
-For the portable ZIP:
-
-1. Copy the release folder anywhere (for example `C:\Tools\Sona`).
-2. Run `sona.exe`.
+After building, run `target\x86_64-pc-windows-msvc\release\sona.exe`,
+or copy the executable to a folder of your choice.
 
 The application stores its data in:
 
@@ -50,8 +42,8 @@ The application stores its data in:
 preferences. `downloads\` holds offline audio and track metadata, `visitor.json`
 and `startup-v1\` hold streaming caches, and `logs\sona.log` holds diagnostics.
 Temporary library/download writes and lock files stay beside their data files
-in this AppData tree. The executable/installer directory is not used for mutable
-user files. Benchmark/test runs use explicit isolated data-directory overrides.
+in this AppData tree. The executable directory is not used for mutable
+user files.
 
 Set `SONA_DATA_DIR` to use a different directory. On first run, an existing
 `%LOCALAPPDATA%\MusicDesk\library.json` is migrated automatically. To uninstall,
@@ -124,107 +116,23 @@ Build details:
   `asInvoker` execution and Common-Controls v6.
 - `mfplat.dll` (Media Foundation) is delay-loaded and checked before use.
   The UI can open without it; audio playback needs the Media Feature Pack.
-- GPUI is the unmodified `gpui = 0.2.2` crate from crates.io, pinned by
-  `Cargo.lock`; there is no local fork or source patch. Its Windows ICU DLL
-  requirement is satisfied by supported Windows installations.
+- GPUI 0.2.2 is vendored under `vendor/gpui`. Sona's Windows renderer skips
+  clearing the swap chain when the first quad paints the entire target with
+  an opaque solid color. Supported Windows installations provide the ICU DLL
+  GPUI uses.
 - GPUI's shader compiler is a build-time dependency only. If `fxc.exe` is not on
   PATH, set `GPUI_FXC_PATH` to the compiler from your installed Windows SDK.
   The published crate also checks SDK 10.0.26100.0's default installation path.
 
-For a profiling build:
-
-```powershell
-cargo build --release --features profiling
-python benchmark.py target/release/sona.exe --output .bench/profile
-```
-
-See `PERFORMANCE.md` for the benchmark methodology.
-
-## Compatibility testing
-
-`scripts/compat-test.ps1` checks the import table, runs `--compat-check`, and
-optionally launches and closes the UI:
-
-```powershell
-.\scripts\compat-test.ps1 -Launch
-```
-
-For a clean-machine test, use Windows Sandbox (Windows 10/11 Pro, Enterprise or
-Education). The launcher generates an absolute-path configuration from the checked-in
-template, maps the release and scripts read-only, and saves reports to the host:
-
-```powershell
-.\scripts\run-sandbox.ps1 -OutDir .compat-sandbox/hardware
-# Close the first sandbox before starting a second fresh instance.
-.\scripts\run-sandbox.ps1 -Offline -OutDir .compat-sandbox/offline
-```
-
-Inspect `test.log`, `exit-code.txt` (must be 0), `imports.json` and
-`compat-report.json` in each output directory. Sandbox audio absence is an
-explicit waiver. No SDK, Python, FFmpeg, VC++ redistributable or network download
-is needed by the test. Run the same `compat-test.ps1 -Launch` on clean VMs to
-validate older OS builds; Sandbox uses the host's Windows generation.
-
-Headless CI can run:
-
-```powershell
-.\scripts\compat-test.ps1 -AllowNoAudio
-```
-
-`-AllowNoMedia` is reserved for the expected missing-codec case on Windows N.
-Normal runs fail if the AAC decoder cannot initialize and configure.
-The UI launch test requires an interactive desktop and is not suitable for
-GitHub-hosted runners.
-
-## Packaging
-
-```powershell
-.\scripts\package.ps1 -Zip
-# Build both distribution formats using Inno Setup 6.7.4:
-.\scripts\package.ps1 -Zip -Installer
-```
-
-This builds the release, copies the executable and documentation into
-`dist\Sona-<version>-win64\`, collects font and Rust dependency licenses, and
-writes `SHA256SUMS.txt`. The executable is the only runtime file required.
-The installer embeds that same checked release folder, including third-party
-licenses; setup checks prerequisites before installing and preserves audio/graphics quality.
-Install Inno Setup 6.7.4 on the build machine or pass `-Iscc <path>`.
-Setup has a stable application ID, Windows 10 1803 minimum, x64-compatible
-architecture check, upgrade/repair support and an uninstaller. It checks Windows
-ICU and Media Foundation components, runs the EXE's graphics/AAC diagnostics
-before installation, and permits a temporarily disconnected audio endpoint.
-On Windows N without media components, interactive setup offers Microsoft
-installation instructions for the Media Feature Pack. This OS feature may need
-administrator rights and a restart; rerun setup afterward. Unsupported graphics
-requires a manufacturer driver update or compatible hardware. No VC++ or legacy
-DirectX redistributable is needed. Missing ICU requires Windows Update/repair. Sign both the
-application and setup before public release; the generated files are unsigned.
-
-On a clean Windows snapshot, test installer installation, same-version repair,
-shortcuts, installed EXE hash, diagnostics and uninstall/data preservation:
-
-```powershell
-.\scripts\installer-test.ps1 -Setup .\dist\Sona-0.1.0-win64-setup.exe `
-  -ExpectedExe .\dist\Sona-0.1.0-win64\sona.exe -Launch
-```
-
-This test refuses to run over an existing installed Sona and uses a unique test
-folder and verifies the normal Start Menu shortcut. Add `-AllowNoAudio` only on images without an audio
-endpoint. Upgrades from older published versions require an additional snapshot
-test once such versions exist. The portable and installed application share
-the default data directory; use `SONA_DATA_DIR` for isolated profiles.
-
 ## Portability audit
 
-Sona uses the published GPUI crate without vendored source or compatibility
-patches. Static CRT linking, embedded assets, per-user installation and diagnostics
-remain in place. Prerequisites are checked instead of maintaining a custom GPUI
-backend. Windows, media components and drivers must provide the required APIs.
+Sona vendors GPUI 0.2.2 for a Windows rendering optimization. The application
+links the CRT statically and embeds its assets. Windows, media components and
+drivers provide the required system APIs.
 
 | Dependency | Distribution behavior |
 | --- | --- |
-| Rust crates, ring C/assembly, compression, image codecs and SVG renderer | Linked into the EXE. No Python, FFmpeg, yt-dlp, Node, OpenSSL, Vulkan, CUDA or DirectX SDK installation required. Python/FFmpeg are benchmark tools only. |
+| Rust crates, ring C/assembly, compression, image codecs and SVG renderer | Linked into the EXE. No Python, FFmpeg, yt-dlp, Node, OpenSSL, Vulkan, CUDA or DirectX SDK installation required. |
 | `kernel32`, `ntdll`, `advapi32`, `ole32`, `oleaut32`, `shell32`, `user32`, `gdi32`, `comctl32`, `imm32` | Windows loader, threads, COM, shell, controls and windowing. Inbox components; never copy these DLLs beside the EXE. |
 | `d3d11`, `dxgi`, `dcomp`, `dwmapi`, `dwrite`, `icuuc` | Windows graphics, compositor and text. GPUI needs DXGI factory 6, Windows ICU, DirectWrite factory 5/in-memory font loading, feature level 10.1 with structured buffers, and multisampled rendering. Device creation alone does not prove UI rendering. |
 | `avrt`, audio COM/WinRT services | WASAPI shared-mode audio, default render endpoint, Windows Audio service and working device driver. Low-latency IAudioClient3 is attempted with a legacy fallback. WinRT MediaPlayer handles fallback/local media. |
@@ -233,14 +141,9 @@ backend. Windows, media components and drivers must provide the required APIs.
 | `nvapi64.dll`, `amd_ags_x64.dll` | GPUI optionally probes vendor driver libraries for hardware information. Absence is tolerated; these are not bundled or required to render. |
 | Fonts and artwork | All 29 font faces, SVG icons/logo, demo JPEGs, seed JSON and release HLSL bytecode are compiled in. No runtime source-tree or SDK path is used. System fallback fonts remain relevant for CJK, emoji and unsupported glyphs. |
 
-`imports.json` from each compatibility test records the actual direct and delay
-imports and executable hash. The test rejects VC++/UCRT imports and unreviewed
-non-system DLL names. Windows components can themselves load UCRT or drivers;
-their presence in a running process does not establish a direct app dependency.
-
 Baseline x64 code uses SSE2, with no global AVX/AVX2/FMA requirement. Crypto and
 image dependencies may contain newer instruction variants selected at runtime.
-Packaging rejects Rust flag overrides; repository flags select `target-cpu=x86-64`.
+Repository flags select `target-cpu=x86-64`.
 Validate dispatch on an older physical CPU or a full-system VM with AVX/AVX2/FMA
 masked. Sandbox commonly exposes host CPU instructions and cannot establish this.
 
@@ -256,34 +159,6 @@ is supplied by the OS. [Media Feature Pack](https://support.microsoft.com/window
 is an optional Windows component on N editions. An installer cannot add missing
 OS interfaces or make an unsupported GPU driver compatible through a generic
 DirectX redistributable.
-
-### Clean-image acceptance matrix
-
-Use a fresh standard-user Windows installation/snapshot for each row, copy only
-the package and scripts, leave the app folder read-only, and run PowerShell 5.1
-`compat-test.ps1 -Exe <path> -OutDir <unique-results> -Launch`. Retain binary hash,
-OS build, reports, display/audio driver versions and console log. Install no
-developer tooling or redistributable first.
-
-| Environment | Required acceptance |
-| --- | --- |
-| Windows 10 1803 x64 VM | API floor: diagnostics and UI pass; use an isolated network or offline snapshot. |
-| Windows 10 22H2 and Windows 11 x64 | Hardware diagnostics/UI, Unicode path, 100/150/200% DPI; local/downloaded playback offline; search, stream, download and lyrics online. |
-| Fresh Sandbox, vGPU enabled | `run-sandbox.ps1`: imports, AAC probe and isolated EXE UI pass. Missing audio endpoint is explicitly waived. |
-| Fresh Sandbox, network disabled, vGPU enabled | `run-sandbox.ps1 -Offline`: fonts, artwork and diagnostics work offline when an adapter is available. |
-| Windows N without Media Feature Pack | Setup blocks installation and offers Microsoft instructions. For portable UI-only diagnosis, use `-AllowNoMedia -Launch`. Install the pack, restart, and rerun setup without waivers. |
-| AVX/AVX2/FMA-masked VM or older CPU | Diagnostics, image/font rendering, AAC/local playback and TLS work with those instructions unavailable. |
-| RDP / virtual display | Open, resize, change DPI, reconnect and play audio; audio redirection needs an endpoint. |
-
-Observe text, artwork, effects and antialiasing; window-lifetime checks do not
-certify visual correctness or audible output. Use existing `benchmark.py` and
-`PERFORMANCE.md` for generated WAV/AAC playback and performance comparisons on
-the same machine, driver and build flags.
-
-Clean Windows 10, N-edition and CPU-masked results remain unverified until run on
-those images. The development host has Windows 11 build 26100 and no Sandbox;
-host tests are not clean-image certification. Toolchain and lockfile pin source
-inputs; record SDK/MSVC versions too. Bit-for-bit builds are not guaranteed.
 
 ## Privacy and network use
 
@@ -309,9 +184,9 @@ Sona's own source code is not licensed by this document; add the project's
 chosen license before publishing source or binaries.
 
 Bundled fonts are licensed under the SIL Open Font License 1.1; license texts
-are in `assets/fonts` and in the release's `licenses/fonts` directory. GPUI is
+are in `assets/fonts`. GPUI is
 Apache-2.0. Third-party Rust crate licenses are collected by
-`scripts/collect-licenses.ps1` into `licenses/`.
+`scripts/collect-licenses.ps1` into `dist/licenses/`.
 
 The bundled demo artwork is included so the built-in demo content renders
 offline. Album artwork may be copyrighted; confirm you have redistribution
