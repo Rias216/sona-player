@@ -320,7 +320,7 @@ impl TheaterWords {
                         return;
                     }
                 }
-                let mut paint = |dx, dy, color, effect: bool| {
+                let paint_pass = |dx, dy, color, effect: bool, window: &mut Window| {
                     let origin = bounds.origin + point(gpui::px(dx), self.shift + gpui::px(dy));
                     let mut cached_row = u16::MAX;
                     let mut baseline = gpui::px(0.);
@@ -354,6 +354,18 @@ impl TheaterWords {
                         }
                     }
                 };
+                let has_emoji = lyric.glyphs.iter().any(|glyph| glyph.is_emoji);
+                let mut paint = |dx, dy, color, effect: bool| {
+                    if has_emoji && !effect {
+                        paint_pass(dx, dy, color, effect, window);
+                    } else {
+                        // All glyphs in this pass share one color. Preserve the
+                        // order of the shadow, glow and foreground passes.
+                        window.paint_layer(bounds.dilate(gpui::px(10.)), |window| {
+                            paint_pass(dx, dy, color, effect, window);
+                        });
+                    }
+                };
                 let shadow = self.inactive + (1. - self.inactive) * self.emphasis;
                 let shadow_alpha = shadow * 0.34;
                 if (shadow_alpha * 255.).round() > 0. {
@@ -383,6 +395,15 @@ fn progress(since: Instant, duration: u16) -> f32 {
     } else {
         ease(since.elapsed().as_secs_f32() * 1000. / f32::from(duration))
     }
+}
+
+fn visible_lyrics(offsets: &[Pixels], top: Pixels, scroll: &gpui::ScrollHandle) -> std::ops::Range<usize> {
+    let viewport_top = -scroll.offset().y - top;
+    let viewport_bottom = viewport_top + scroll.bounds().size.height.max(gpui::px(200.));
+    let count = offsets.len() - 1;
+    let first = offsets.partition_point(|offset| *offset <= viewport_top).saturating_sub(3).min(count);
+    let last = (offsets.partition_point(|offset| *offset < viewport_bottom) + 2).min(count);
+    first..last.max(first)
 }
 
 // The extension uses these two CSS curves for the word/bar handoff.
@@ -1628,12 +1649,9 @@ impl Desk {
         self.theater.follow_from = gpui::px(0.);
         self.theater.follow_offset = gpui::px(0.);
         self.theater.changed = Some(Instant::now());
-        if self.theater.timing {
-            let focus = self.theater.active.unwrap_or_default();
-            self.theater
-                .scroll
-                .scroll_to_top_of_item(focus.saturating_sub(2) + 1);
-        }
+        self.theater.timing_scroll_to = self.theater.timing.then(|| {
+            self.theater.active.unwrap_or_default().saturating_sub(2)
+        });
     }
 
     fn lyrics_settings_dropdown(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1879,6 +1897,7 @@ impl Desk {
             self.theater.active = None;
             self.theater.previous = None;
             self.theater.selected = None;
+            self.theater.timing_scroll_to = None;
             self.theater.changed = None;
             self.theater.follow_from = gpui::px(0.);
             self.theater.follow_offset = gpui::px(0.);
@@ -2370,6 +2389,7 @@ impl Desk {
             self.theater.shaped_layout = Some(layout);
             self.theater.shaped_version = Some(Arc::clone(version));
             self.theater.shaped_lines.clear();
+            self.theater.shaped_offsets = None;
             self.theater.follow_from = gpui::px(0.);
             self.theater.follow_offset = gpui::px(0.);
         }
@@ -2425,8 +2445,6 @@ impl Desk {
             0.
         };
         let view = div()
-            .id("theater-lines")
-            .track_scroll(&self.theater.scroll)
             .relative()
             .flex_1()
             .min_h_0()
@@ -2544,18 +2562,59 @@ impl Desk {
         };
 
         if !follow {
-            let (top, bottom) = if correction { (12., 12.) } else { (32., 56.) };
-            return view
-                .overflow_y_scroll()
+            let (top, bottom) = if correction {
+                (gpui::px(12.), gpui::px(12.))
+            } else {
+                (gpui::px(32.), gpui::px(56.))
+            };
+            let view = view
                 .flex()
                 .flex_col()
                 .pl(gpui::px(inset_start))
-                .pr(gpui::px(inset_end))
-                .child(div().h(gpui::px(top)).flex_shrink_0())
-                .children(
-                    (0..version.lines.len()).map(|index| render_line(index, 1., shape(index))),
-                )
-                .child(div().h(gpui::px(bottom)).flex_shrink_0());
+                .pr(gpui::px(inset_end));
+            let scroll_to = self.theater.timing_scroll_to.take();
+            if version.lines.len() <= 24 {
+                if let Some(index) = scroll_to {
+                    self.theater.scroll.scroll_to_top_of_item(index + 1);
+                }
+                return view
+                    .id("theater-lines")
+                    .track_scroll(&self.theater.scroll)
+                    .overflow_y_scroll()
+                    .child(div().h(top).flex_shrink_0())
+                    .children((0..version.lines.len()).map(|index| render_line(index, 1., shape(index))))
+                    .child(div().h(bottom).flex_shrink_0());
+            }
+
+            let offsets = self.theater.shaped_offsets.get_or_insert_with(|| {
+                let mut offsets = Vec::with_capacity(version.lines.len() + 1);
+                offsets.push(gpui::px(0.));
+                for index in 0..version.lines.len() {
+                    offsets.push(offsets[index] + row_height(&shape(index)));
+                }
+                offsets.into()
+            });
+            let scroll = self.theater.scroll.clone();
+            if let Some(index) = scroll_to {
+                scroll.set_offset(point(gpui::px(0.), -top - offsets[index]));
+            }
+            let range = visible_lyrics(offsets, top, &scroll);
+            let leading = top + offsets[range.start];
+            let trailing = bottom + offsets[version.lines.len()] - offsets[range.end];
+            let offsets = offsets.clone();
+            let rendered = range.clone();
+            return view
+                .on_children_prepainted(move |_, window, _| {
+                    if visible_lyrics(&offsets, top, &scroll) != rendered {
+                        window.request_animation_frame();
+                    }
+                })
+                .id("theater-lines")
+                .track_scroll(&self.theater.scroll)
+                .overflow_y_scroll()
+                .child(div().h(leading).flex_shrink_0())
+                .children(range.map(|index| render_line(index, 1., shape(index))))
+                .child(div().h(trailing).flex_shrink_0());
         }
 
         // Keep the outgoing rows alive through the fade, with the lyric window
@@ -2599,7 +2658,7 @@ impl Desk {
                 });
         }
         self.theater.follow_offset = self.theater.follow_from * (1. - slide);
-        view.overflow_hidden().child(
+        view.id("theater-lines").track_scroll(&self.theater.scroll).overflow_hidden().child(
             div()
                 .absolute()
                 .top(relative(0.5))

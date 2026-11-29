@@ -566,12 +566,30 @@ impl NetClient {
         timeout_dur: Duration,
     ) -> Result<(HeaderMap<HeaderValue>, Bytes)> {
         profile_scope!("request_buffered");
-        let mut current_url = Url::parse(url_str)?;
+        self.run_sync(self.buffered_request(
+            method,
+            Url::parse(url_str)?,
+            headers,
+            body,
+            max_bytes,
+            timeout_dur,
+        ))
+    }
+
+    fn buffered_request(
+        &self,
+        method: Method,
+        mut current_url: Url,
+        headers: HeaderMap,
+        body: Bytes,
+        max_bytes: usize,
+        timeout_dur: Duration,
+    ) -> impl Future<Output = Result<(HeaderMap<HeaderValue>, Bytes)>> + Send + 'static {
         let ua = self.user_agent.clone();
         let inner = Arc::clone(&self.inner);
 
-        let (status, resp_headers, raw) = self.run_sync(async move {
-            timeout(timeout_dur, async {
+        async move {
+            let (status, resp_headers, raw) = timeout(timeout_dur, async {
                 for _hop in 0..=5 {
                     let key = Self::host_key(&current_url)?;
                     let prefer_h2 = key.tls;
@@ -648,13 +666,13 @@ impl NetClient {
                 bail!("Too many redirects")
             })
             .await
-            .context("HTTP request timeout")?
-        })?;
+            .context("HTTP request timeout")??;
 
-        if !status.is_success() {
-            bail!("HTTP status {status}");
+            if !status.is_success() {
+                bail!("HTTP status {status}");
+            }
+            Ok((resp_headers, raw))
         }
-        Ok((resp_headers, raw))
     }
 
     pub fn post_json(
@@ -714,6 +732,29 @@ impl NetClient {
         let (resp_headers, raw) =
             self.request_buffered(Method::GET, url_str, hdrs, Bytes::new(), max_bytes, timeout_dur)?;
         decode_content_vec(&resp_headers, raw)
+    }
+
+    pub async fn get_cover(&self, url: &str) -> Result<Vec<u8>> {
+        let mut headers = HeaderMap::with_capacity(1);
+        headers.insert(
+            http::header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip"),
+        );
+        let request = self.buffered_request(
+            Method::GET,
+            Url::parse(url)?,
+            headers,
+            Bytes::new(),
+            2 * 1024 * 1024,
+            Duration::from_secs(6),
+        );
+        let (headers, raw) = self
+            .inner
+            .rt
+            .spawn(request)
+            .await
+            .context("Network runtime stopped")??;
+        decode_content_vec(&headers, raw)
     }
 
     pub fn spawn<F>(&self, fut: F)

@@ -22,6 +22,7 @@ use url::Url;
 // YouTube itself and stays cached in memory and disk.
 const CLIENT_VERSION: &str = "1.02";
 pub const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+const PLAYER_FIELDS: &str = "playabilityStatus(status,reason),streamingData(adaptiveFormats(mimeType,url,bitrate,contentLength,audioTrack,isDrc,drmFamilies),hlsManifestUrl),videoDetails(videoId,title,author,lengthSeconds),playerConfig(audioConfig(loudnessDb))";
 const MOOV_SCAN_LIMIT: usize = 64 * 1024;
 const INITIAL_FETCH_SIZE: usize = 256 * 1024;
 const WARM_FETCH_SIZE: usize = 64 * 1024;
@@ -1256,7 +1257,14 @@ impl Resolver {
         {
             return Ok(v);
         }
-        let session = self.post_raw("visitor_id", "responseContext(visitorData)", json!({}), None)?;
+        let session = self.post_raw(
+            "visitor_id",
+            "responseContext(visitorData)",
+            "101",
+            self.core.base_client.clone(),
+            json!({}),
+            None,
+        )?;
         let visitor = session["responseContext"]["visitorData"]
             .as_str()
             .context("YouTube did not provide a visitor session")?
@@ -1287,21 +1295,29 @@ impl Resolver {
         &self,
         method: &str,
         fields: &str,
+        client_id: &str,
+        mut client: Value,
         mut body: Value,
         visitor: Option<&str>,
     ) -> Result<Value> {
-        let mut client = self.core.base_client.clone();
         if let Some(v) = visitor {
             client["visitorData"] = json!(v);
         }
         body["context"] = json!({"client": client});
+        let version = body["context"]["client"]["clientVersion"]
+            .as_str()
+            .context("Missing YouTube client version")?;
+        let user_agent = body["context"]["client"]["userAgent"]
+            .as_str()
+            .unwrap_or(USER_AGENT);
         let endpoint = format!("https://www.youtube.com/youtubei/v1/{method}?prettyPrint=false&fields={fields}");
         let payload = serde_json::to_vec(&body)?;
         let raw = self.core.net.post_json(
             &endpoint,
             &[
-                ("X-YouTube-Client-Name", "101"),
-                ("X-YouTube-Client-Version", CLIENT_VERSION),
+                ("X-YouTube-Client-Name", client_id),
+                ("X-YouTube-Client-Version", version),
+                ("User-Agent", user_agent),
             ],
             payload,
         )?;
@@ -1487,23 +1503,60 @@ impl Resolver {
     fn resolve_uncached(&self, id: &str, initial_fetch: usize) -> Result<CachedTrack> {
         let visitor = self.ensure_visitor_data()?;
         let t_api = Instant::now();
-        let reply = self.post_raw(
+        let mut reply = self.post_raw(
             "player",
-            "playabilityStatus(status,reason),streamingData(adaptiveFormats(mimeType,url,bitrate,contentLength,audioTrack,isDrc,drmFamilies),hlsManifestUrl),videoDetails(videoId,title,author,lengthSeconds),playerConfig(audioConfig(loudnessDb))",
+            PLAYER_FIELDS,
+            "101",
+            self.core.base_client.clone(),
             json!({"videoId": id}),
             Some(&visitor),
         )?;
-        let api_ms = t_api.elapsed().as_millis() as u64;
         let status = &reply["playabilityStatus"];
-        if status["status"] != "OK" {
+        let status_code = status["status"].as_str();
+        let reason = status["reason"].as_str();
+        let age_restricted = matches!(status_code, Some("AGE_CHECK_REQUIRED" | "AGE_VERIFICATION_REQUIRED"))
+            || reason.is_some_and(|reason| {
+                let reason = reason.to_ascii_lowercase();
+                reason.contains("confirm your age") || reason.contains("verify your age")
+            });
+        let login_required = status_code == Some("LOGIN_REQUIRED");
+        if (age_restricted || login_required || status_code == Some("UNPLAYABLE"))
+            && let Ok(fallback) = self.post_raw(
+                "player",
+                PLAYER_FIELDS,
+                "92",
+                json!({
+                    "clientName": "IOS_PRODUCER",
+                    "clientVersion": "0.147.945",
+                    "hl": "en",
+                    "deviceMake": "Apple",
+                    "deviceModel": "iPhone16,2",
+                    "osName": "iPhone",
+                    "osVersion": "18.3.2.22D82",
+                    "userAgent": "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+                }),
+                json!({"videoId": id}),
+                Some(&visitor),
+            )
+            && fallback["playabilityStatus"]["status"] == "OK"
+            && fallback["videoDetails"]["videoId"] == id
+        {
+            reply = fallback;
+        } else if status_code != Some("OK") {
+            if age_restricted {
+                bail!("YouTube has age-restricted this upload");
+            }
+            if login_required {
+                bail!("YouTube requires an account to play this upload");
+            }
             bail!(
                 "{}",
-                status["reason"]
-                    .as_str()
-                    .or(status["status"].as_str())
+                reason
+                    .or(status_code)
                     .unwrap_or("YouTube could not play this track")
             );
         }
+        let api_ms = t_api.elapsed().as_millis() as u64;
         let details = &reply["videoDetails"];
         ensure!(
             details["videoId"] == id,

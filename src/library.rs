@@ -3,10 +3,11 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
     thread::{self, JoinHandle},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -125,7 +126,7 @@ pub struct Library {
     pub playlists: Vec<Playlist>,
     pub night_drive_saved: bool,
     pub recent: Vec<Track>,
-    pub listener: ListenerProfile,
+    pub listener: Arc<ListenerProfile>,
     pub resume: Option<ResumePoint>,
     pub followed_artists: Vec<FollowedArtist>,
     pub sidebar: SidebarPreferences,
@@ -147,11 +148,39 @@ pub struct Library {
 pub struct ListenerProfile {
     pub username: String,
     pub avatar: Vec<u8>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub banner: Vec<u8>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub banner_collage: Vec<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub banner_style: Option<ListenerBanner>,
     pub tracks: std::collections::HashMap<String, Track>,
     #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub recording_genres: std::collections::HashMap<String, Option<String>>,
     #[serde(alias = "scrobbles")]
     pub listens: Vec<Listen>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListenerBanner {
+    Default,
+    Uploaded,
+    Collage,
+}
+
+impl ListenerProfile {
+    pub fn active_banner(&self) -> ListenerBanner {
+        match self.banner_style {
+            None | Some(ListenerBanner::Uploaded) if !self.banner.is_empty() => {
+                ListenerBanner::Uploaded
+            }
+            Some(ListenerBanner::Collage) if !self.banner_collage.is_empty() => {
+                ListenerBanner::Collage
+            }
+            _ => ListenerBanner::Default,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -497,6 +526,8 @@ struct WriterState {
     quit: bool,
 }
 
+const SAVE_BATCH_WINDOW: Duration = Duration::from_millis(100);
+
 pub struct Collection {
     pub data: Library,
     path: PathBuf,
@@ -527,42 +558,32 @@ impl Collection {
                 let lock_path = w_path.with_extension("lock");
                 let tmp_path = w_path.with_extension("tmp");
                 loop {
-                    let item = {
+                    let (seq, snapshot) = {
                         let mut g = w_shared.0.lock().unwrap();
                         while g.pending.is_none() && !g.quit {
                             g = w_shared.1.wait(g).unwrap();
                         }
-                        if let Some(pending) = g.pending.take() {
-                            Some(pending)
-                        } else if g.quit {
-                            break;
-                        } else {
-                            None
+                        if !g.quit {
+                            // Batch rapid edits without extending the deadline on each edit.
+                            (g, _) = w_shared
+                                .1
+                                .wait_timeout_while(g, SAVE_BATCH_WINDOW, |state| !state.quit)
+                                .unwrap();
                         }
+                        let Some(pending) = g.pending.take() else {
+                            break;
+                        };
+                        pending
                     };
-                    let Some((seq, snapshot)) = item else {
-                        continue;
-                    };
-                    let new_stamp = (|| -> Result<FileStamp> {
+                    let new_stamp = {
                         profile_scope!("write");
-                        let lock = fs::OpenOptions::new()
-                            .read(true)
-                            .write(true)
-                            .create(true)
-                            .truncate(false)
-                            .open(&lock_path)?;
-                        lock.lock()?;
-                        let bytes = serde_json::to_vec(&snapshot)?;
-                        fs::write(&tmp_path, bytes)?;
-                        fs::rename(&tmp_path, &w_path)?;
-                        Ok(file_stamp(&w_path))
-                    })();
+                        Self::write(&snapshot, &w_path, &lock_path, &tmp_path)
+                    };
                     let mut g = w_shared.0.lock().unwrap();
                     if let Ok(st) = new_stamp {
                         g.stamp = st;
                     }
                     g.flushed = g.flushed.max(seq);
-                    w_shared.1.notify_all();
                 }
             })?;
         Ok(Self {
@@ -571,6 +592,22 @@ impl Collection {
             writer,
             worker: Some(worker),
         })
+    }
+
+    fn write(data: &Library, path: &Path, lock_path: &Path, tmp: &Path) -> Result<FileStamp> {
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)?;
+        lock.lock()?;
+        let mut output = BufWriter::new(fs::File::create(tmp)?);
+        serde_json::to_writer(&mut output, data)?;
+        output.flush()?;
+        drop(output);
+        fs::rename(tmp, path)?;
+        Ok(file_stamp(path))
     }
 
     fn read(path: &Path) -> Result<Library> {
@@ -627,19 +664,15 @@ impl Collection {
         if external_change {
             let mut data = Self::read(&self.path)?;
             let result = change(&mut data)?;
-            let lock = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(self.path.with_extension("lock"))?;
-            lock.lock()?;
-            let tmp = self.path.with_extension("tmp");
-            fs::write(&tmp, serde_json::to_vec(&data)?)?;
-            fs::rename(tmp, &self.path)?;
+            let stamp = Self::write(
+                &data,
+                &self.path,
+                &self.path.with_extension("lock"),
+                &self.path.with_extension("tmp"),
+            )?;
             self.data = data;
             let mut g = self.writer.0.lock().unwrap();
-            g.stamp = file_stamp(&self.path);
+            g.stamp = stamp;
             return Ok(result);
         }
 
@@ -648,8 +681,11 @@ impl Collection {
         let mut g = self.writer.0.lock().unwrap();
         g.submitted += 1;
         let seq = g.submitted;
-        g.pending = Some((seq, snapshot));
-        self.writer.1.notify_all();
+        let previous = g.pending.replace((seq, snapshot));
+        drop(g);
+        if previous.is_none() {
+            self.writer.1.notify_one();
+        }
         Ok(result)
     }
 }
@@ -658,11 +694,8 @@ impl Drop for Collection {
     fn drop(&mut self) {
         {
             let mut g = self.writer.0.lock().unwrap();
-            while g.flushed < g.submitted {
-                g = self.writer.1.wait(g).unwrap();
-            }
             g.quit = true;
-            self.writer.1.notify_all();
+            self.writer.1.notify_one();
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();

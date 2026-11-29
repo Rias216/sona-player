@@ -118,7 +118,7 @@ fn main() {
     let rc_path = out_dir.join("sona.rc");
     let res_path = out_dir.join("sona.res");
 
-    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".into());
+    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.6.0".into());
     let (major, minor, patch, build) = version_quad(&version);
     let escaped = |path: &Path| path.to_string_lossy().replace('\\', "/");
 

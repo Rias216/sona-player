@@ -3051,7 +3051,7 @@ impl Desk {
             }
         }
 
-        div()
+        let scroll = div()
             .id("main-scroll")
             .track_scroll(&self.scroll)
             .flex_1()
@@ -3059,8 +3059,21 @@ impl Desk {
             .min_h_0()
             .bg(rgb(palette().panel))
             .overflow_y_scroll()
-            .child(wrapper.child(content))
-            .into_any_element()
+            .child(wrapper.child(content));
+        if self.page == Page::Profile {
+            let preview = self.render_genre_preview(window, cx);
+            div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .child(scroll)
+                .when_some(preview, |el, preview| el.child(preview))
+                .into_any_element()
+        } else {
+            scroll.into_any_element()
+        }
     }
 
     fn render_collection_rows(
@@ -3071,31 +3084,15 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> Div {
         profile_scope!("render_collection_rows");
-        let mut rows = div().flex().flex_col();
         let page = self.page;
         let count = indices.len();
         let height = px(if page == Page::Search { 60. } else { TRACK_ROW_HEIGHT });
         // The manual queue and the upcoming section have independent headings and offsets.
         let section = usize::from(page == Page::Queue && indices.start > 0);
-        let range = if count <= 32 {
-            0..count
+        let (mut rows, range) = if count > 32 {
+            self.windowed_rows(count, height, px(0.), section, cx)
         } else {
-            let scroll = self.scroll.clone();
-            let range = visible_track_rows(count, self.track_rows_top[section].unwrap_or_default(), height, &scroll);
-            let rendered = range.clone();
-            let desk = cx.entity();
-            rows = rows
-                .on_children_prepainted(move |bounds, window, cx| {
-                    if let Some(spacer) = bounds.first() {
-                        let top = spacer.top() - scroll.bounds().top() - scroll.offset().y;
-                        desk.update(cx, |desk, _| desk.track_rows_top[section] = Some(top));
-                        if visible_track_rows(count, top, height, &scroll) != rendered {
-                            window.request_animation_frame();
-                        }
-                    }
-                })
-                .child(div().h(height * range.start).flex_shrink_0());
-            range
+            (div().flex().flex_col(), 0..count)
         };
         let remaining = count - range.end;
         for offset in range {
@@ -3107,6 +3104,34 @@ impl Desk {
             rows = rows.child(div().h(height * remaining).flex_shrink_0());
         }
         rows
+    }
+
+    fn windowed_rows(
+        &self,
+        count: usize,
+        stride: Pixels,
+        gap: Pixels,
+        section: usize,
+        cx: &Context<Self>,
+    ) -> (Div, Range<usize>) {
+        let scroll = self.scroll.clone();
+        let top = self.track_rows_top[section].unwrap_or_default();
+        let range = visible_track_rows(count, top, stride, &scroll);
+        let rendered = range.clone();
+        let desk = cx.entity();
+        let leading = (stride * range.start).min(stride * count - gap);
+        let rows = div()
+            .flex()
+            .flex_col()
+            .on_children_prepainted(move |bounds, window, cx| {
+                let top = bounds[0].top() - scroll.bounds().top() - scroll.offset().y;
+                desk.update(cx, |desk, _| desk.track_rows_top[section] = Some(top));
+                if visible_track_rows(count, top, stride, &scroll) != rendered {
+                    window.request_animation_frame();
+                }
+            })
+            .child(div().h(leading).flex_shrink_0());
+        (rows, range)
     }
 
     fn page_heading(&self, title: impl Into<SharedString>) -> Div {
@@ -3845,15 +3870,19 @@ impl Desk {
                     }))
             };
 
+        let banner_menu = matches!(&dialog, Dialog::ProfileBanner(_));
         let menu_position = match &dialog {
-            Dialog::Track(_, _, position) | Dialog::Sidebar(_, position) | Dialog::ProfilePhoto(position) => Some(*position),
+            Dialog::Track(_, _, position)
+            | Dialog::Sidebar(_, position)
+            | Dialog::ProfileAvatar(position)
+            | Dialog::ProfileBanner(position) => Some(*position),
             _ => None,
         };
-        let card: AnyElement = match dialog {
-            Dialog::ProfilePhoto(_) => div()
-                .id("profile-photo-menu")
+        let profile_menu = |id| {
+            div()
+                .id(id)
                 .occlude()
-                .w(px(190.))
+                .w(px(228.))
                 .rounded(px(8.))
                 .bg(rgb(palette().modal))
                 .border_1()
@@ -3861,17 +3890,97 @@ impl Desk {
                 .p_2()
                 .shadow_2xl()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        };
+        let card: AnyElement = match dialog {
+            Dialog::ProfileAvatar(_) => profile_menu("profile-avatar-menu")
                 .child(menu_item(
                     "profile-photo-remove",
                     "Remove picture".into(),
                     Icon::Trash,
                     palette().text,
                     Box::new(|s, _| {
-                        s.clear_listener_photo();
+                        s.remove_listener_avatar();
                         s.dialog = None;
                     }),
                 ))
                 .into_any_element(),
+            Dialog::ProfileBanner(_) => {
+                use crate::library::ListenerBanner;
+                let listener = &self.library.data.listener;
+                let selected = listener.active_banner();
+                let has_collage = !listener.banner_collage.is_empty();
+                let style_item = |id, label: &'static str, icon, style| {
+                    menu_item(
+                        id,
+                        label.into(),
+                        icon,
+                        palette().text,
+                        Box::new(move |s, _| {
+                            s.select_listener_banner(style);
+                            s.dialog = None;
+                        }),
+                    )
+                };
+                profile_menu("profile-banner-menu")
+                    .w(px(262.))
+                    .child(menu_item(
+                        "profile-change-banner",
+                        "Upload image…".into(),
+                        Icon::Edit,
+                        palette().text,
+                        Box::new(|s, cx| {
+                            s.dialog = None;
+                            s.choose_listener_image(listener::ProfileImage::Banner, cx);
+                        }),
+                    ))
+                    .when(
+                        selected != ListenerBanner::Uploaded && !listener.banner.is_empty(),
+                        |el| {
+                            el.child(style_item(
+                                "profile-use-upload",
+                                "Use uploaded image",
+                                Icon::Check,
+                                ListenerBanner::Uploaded,
+                            ))
+                        },
+                    )
+                    .when(selected != ListenerBanner::Collage && has_collage, |el| {
+                        el.child(style_item(
+                            "profile-use-collage",
+                            "Use listening collage",
+                            Icon::Grid,
+                            ListenerBanner::Collage,
+                        ))
+                    })
+                    .child(menu_item(
+                        "profile-create-collage",
+                        if has_collage {
+                            "Refresh listening collage"
+                        } else {
+                            "Create listening collage"
+                        }
+                        .into(),
+                        if has_collage {
+                            Icon::Repeat
+                        } else {
+                            Icon::Grid
+                        },
+                        palette().text,
+                        Box::new(|s, cx| {
+                            s.dialog = None;
+                            s.create_listener_collage(cx);
+                        }),
+                    ))
+                    .when(selected != ListenerBanner::Default, |el| {
+                        el.child(style_item(
+                            "profile-default-banner",
+                            "Use default banner",
+                            Icon::Back,
+                            ListenerBanner::Default,
+                        ))
+                    })
+                    .into_any_element()
+            }
             Dialog::Track(t, i, _) => {
                 let cover = dialog_cover;
                 let liked = self.is_liked(&t.id);
@@ -4505,7 +4614,16 @@ impl Desk {
                                 cx.notify();
                             }),
                         )
-                        .child(anchored().position(position).child(card)),
+                        .child(
+                            anchored()
+                                .anchor(if banner_menu {
+                                    gpui::Corner::TopRight
+                                } else {
+                                    gpui::Corner::TopLeft
+                                })
+                                .position(position)
+                                .child(card),
+                        ),
                 )
                 .into_any_element(),
             );

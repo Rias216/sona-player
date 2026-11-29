@@ -8,7 +8,6 @@ use std::{
     cell::Cell,
     collections::HashMap,
     sync::{Arc, LazyLock},
-    time::Duration,
 };
 
 pub struct EmbeddedAssets;
@@ -200,81 +199,199 @@ impl TheaterArtwork {
     }
 }
 
+static COVER_REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(12);
+const MAX_COVER_BYTES: usize = 48 * 1024 * 1024;
+const MAX_COVER_ENTRIES: usize = 512;
+
 struct Cover;
+impl Cover {
+    async fn load_image(key: &str) -> Option<Arc<RenderImage>> {
+        let bytes: Cow<'static, [u8]> = match key {
+            "hJQjWKq7vrc" => Cow::Borrowed(include_bytes!("../assets/home/icedancer.jpg")),
+            "kiUsJJboQNM" => Cow::Borrowed(include_bytes!("../assets/home/cold-visions.jpg")),
+            "HYaNTTOn41w" => Cow::Borrowed(include_bytes!("../assets/home/talk-nice.jpg")),
+            "eH7tI8RiF5s" => Cow::Borrowed(include_bytes!("../assets/home/rumer.jpg")),
+            "LfgNorryffc" => Cow::Borrowed(include_bytes!("../assets/covers/LfgNorryffc.jpg")),
+            "K8v_DaCcORQ" | "dX3k_QDnzHE" => {
+                Cow::Borrowed(include_bytes!("../assets/covers/K8v_DaCcORQ.jpg"))
+            }
+            "khnokW3Mw24" => Cow::Borrowed(include_bytes!("../assets/covers/khnokW3Mw24.jpg")),
+            "X2NmCohQcHw" => Cow::Borrowed(include_bytes!("../assets/covers/X2NmCohQcHw.jpg")),
+            "Qzp6Xigrts0" => Cow::Borrowed(include_bytes!("../assets/covers/Qzp6Xigrts0.jpg")),
+            "2Hwp0tA7IAM" => Cow::Borrowed(include_bytes!("../assets/covers/2Hwp0tA7IAM.jpg")),
+            "uSDWUx7S8dw" => Cow::Borrowed(include_bytes!("../assets/covers/uSDWUx7S8dw.jpg")),
+            "PvM79DJ2PmM" => Cow::Borrowed(include_bytes!("../assets/covers/PvM79DJ2PmM.jpg")),
+            "SoH0BWBmVZY" => Cow::Borrowed(include_bytes!("../assets/covers/SoH0BWBmVZY.jpg")),
+            "P0Nryn0YZ-A" => Cow::Borrowed(include_bytes!("../assets/covers/P0Nryn0YZ-A.jpg")),
+            key => {
+                if !key.starts_with("https://") && key.len() != 11 {
+                    return None;
+                }
+                let net = crate::net::NetClient::shared().ok()?;
+                let url = if key.starts_with("https://") {
+                    key.to_owned()
+                } else {
+                    format!("https://i.ytimg.com/vi/{key}/mqdefault.jpg")
+                };
+                let _permit = COVER_REQUESTS.acquire().await.ok()?;
+                Cow::Owned(net.get_cover(&url).await.ok()?)
+            }
+        };
+        profile_scope!("cover_decode");
+        let format = if bytes.starts_with(b"RIFF") {
+            image::ImageFormat::WebP
+        } else if bytes.starts_with(b"\x89PNG") {
+            image::ImageFormat::Png
+        } else {
+            image::ImageFormat::Jpeg
+        };
+        let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(4096);
+        limits.max_image_height = Some(4096);
+        limits.max_alloc = Some(32 * 1024 * 1024);
+        reader.limits(limits);
+        let decoded = reader.decode().ok()?;
+        let (width, height) = if decoded.width() / decoded.height().max(1) >= 2 {
+            (1120, 560)
+        } else {
+            (352, 352)
+        };
+        let mut pixels = if decoded.width() > width || decoded.height() > height {
+            decoded.resize(width, height, image::imageops::FilterType::Triangle)
+        } else {
+            decoded
+        }
+        .into_rgba8();
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
+    }
+}
+
 impl Asset for Cover {
     type Source = Arc<str>;
     type Output = Option<Arc<RenderImage>>;
     fn load(key: Arc<str>, _: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
-        async move {
-            profile_scope!("cover_load");
-            let bytes = match &*key {
-                "hJQjWKq7vrc" => include_bytes!("../assets/home/icedancer.jpg").to_vec(),
-                "kiUsJJboQNM" => include_bytes!("../assets/home/cold-visions.jpg").to_vec(),
-                "HYaNTTOn41w" => include_bytes!("../assets/home/talk-nice.jpg").to_vec(),
-                "eH7tI8RiF5s" => include_bytes!("../assets/home/rumer.jpg").to_vec(),
-                "LfgNorryffc" => include_bytes!("../assets/covers/LfgNorryffc.jpg").to_vec(),
-                "K8v_DaCcORQ" | "dX3k_QDnzHE" => {
-                    include_bytes!("../assets/covers/K8v_DaCcORQ.jpg").to_vec()
-                }
-                "khnokW3Mw24" => include_bytes!("../assets/covers/khnokW3Mw24.jpg").to_vec(),
-                "X2NmCohQcHw" => include_bytes!("../assets/covers/X2NmCohQcHw.jpg").to_vec(),
-                "Qzp6Xigrts0" => include_bytes!("../assets/covers/Qzp6Xigrts0.jpg").to_vec(),
-                "2Hwp0tA7IAM" => include_bytes!("../assets/covers/2Hwp0tA7IAM.jpg").to_vec(),
-                "uSDWUx7S8dw" => include_bytes!("../assets/covers/uSDWUx7S8dw.jpg").to_vec(),
-                "PvM79DJ2PmM" => include_bytes!("../assets/covers/PvM79DJ2PmM.jpg").to_vec(),
-                "SoH0BWBmVZY" => include_bytes!("../assets/covers/SoH0BWBmVZY.jpg").to_vec(),
-                "P0Nryn0YZ-A" => include_bytes!("../assets/covers/P0Nryn0YZ-A.jpg").to_vec(),
-                key => {
-                    if !key.starts_with("https://") && key.len() != 11 {
-                        return None;
-                    }
-                    let net = crate::net::NetClient::shared().ok()?;
-                    let url = if key.starts_with("https://") {
-                        key.to_owned()
-                    } else {
-                        format!("https://i.ytimg.com/vi/{key}/mqdefault.jpg")
-                    };
-                    net.get_bytes(&url, &[], 2 * 1024 * 1024, Duration::from_secs(6))
-                        .ok()?
-                }
-            };
-            let format = if bytes.starts_with(b"RIFF") {
-                image::ImageFormat::WebP
-            } else if bytes.starts_with(b"\x89PNG") {
-                image::ImageFormat::Png
-            } else {
-                image::ImageFormat::Jpeg
-            };
-            let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
-            let mut limits = image::Limits::default();
-            limits.max_image_width = Some(4096);
-            limits.max_image_height = Some(4096);
-            limits.max_alloc = Some(32 * 1024 * 1024);
-            reader.limits(limits);
-            let decoded = reader.decode().ok()?;
-            let (width, height) = if decoded.width() / decoded.height().max(1) >= 2 {
-                (1120, 560)
-            } else {
-                (352, 352)
-            };
-            let mut pixels = if decoded.width() > width || decoded.height() > height {
-                decoded.resize(width, height, image::imageops::FilterType::Triangle)
-            } else {
-                decoded
-            }
-            .into_rgba8();
-            for pixel in pixels.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
-            }
-            Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
-        }
+        async move { Self::load_image(&key).await }
     }
+}
+
+pub(crate) async fn load_track_cover(track: &Track) -> Option<Arc<RenderImage>> {
+    if !track.thumbnail.is_empty()
+        && track.thumbnail != track.id
+        && let Some(image) = Cover::load_image(&track.thumbnail).await
+    {
+        return Some(image);
+    }
+    Cover::load_image(&track.id).await
+}
+
+pub(crate) fn listening_collage(covers: &[Arc<RenderImage>]) -> anyhow::Result<Vec<u8>> {
+    use image::{DynamicImage, Rgb, RgbImage, RgbaImage, imageops};
+    const TEXTURE: u32 = 144;
+    const FIELD_WIDTH: u32 = 640;
+    const FIELD_HEIGHT: u32 = 160;
+
+    let mut seen = std::collections::HashSet::new();
+    let textures: Vec<_> = covers
+        .iter()
+        .filter_map(|cover| {
+            let bytes = cover.as_bytes(0)?;
+            let size = cover.size(0);
+            if !seen.insert((size.width.0, size.height.0, bytes)) {
+                return None;
+            }
+            let image =
+                RgbaImage::from_raw(size.width.0 as u32, size.height.0 as u32, bytes.to_vec())?;
+            let square = DynamicImage::ImageRgba8(image)
+                .resize_to_fill(TEXTURE, TEXTURE, imageops::FilterType::Triangle)
+                .into_rgba8();
+            Some(imageops::blur(&square, 3.6))
+        })
+        .collect();
+    anyhow::ensure!(
+        textures.len() >= 2,
+        "A listening collage needs artwork from at least two albums or tracks."
+    );
+
+    let linear: [f32; 256] = std::array::from_fn(|i| (i as f32 / 255.).powf(2.2));
+    let layers: Vec<_> = textures
+        .iter()
+        .enumerate()
+        .map(|(i, texture)| {
+            let phase = i as f32 * 2.399_963;
+            let (sin, cos) = phase.sin_cos();
+            let x = 0.14 + 0.76 * (i as f32 * 0.618_034 + 0.71).fract();
+            let y = 0.5 + sin * 0.27;
+            let emphasis = 1. / (1. + i as f32 * 0.08);
+            (texture, phase, sin, cos, x, y, emphasis)
+        })
+        .collect();
+    let field = RgbImage::from_fn(FIELD_WIDTH, FIELD_HEIGHT, |x, y| {
+        let x = x as f32 / (FIELD_WIDTH - 1) as f32;
+        let y = y as f32 / (FIELD_HEIGHT - 1) as f32;
+        let stream = y - 0.51 + 0.30 * (x * 5.6 - 1.1).sin() + 0.10 * (x * 9.4 + y * 4.).sin();
+        let wave = (x * 8.5 + y * 2.7).cos();
+        let sheen = (-32. * stream * stream).exp();
+        let rim = (-102. * (stream + 0.17 + 0.04 * (x * 7.).sin()).powi(2)).exp();
+        let mut sum = [0.; 3];
+        let mut total = 0.;
+        for &(texture, phase, sin, cos, cx, cy, emphasis) in &layers {
+            let dx = x - cx;
+            let dy = y - cy;
+            // Every cover contributes across the canvas. Overlapping fields and a
+            // shared flow bring different colors and textures forward.
+            let weight = emphasis
+                * (0.045 + (-11. * dx * dx - 2.4 * dy * dy).exp())
+                * (0.66 + 0.34 * (wave + phase + stream * 4.).cos());
+            let u = 0.5 + cos * (x - 0.5) * 0.63 - sin * stream * 0.42
+                + 0.13 * (y * 4. + phase + x * 3.).sin();
+            let v = 0.5
+                + sin * (x - 0.5) * 0.47
+                + cos * stream * 0.44
+                + 0.14 * (x * 6. + phase - y * 2.).cos();
+            let bound = (TEXTURE - 1) as f32;
+            let pixel = texture.get_pixel(
+                (u.clamp(0., 1.) * bound) as u32,
+                (v.clamp(0., 1.) * bound) as u32,
+            );
+            // Cached artwork textures use BGRA.
+            for (output, channel) in sum.iter_mut().zip([2, 1, 0]) {
+                *output += linear[usize::from(pixel[channel])] * weight;
+            }
+            total += weight;
+        }
+        let color = sum.map(|channel| channel / total);
+        let light = color[0] * 0.2126 + color[1] * 0.7152 + color[2] * 0.0722;
+        let grade = |value: f32, tint: f32| {
+            let saturated = (light + (value - light) * 1.52).max(0.);
+            let exposure = 0.26 + sheen * 0.93 + rim * 0.23 + x * 0.18;
+            (255.
+                * (saturated * exposure + tint * (0.28 + sheen * 0.75))
+                    .clamp(0., 1.)
+                    .powf(1. / 2.2))
+            .round() as u8
+        };
+        Rgb([
+            grade(color[0], 0.004),
+            grade(color[1], 0.003),
+            grade(color[2], 0.013),
+        ])
+    });
+    let soft = imageops::blur(&field, 1.65);
+    let image = imageops::resize(&soft, 1600, 400, imageops::FilterType::CatmullRom);
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 91).encode_image(&image)?;
+    Ok(bytes)
 }
 
 #[derive(Default)]
 pub struct Covers {
     entries: HashMap<Arc<str>, CoverEntry>,
     tick: u64,
+    decoded_bytes: usize,
 }
 
 struct CoverEntry {
@@ -290,13 +407,22 @@ impl Covers {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Arc<RenderImage>> {
+        self.lookup(t, window, cx).flatten()
+    }
+
+    // None is pending, while Some(None) is a completed miss.
+    pub fn lookup(
+        &mut self,
+        t: &Track,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Option<Arc<RenderImage>>> {
         if t.thumbnail.is_empty() {
-            return self.fetch(&t.id, window, cx).flatten();
+            return self.fetch(&t.id, window, cx);
         }
         match self.fetch(&t.thumbnail, window, cx) {
-            Some(Some(image)) => Some(image),
-            Some(None) => self.fetch(&t.id, window, cx).flatten(),
-            None => None,
+            Some(None) => self.fetch(&t.id, window, cx),
+            resolved => resolved,
         }
     }
 
@@ -312,59 +438,59 @@ impl Covers {
         self.fetch(url, window, cx).flatten()
     }
 
-    fn touch(
-        &mut self,
-        key: &str,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (Arc<str>, Option<Option<Arc<RenderImage>>>) {
-        let stamp = self.tick;
-        self.tick = self.tick.wrapping_add(1);
-        if let Some((existing, entry)) = self.entries.get_key_value(key) {
-            entry.used.set(stamp);
-            return (existing.clone(), entry.loaded.clone());
-        }
-        let cached: Arc<str> = Arc::from(key);
-        self.entries.insert(
-            cached.clone(),
-            CoverEntry {
-                used: Cell::new(stamp),
-                loaded: None,
-            },
-        );
-        if self.entries.len() > 128 {
-            if let Some(old) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.used.get())
-                .map(|(k, _)| k.clone())
-            {
-                let entry = self.entries.remove(&old).expect("evicted cover is cached");
-                let loaded = entry.loaded.or_else(|| window.get_asset::<Cover>(&old, cx));
-                if let Some(Some(image)) = loaded {
-                    cx.drop_image(image, Some(window));
-                }
-                cx.remove_asset::<Cover>(&old);
-            }
-        }
-        (cached, None)
-    }
-
     fn fetch(
         &mut self,
         key: &str,
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Option<Arc<RenderImage>>> {
-        let (key, loaded) = self.touch(key, window, cx);
-        if loaded.is_some() {
-            return loaded;
-        }
+        let stamp = self.tick;
+        self.tick = self.tick.wrapping_add(1);
+        let key = if let Some((existing, entry)) = self.entries.get_key_value(key) {
+            entry.used.set(stamp);
+            if let Some(loaded) = &entry.loaded {
+                return Some(loaded.clone());
+            }
+            existing.clone()
+        } else {
+            let key: Arc<str> = Arc::from(key);
+            self.entries.insert(
+                key.clone(),
+                CoverEntry { used: Cell::new(stamp), loaded: None },
+            );
+            key
+        };
         let loaded = window.use_asset::<Cover>(&key, cx);
-        if loaded.is_some() {
+        if let Some(image) = &loaded {
+            self.decoded_bytes += image.as_ref().map_or(0, |image| cover_bytes(image));
             // A ready asset no longer needs a shared task lookup on every redraw.
             self.entries.get_mut(&key).expect("cover is cached").loaded = loaded.clone();
         }
+        self.trim(window, cx);
         loaded
     }
+
+    fn trim(&mut self, window: &mut Window, cx: &mut App) {
+        while self.entries.len() > MAX_COVER_ENTRIES || self.decoded_bytes > MAX_COVER_BYTES {
+            let key = self.entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.used.get())
+                .expect("cover cache over budget")
+                .0
+                .clone();
+            let entry = self.entries.remove(&key).expect("evicted cover is cached");
+            if let Some(Some(image)) = &entry.loaded {
+                self.decoded_bytes -= cover_bytes(image);
+            }
+            let loaded = entry.loaded.or_else(|| window.get_asset::<Cover>(&key, cx));
+            if let Some(Some(image)) = loaded {
+                cx.drop_image(image, Some(window));
+            }
+            cx.remove_asset::<Cover>(&key);
+        }
+    }
+}
+
+fn cover_bytes(image: &RenderImage) -> usize {
+    image.as_bytes(0).map_or(0, <[u8]>::len)
 }

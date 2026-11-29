@@ -10,6 +10,8 @@ use std::{
 
 const HOME_REFLOW_SECS: f32 = 0.26;
 const HOME_EXIT_SECS: f32 = 0.20;
+const LIBRARY_CARD_HEIGHT: f32 = 74.;
+const LIBRARY_CARD_GAP: f32 = 16.;
 
 fn home_wave(animated: bool, frame_pending: Rc<Cell<bool>>) -> impl IntoElement {
     static CLOCK: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -497,6 +499,7 @@ impl Desk {
         let mut seen_albums = HashSet::new();
         let mut seen_tracks = HashSet::new();
         let mut covers = Vec::with_capacity(4);
+        let mut pending = 0;
         let (tracks, cover_cache) = (&self.mixes[index].tracks, &mut self.covers);
 
         for track in tracks {
@@ -507,18 +510,22 @@ impl Desk {
             if !seen_artists.insert(key) {
                 continue;
             }
-            if let Some(image) = cover_cache.get(track, window, cx) {
-                seen_tracks.insert(track.id.clone());
-                if !track.album.is_empty() {
-                    seen_albums.insert(crate::mixes::identity(&track.album));
+            match cover_cache.lookup(track, window, cx) {
+                Some(Some(image)) => {
+                    seen_tracks.insert(track.id.clone());
+                    if !track.album.is_empty() {
+                        seen_albums.insert(crate::mixes::identity(&track.album));
+                    }
+                    covers.push(Some(image));
                 }
-                covers.push(Some(image));
-                if covers.len() == 4 {
-                    break;
-                }
+                Some(None) => {}
+                None => pending += 1,
+            }
+            if covers.len() + pending == 4 {
+                break;
             }
         }
-        if covers.len() < 4 {
+        if covers.len() < 4 && pending == 0 {
             for track in tracks {
                 if seen_tracks.contains(&track.id) {
                     continue;
@@ -531,26 +538,34 @@ impl Desk {
                 if !seen_albums.insert(album_key) {
                     continue;
                 }
-                if let Some(image) = cover_cache.get(track, window, cx) {
-                    seen_tracks.insert(track.id.clone());
-                    covers.push(Some(image));
-                    if covers.len() == 4 {
-                        break;
+                match cover_cache.lookup(track, window, cx) {
+                    Some(Some(image)) => {
+                        seen_tracks.insert(track.id.clone());
+                        covers.push(Some(image));
                     }
+                    Some(None) => {}
+                    None => pending += 1,
+                }
+                if covers.len() + pending == 4 {
+                    break;
                 }
             }
         }
-        if covers.len() < 4 {
+        if covers.len() < 4 && pending == 0 {
             for track in tracks {
                 if seen_tracks.contains(&track.id) {
                     continue;
                 }
-                if let Some(image) = cover_cache.get(track, window, cx) {
-                    seen_tracks.insert(track.id.clone());
-                    covers.push(Some(image));
-                    if covers.len() == 4 {
-                        break;
+                match cover_cache.lookup(track, window, cx) {
+                    Some(Some(image)) => {
+                        seen_tracks.insert(track.id.clone());
+                        covers.push(Some(image));
                     }
+                    Some(None) => {}
+                    None => pending += 1,
+                }
+                if covers.len() + pending == 4 {
+                    break;
                 }
             }
         }
@@ -625,28 +640,26 @@ impl Desk {
             let mut seen_albums = HashSet::new();
             let mut loaded = Vec::with_capacity(4);
             let mut fallback = Vec::new();
+            let mut pending = 0;
 
             for track in station {
-                let cover = cover_cache.get(track, window, cx);
-                let album_key = if track.album.is_empty() {
-                    track.id.to_lowercase()
-                } else {
-                    track.album.to_lowercase()
-                };
-                if let Some(image) = cover {
-                    if seen_albums.insert(album_key) {
-                        loaded.push(Some(image));
-                        if loaded.len() == 4 {
-                            break;
+                match cover_cache.lookup(track, window, cx) {
+                    Some(Some(image)) => {
+                        let album_key = if track.album.is_empty() { &track.id } else { &track.album };
+                        if seen_albums.insert(album_key.to_lowercase()) {
+                            loaded.push(Some(image));
+                        } else if fallback.len() < 4 {
+                            fallback.push(Some(image));
                         }
-                    } else if fallback.len() < 4 {
-                        fallback.push(Some(image));
                     }
+                    Some(None) => {}
+                    None => pending += 1,
+                }
+                if loaded.len() + pending == 4 {
+                    break;
                 }
             }
-            while loaded.len() < 4 && !fallback.is_empty() {
-                loaded.push(fallback.remove(0));
-            }
+            loaded.extend(fallback.into_iter().take(4 - loaded.len()));
 
             if loaded.len() >= 4 {
                 playlist_mosaic(loaded, size, radius)
@@ -937,7 +950,7 @@ impl Desk {
         )
     }
 
-    fn shortcut(
+    pub(super) fn shortcut(
         &self,
         id: &'static str,
         title: &'static str,
@@ -1812,6 +1825,33 @@ impl Desk {
             .into_any_element()
     }
 
+    fn library_shelf(
+        &mut self,
+        count: usize,
+        columns: usize,
+        cx: &mut Context<Self>,
+        mut card: impl FnMut(&mut Self, usize, &mut Context<Self>) -> AnyElement,
+    ) -> Div {
+        if count <= 32 {
+            return shelf((0..count).map(|i| card(self, i, cx)), columns, LIBRARY_CARD_GAP);
+        }
+
+        let row_count = count.div_ceil(columns);
+        let stride = px(LIBRARY_CARD_HEIGHT + LIBRARY_CARD_GAP);
+        let gap = px(LIBRARY_CARD_GAP);
+        let (mut grid, rows) = self.windowed_rows(row_count, stride, gap, 0, cx);
+        if !rows.is_empty() {
+            let range = rows.start * columns..(rows.end * columns).min(count);
+            grid = grid.child(shelf(range.map(|i| card(self, i, cx)), columns, LIBRARY_CARD_GAP));
+        }
+        let remaining = stride * (row_count - rows.end);
+        let trailing = if rows.is_empty() { remaining - gap } else { remaining };
+        if trailing > px(0.) {
+            grid = grid.child(div().h(trailing).flex_shrink_0());
+        }
+        grid
+    }
+
     pub(super) fn render_library_index(
         &mut self,
         compact: bool,
@@ -1941,17 +1981,16 @@ impl Desk {
                             "Follow artists, like songs, or play music to find artists here.",
                         ));
                 } else {
-                    let cards: Vec<_> = entries
-                        .iter()
-                        .enumerate()
-                        .map(|(index, item)| {
-                            let img_src = self
+                    let columns = if compact { 1 } else { 3 };
+                    let cards = self.library_shelf(entries.len(), columns, cx, |desk, index, cx| {
+                            let item = &entries[index];
+                            let img_src = desk
                                 .covers
                                 .get_url(&item.avatar_url, window, cx)
                                 .or_else(|| {
                                     item.cover_track
                                         .as_ref()
-                                        .and_then(|t| self.covers.get(t, window, cx))
+                                        .and_then(|t| desk.covers.get(t, window, cx))
                                 });
                             let avatar = div()
                                 .size(px(52.))
@@ -1989,7 +2028,7 @@ impl Desk {
                             let hover_avatar = open_avatar.clone();
                             surface()
                                 .id(("library-artist", index))
-                                .h(px(74.))
+                                .h(px(LIBRARY_CARD_HEIGHT))
                                 .px_3()
                                 .flex()
                                 .items_center()
@@ -2017,9 +2056,8 @@ impl Desk {
                                     );
                                 }))
                                 .into_any_element()
-                        })
-                        .collect();
-                    body = body.child(shelf(cards, if compact { 1 } else { 3 }, 16.));
+                        });
+                    body = body.child(cards);
                 }
             }
             Page::Albums => {
@@ -2036,23 +2074,25 @@ impl Desk {
                             .child("Like songs or add them to a playlist to find them here."),
                     );
                 } else {
-                    let cards = groups.iter().enumerate().map(|(index, track)| {
+                    let columns = if compact { 1 } else { 3 };
+                    let cards = self.library_shelf(groups.len(), columns, cx, |desk, index, cx| {
+                        let track = &groups[index];
                         let name = track.album.clone();
                         let query = format!("{} {name}", track.artist);
-                        let release = self.album_for_track(track);
+                        let release = desk.album_for_track(track);
                         let artist = track.artist.clone();
                         let subtitle =
                             Self::artist_links("album-index-artists", &track.credits_cow(), cx);
                         surface()
                             .id(("library-group", index))
-                            .h(px(74.))
+                            .h(px(LIBRARY_CARD_HEIGHT))
                             .px_3()
                             .flex()
                             .items_center()
                             .gap_4()
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(palette().hover)))
-                            .child(cover_tile(self.covers.get(track, window, cx), 52., 7.))
+                            .child(cover_tile(desk.covers.get(track, window, cx), 52., 7.))
                             .child(labeled_tile(name, subtitle))
                             .child(draw_icon(Icon::Forward, 14., rgb(palette().muted).into()))
                             .on_click(cx.listener(move |s, _, window, cx| {
@@ -2065,7 +2105,7 @@ impl Desk {
                             }))
                             .into_any_element()
                     });
-                    body = body.child(shelf(cards, if compact { 1 } else { 3 }, 16.));
+                    body = body.child(cards);
                 }
             }
             _ => unreachable!(),

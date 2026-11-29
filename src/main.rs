@@ -151,7 +151,8 @@ const UI_SCALE: f32 = 0.84;
 enum Dialog {
     Track(Track, usize, Point<Pixels>),
     Sidebar(library::SidebarItem, Point<Pixels>),
-    ProfilePhoto(Point<Pixels>),
+    ProfileAvatar(Point<Pixels>),
+    ProfileBanner(Point<Pixels>),
     AddTo(Track),
     Name {
         rename: Option<u64>,
@@ -526,6 +527,9 @@ impl Desk {
     fn enter_page_dir(&mut self, page: Page, direction: i8) {
         self.theme_edit = None;
         self.listener_name = None;
+        if page != Page::Profile {
+            self.listener_view.reset_genre_preview();
+        }
         if self.page == Page::Search {
             let _ = self.player.send(Message::WarmSearch(Vec::new()));
         }
@@ -612,7 +616,7 @@ impl Desk {
             {
                 entry.fallback_avatar = avatar.clone();
             }
-            if entry.tracks.is_empty() {
+            if priority && entry.tracks.is_empty() {
                 let mut seen = HashSet::new();
                 for track in self
                     .library
@@ -624,7 +628,7 @@ impl Desk {
                     .chain(&self.starters)
                     .chain(&self.featured)
                 {
-                    if track.credits().iter().any(|credit| {
+                    if track.credits_cow().iter().any(|credit| {
                         credit.name.eq_ignore_ascii_case(&entry.name)
                             || entry
                                 .browse_id
@@ -1741,6 +1745,15 @@ impl Desk {
     }
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
+        if k.key == "escape"
+            && self.page == Page::Profile
+            && self.dialog.is_none()
+            && !self.editing_search
+            && self.dismiss_profile_genre()
+        {
+            cx.notify();
+            return;
+        }
         if self.page == Page::Profile && !self.editing_search && self.dialog.is_none()
             && let Some(input) = self.listener_name.as_mut()
         {

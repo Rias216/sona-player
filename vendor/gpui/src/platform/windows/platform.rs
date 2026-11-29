@@ -4,7 +4,7 @@ use std::{
     mem::ManuallyDrop,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
-    sync::Arc,
+    sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}},
 };
 
 use ::util::{ResultExt, paths::SanitizedPath};
@@ -28,9 +28,22 @@ use windows::{
 
 use crate::*;
 
+type WindowHandles = RwLock<SmallVec<[FrameWindow; 4]>>;
+
+struct FrameWindow {
+    hwnd: SafeHwnd,
+    requested: Arc<AtomicBool>,
+}
+
+impl FrameWindow {
+    fn as_raw(&self) -> HWND {
+        self.hwnd.as_raw()
+    }
+}
+
 pub(crate) struct WindowsPlatform {
     inner: Rc<WindowsPlatformInner>,
-    raw_window_handles: Arc<RwLock<SmallVec<[SafeHwnd; 4]>>>,
+    raw_window_handles: Arc<WindowHandles>,
     // The below members will never change throughout the entire lifecycle of the app.
     icon: HICON,
     background_executor: BackgroundExecutor,
@@ -44,7 +57,7 @@ pub(crate) struct WindowsPlatform {
 
 struct WindowsPlatformInner {
     state: RefCell<WindowsPlatformState>,
-    raw_window_handles: std::sync::Weak<RwLock<SmallVec<[SafeHwnd; 4]>>>,
+    raw_window_handles: std::sync::Weak<WindowHandles>,
     // The below members will never change throughout the entire lifecycle of the app.
     validation_number: usize,
     main_receiver: flume::Receiver<Runnable>,
@@ -261,9 +274,12 @@ impl WindowsPlatform {
                     let Some(all_windows) = all_windows.upgrade() else {
                         break;
                     };
-                    for hwnd in all_windows.read().iter() {
-                        unsafe {
-                            let _ = RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE);
+                    for window in all_windows.read().iter() {
+                        // Invalidate on vblank only when GPUI has frame work.
+                        if window.requested.load(Relaxed) && window.requested.swap(false, Relaxed) {
+                            unsafe {
+                                let _ = RedrawWindow(Some(window.as_raw()), None, None, RDW_INVALIDATE);
+                            }
                         }
                     }
                 }
@@ -412,7 +428,10 @@ impl Platform for WindowsPlatform {
     ) -> Result<Box<dyn PlatformWindow>> {
         let window = WindowsWindow::new(handle, options, self.generate_creation_info())?;
         let handle = window.get_raw_handle();
-        self.raw_window_handles.write().push(handle.into());
+        self.raw_window_handles.write().push(FrameWindow {
+            hwnd: handle.into(),
+            requested: window.0.frame_requested.clone(),
+        });
 
         Ok(Box::new(window))
     }
@@ -830,7 +849,7 @@ pub(crate) struct WindowCreationInfo {
 
 struct PlatformWindowCreateContext {
     inner: Option<Result<Rc<WindowsPlatformInner>>>,
-    raw_window_handles: std::sync::Weak<RwLock<SmallVec<[SafeHwnd; 4]>>>,
+    raw_window_handles: std::sync::Weak<WindowHandles>,
     validation_number: usize,
     main_receiver: Option<flume::Receiver<Runnable>>,
     directx_devices: Option<DirectXDevices>,
@@ -1034,7 +1053,7 @@ fn handle_gpu_device_lost(
     directx_devices: &mut DirectXDevices,
     platform_window: HWND,
     validation_number: usize,
-    all_windows: &std::sync::Weak<RwLock<SmallVec<[SafeHwnd; 4]>>>,
+    all_windows: &std::sync::Weak<WindowHandles>,
     text_system: &std::sync::Weak<DirectWriteTextSystem>,
 ) {
     // Here we wait a bit to ensure the system has time to recover from the device lost state.
