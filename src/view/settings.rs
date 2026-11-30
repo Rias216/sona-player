@@ -541,16 +541,26 @@ impl Desk {
                                     }),
                                 )
                             })
-                            .child(icon_btn(
-                                "new-playlist",
-                                Icon::Plus,
-                                17.,
-                                palette().text,
-                                cx.listener(|s, _, _, cx| {
-                                    s.name_dialog(None, None);
-                                    cx.notify();
+                            .child(
+                                icon_btn(
+                                    "new-playlist",
+                                    Icon::Plus,
+                                    17.,
+                                    palette().text,
+                                    cx.listener(|s, event: &ClickEvent, window, cx| {
+                                        s.focus.focus(window);
+                                        s.open_playlist_editor(
+                                            PlaylistEditor::New(None),
+                                            event.position(),
+                                        );
+                                        cx.notify();
+                                    }),
+                                )
+                                .tooltip(|_, cx| {
+                                    cx.new(|_| SidebarTooltip("Create or import a playlist".into()))
+                                        .into()
                                 }),
-                            )),
+                            ),
                     )
                     .when(customizing, |el| {
                         el.child(
@@ -917,49 +927,22 @@ impl Desk {
             .border_b_1()
             .border_color(rgba(0xffffff0f))
             .flex()
-            .items_end()
-            .justify_between()
-            .flex_wrap()
-            .gap_3()
+            .flex_col()
+            .gap(px(2.))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(text_px(11.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette().accent))
-                            .child("PREFERENCES"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(28.))
-                            .line_height(px(34.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(palette().text))
-                            .child("Settings"),
-                    ),
+                    .text_size(text_px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette().accent))
+                    .child("PREFERENCES"),
             )
             .child(
                 div()
-                    .px(px(10.))
-                    .py(px(5.))
-                    .rounded_full()
-                    .bg(rgb(palette().elevated))
-                    .border_1()
-                    .border_color(rgba(0xffffff10))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(div().size(px(6.)).rounded_full().bg(rgb(0x52d68a)))
-                    .child(
-                        div()
-                            .text_size(text_px(11.5))
-                            .text_color(rgb(palette().muted))
-                            .child("Saved automatically"),
-                    ),
+                    .text_size(px(28.))
+                    .line_height(px(34.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(palette().text))
+                    .child("Settings"),
             );
 
         let body = if split_layout {
@@ -2444,7 +2427,7 @@ impl Desk {
                     .into_any_element(),
                 ),
             ))
-            .child(self.lyrics_settings_controls(wide, false, cx))
+            .child(self.lyrics_settings_controls(wide, None, cx))
     }
 
     fn render_integrations_settings(&self, cx: &mut Context<Self>) -> Div {

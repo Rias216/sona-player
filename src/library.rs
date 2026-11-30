@@ -856,7 +856,7 @@ impl Library {
             .context("Playlist no longer exists")
     }
 
-    pub fn create(&mut self, name: String, track: Option<Track>) -> Result<u64> {
+    pub fn create(&mut self, name: String, tracks: impl IntoIterator<Item = Track>) -> Result<u64> {
         ensure!(!name.trim().is_empty(), "Enter a playlist name");
         let id = self
             .playlists
@@ -869,7 +869,7 @@ impl Library {
         self.playlists.push(Playlist {
             id,
             name: name.trim().into(),
-            tracks: track.into_iter().collect::<Vec<_>>().into(),
+            tracks: tracks.into_iter().collect::<Vec<_>>().into(),
             favorite: false,
         });
         Ok(id)

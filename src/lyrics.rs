@@ -128,28 +128,28 @@ pub struct Look {
 impl Default for Look {
     fn default() -> Self {
         Self {
-            scene: Scene::Artwork,
-            background: Background::Fluid,
-            blur: Blur::Gaussian,
-            morph: Morph::Drift,
+            scene: Scene::Minimal,
+            background: Background::Aurora,
+            blur: Blur::Directional,
+            morph: Morph::Liquid,
             animated: true,
-            reactive: true,
+            reactive: false,
             interactive: false,
-            effect: 100,
-            artwork_opacity: 64,
-            artwork_blur: 88,
-            speed: 24,
-            depth: 50,
-            reactive_strength: 100,
-            shade: 100,
-            fade_ms: 560,
+            effect: 160,
+            artwork_opacity: 73,
+            artwork_blur: 58,
+            speed: 13,
+            depth: 94,
+            reactive_strength: 29,
+            shade: 68,
+            fade_ms: 480,
             ambient_text: true,
-            font_size: 40,
-            glow: 100,
-            inactive_opacity: 68,
-            lead_ms: 120,
-            highlight_ms: 220,
-            scroll_ms: 300,
+            font_size: 42,
+            glow: 18,
+            inactive_opacity: 32,
+            lead_ms: 125,
+            highlight_ms: 180,
+            scroll_ms: 260,
             lines_before: 5,
             lines_after: 5,
         }
@@ -157,9 +157,36 @@ impl Default for Look {
 }
 
 impl Look {
+    const BALANCED: Self = Self {
+        scene: Scene::Artwork,
+        background: Background::Fluid,
+        blur: Blur::Gaussian,
+        morph: Morph::Drift,
+        animated: true,
+        reactive: true,
+        interactive: false,
+        effect: 100,
+        artwork_opacity: 64,
+        artwork_blur: 88,
+        speed: 24,
+        depth: 50,
+        reactive_strength: 100,
+        shade: 100,
+        fade_ms: 560,
+        ambient_text: true,
+        font_size: 40,
+        glow: 100,
+        inactive_opacity: 68,
+        lead_ms: 120,
+        highlight_ms: 220,
+        scroll_ms: 300,
+        lines_before: 5,
+        lines_after: 5,
+    };
+
     pub fn presets() -> [(&'static str, Self); 4] {
         [
-            ("Balanced", Self::default()),
+            ("Balanced", Self::BALANCED),
             (
                 "Vivid",
                 Self {
@@ -177,7 +204,7 @@ impl Look {
                     inactive_opacity: 62,
                     highlight_ms: 180,
                     scroll_ms: 260,
-                    ..Self::default()
+                    ..Self::BALANCED
                 },
             ),
             (
@@ -201,7 +228,7 @@ impl Look {
                     scroll_ms: 220,
                     lines_before: 3,
                     lines_after: 3,
-                    ..Self::default()
+                    ..Self::BALANCED
                 },
             ),
             (
@@ -226,10 +253,20 @@ impl Look {
                     scroll_ms: 180,
                     lines_before: 3,
                     lines_after: 3,
-                    ..Self::default()
+                    ..Self::BALANCED
                 },
             ),
         ]
+    }
+
+    pub fn preset_name(self) -> Option<&'static str> {
+        if self == Self::default() {
+            Some("Default")
+        } else {
+            Self::presets()
+                .into_iter()
+                .find_map(|(name, look)| (self == look).then_some(name))
+        }
     }
 }
 
@@ -459,7 +496,10 @@ pub struct TheaterState {
     pub offset_input: Option<crate::Input>,
     pub versions_open: bool,
     pub settings_open: bool,
+    pub settings_tab: TheaterSettingsTab,
     pub settings_scroll: gpui::ScrollHandle,
+    pub settings_drag: Option<&'static str>,
+    pub number_edit: Option<TheaterNumberEdit>,
     pub shaped_layout: Option<(gpui::Pixels, gpui::Pixels)>,
     pub shaped_version: Option<Arc<Version>>,
     pub shaped_lines: HashMap<usize, ShapedLyric>,
@@ -471,6 +511,41 @@ pub struct TheaterState {
     pub advanced: bool,
     pub artwork: Option<crate::art::TheaterArtwork>,
     pub artwork_task: Option<((gpui::ImageId, Blur, u16), gpui::Task<()>)>,
+}
+
+pub struct TheaterNumberEdit {
+    pub label: &'static str,
+    pub input: crate::Input,
+    pub range: (i32, i32),
+    pub units_per_value: i32,
+    pub suffix: &'static str,
+    pub invalid: bool,
+    pub apply: Box<dyn FnOnce(&mut Desk, i32)>,
+}
+
+impl TheaterNumberEdit {
+    fn value(&self) -> Option<i32> {
+        let text = self.input.value.trim();
+        let text = text.strip_suffix(self.suffix.trim()).unwrap_or(text).trim();
+        let value = text
+            .replace(',', ".")
+            .replace('−', "-")
+            .parse::<f64>()
+            .ok()?
+            * f64::from(self.units_per_value);
+        let rounded = value.round();
+        let (min, max) = self.range;
+        ((value - rounded).abs() < 1e-7 && (f64::from(min)..=f64::from(max)).contains(&rounded))
+            .then_some(rounded as i32)
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum TheaterSettingsTab {
+    #[default]
+    Presets,
+    Artwork,
+    Lyrics,
 }
 
 #[derive(Clone)]
@@ -501,6 +576,18 @@ pub struct PrecomputedLyric {
 pub type ShapedLyric = std::rc::Rc<PrecomputedLyric>;
 
 impl Desk {
+    pub fn commit_theater_number(&mut self) {
+        let Some(mut edit) = self.theater.number_edit.take() else {
+            return;
+        };
+        if let Some(value) = edit.value() {
+            (edit.apply)(self, value);
+        } else {
+            edit.invalid = true;
+            self.theater.number_edit = Some(edit);
+        }
+    }
+
     pub fn toggle_lyrics(&mut self) {
         if self.page == Page::Lyrics && !self.history.is_empty() {
             self.travel(true);

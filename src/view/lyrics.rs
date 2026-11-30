@@ -1,12 +1,15 @@
 use super::*;
 use crate::lyrics::{
     Background, Blur, Look, Morph, PaintedLyric, PrecomputedGlyph, PrecomputedLyric, Scene,
-    ShapedLyric, Version,
+    ShapedLyric, TheaterNumberEdit, TheaterSettingsTab, Version,
 };
 use gpui::{Canvas, LineLayout, Point, TextRun, size};
 use std::{f32::consts::TAU, time::Instant};
 use unicode_linebreak::linebreaks;
 use unicode_segmentation::UnicodeSegmentation;
+
+const THEATER_SETTINGS_WIDTH: f32 = 420.;
+const THEATER_SETTINGS_MARGIN: f32 = 12.;
 
 fn alpha_color(color: u32, alpha: f32) -> gpui::Rgba {
     rgba((color << 8) | (alpha.clamp(0., 1.) * 255.).round() as u32)
@@ -580,6 +583,7 @@ fn theater_bar_button(
             } else {
                 alpha_color(0xffffff, 0.10)
             })
+            .text_color(rgb(palette().text))
         })
         .cursor_pointer()
         .on_click(click)
@@ -600,7 +604,6 @@ fn theater_bar_pill(
         } else {
             alpha_color(palette().text, 0.74)
         })
-        .hover(|el| el.text_color(rgb(palette().text)))
         .child(name.into())
 }
 
@@ -675,132 +678,350 @@ fn theater_icon_button(
         .on_click(click)
 }
 
-fn preview_tile(
-    id: impl Into<ElementId>,
-    title: &'static str,
-    hint: Option<&'static str>,
-    artwork: Option<&art::TheaterArtwork>,
-    look: Look,
-    selected: bool,
-    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    let mark = |width, opacity| {
+struct TheaterTooltip(&'static str, &'static str);
+
+fn tooltip_lines(text: &str, width: Pixels, measure: impl Fn(&str) -> Pixels) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut remaining = text.trim();
+    while measure(remaining) > width {
+        let mut last_fit = None;
+        let mut balanced = None;
+        let mut smallest_gap = f32::INFINITY;
+        // Balance the last two lines at word boundaries when both can fit.
+        for (index, _) in remaining.match_indices(char::is_whitespace) {
+            let first = remaining[..index].trim_end();
+            let rest = remaining[index..].trim_start();
+            let first_width = measure(first);
+            if first_width > width {
+                break;
+            }
+            last_fit = Some((first, rest));
+            let rest_width = measure(rest);
+            let gap = f32::from(first_width - rest_width).abs();
+            if rest_width <= width && gap < smallest_gap {
+                smallest_gap = gap;
+                balanced = Some((first, rest));
+            }
+        }
+        let Some((first, rest)) = balanced.or(last_fit) else {
+            break;
+        };
+        lines.push(first);
+        remaining = rest;
+    }
+    lines.push(remaining);
+    lines
+}
+
+impl Render for TheaterTooltip {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let padding = gpui::px(10.);
+        let horizontal_inset = (padding + gpui::px(1.)) * 2.;
+        let max_width = (window.viewport_size().width - gpui::px(20.)).min(gpui::px(340.));
+        let text_width_limit = (max_width - horizontal_inset).max(gpui::px(1.));
+        let measure = |text: &str, size, weight| {
+            let style = gpui::TextStyle {
+                font_family: "Roboto".into(),
+                font_weight: weight,
+                ..Default::default()
+            };
+            window
+                .text_system()
+                .shape_line(
+                    SharedString::new(text),
+                    size,
+                    &[style.to_run(text.len())],
+                    None,
+                )
+                .width
+        };
+        let measure_body = |text: &str| measure(text, text_px(15.), FontWeight::NORMAL);
+        let width = measure(self.0, text_px(16.), FontWeight::SEMIBOLD)
+            .max(measure_body(self.1))
+            .ceil()
+            .min(text_width_limit);
+        let body = tooltip_lines(self.1, width, measure_body).join("\n");
         div()
-            .w(relative(width))
-            .h(px(3.))
-            .rounded_full()
-            .bg(alpha_color(0xffffff, opacity))
-    };
-    let preview = div()
-        .relative()
-        .h(px(if hint.is_some() { 66. } else { 47. }))
-        .overflow_hidden()
-        .rounded(px(6.))
-        .child(backdrop(artwork, look, 0.35, [0., 0.], 1., 0., true))
-        .child(
-            div()
-                .relative()
-                .size_full()
-                .pl(px(16.))
-                .flex()
-                .flex_col()
-                .justify_center()
-                .gap(px(4.))
-                .child(mark(0.36, 0.35))
-                .child(mark(0.62, 0.89))
-                .child(mark(0.48, 0.41)),
-        )
-        .when(selected, |el| {
-            el.child(
+            .w(width + horizontal_inset)
+            .p(padding)
+            .rounded(gpui::px(8.))
+            .bg(rgb(palette().modal))
+            .border_1()
+            .border_color(rgb(palette().outline))
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .gap(gpui::px(3.))
+            .font_family("Roboto")
+            .text_color(rgb(palette().text))
+            .child(
                 div()
-                    .absolute()
-                    .right(px(6.))
-                    .top(px(6.))
-                    .size(px(12.))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(rgb(0xffffff))
-                    .bg(rgb(palette().home_line)),
-            )
-        });
-    div()
-        .id(id)
-        .h_full()
-        .min_w_0()
-        .p(px(6.))
-        .rounded(px(9.))
-        .border_1()
-        .border_color(rgb(if selected { palette().accent } else { palette().outline }))
-        .bg(rgb(if selected { palette().active } else { palette().elevated }))
-        .cursor_pointer()
-        .hover(|el| el.border_color(rgb(palette().accent)).bg(rgb(palette().hover)))
-        .on_click(click)
-        .child(preview)
-        .child(
-            div()
-                .pt_1()
-                .px_1()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .truncate()
-                .child(title),
-        )
-        .when_some(hint, |el, hint| {
-            el.child(
-                div()
-                    .pb_1()
-                    .px_1()
-                    .text_size(px(11.))
-                    .text_color(rgb(palette().muted))
                     .truncate()
-                    .child(hint),
+                    .text_size(text_px(16.))
+                    .line_height(even_px(22.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.0),
             )
+            .child(
+                div()
+                    .whitespace_nowrap()
+                    .text_size(text_px(15.))
+                    .line_height(even_px(20.))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(rgb(palette().muted))
+                    .child(body),
+            )
+    }
+}
+
+fn theater_help_label(label: &'static str, description: &'static str) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(format!("lyric-help-{label}")))
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(gpui::px(4.))
+        .tooltip(theater_tooltip(label, description))
+        .child(div().min_w_0().truncate().child(label))
+        .child(draw_icon(Icon::Help, 12., rgb(palette().muted).into()))
+}
+
+fn theater_tooltip(
+    title: &'static str,
+    description: &'static str,
+) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    move |_, cx| cx.new(|_| TheaterTooltip(title, description)).into()
+}
+
+fn theater_reset_button(id: &'static str, cx: &Context<Desk>) -> Stateful<Div> {
+    home::section_tab(
+        id,
+        "Restore default",
+        false,
+        cx.listener(|s, _, _, cx| {
+            s.edit(|lib| {
+                lib.lyrics.look = Look::default();
+                Ok(())
+            });
+            cx.notify();
+        }),
+    )
+    .h(px(28.))
+    .whitespace_nowrap()
+    .tooltip(theater_tooltip(
+        "Restore default",
+        "Return to the default Aurora look.",
+    ))
+}
+
+fn preview_lyrics(look: Look, large: bool) -> Div {
+    let size = if large {
+        (f32::from(look.font_size) * 0.44).clamp(10., 27.)
+    } else {
+        (f32::from(look.font_size) * 0.25).clamp(8., 15.)
+    };
+    let inactive = 0.18 + 0.72 * f32::from(look.inactive_opacity.min(100)) / 100.;
+    let glow = if look.ambient_text {
+        f32::from(look.glow.min(200)) / 200.
+    } else {
+        0.
+    };
+    let sample_line = |line, active| {
+        div()
+            .text_size(text_px(if active { size } else { size * 0.75 }))
+            .line_height(even_px(if active { size * 1.24 } else { size * 0.98 }))
+            .font_weight(if active {
+                FontWeight::BOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(alpha_color(0xffffff, if active { 0.97 } else { inactive }))
+            .truncate()
+            .child(line)
+    };
+    div()
+        .relative()
+        .size_full()
+        .flex()
+        .flex_col()
+        .justify_center()
+        .px(px(if large { 17. } else { 8. }))
+        .font_family("Roboto")
+        .bg(linear_gradient(
+            90.,
+            linear_color_stop(alpha_color(palette().shell, 0.55 - glow * 0.18), 0.),
+            linear_color_stop(alpha_color(palette().shell, 0.03), 1.),
+        ))
+        .when(look.lines_before > 0, |el| {
+            el.child(sample_line("Past the last light", false))
+        })
+        .child(sample_line("The city fades", true))
+        .when(look.lines_after > 0, |el| {
+            el.child(sample_line("We keep moving", false))
         })
 }
 
-fn settings_title(title: &'static str) -> Div {
-    div()
-        .pt_2()
-        .text_lg()
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(title)
+fn current_look_preview(artwork: Option<&art::TheaterArtwork>, look: Look) -> Div {
+    home::inset_surface()
+        .overflow_hidden()
+        .child(
+            div()
+                .relative()
+                .h(px(96.))
+                .overflow_hidden()
+                .child(backdrop(artwork, look, 0.72, [0., 0.], 1., 0., true))
+                .child(preview_lyrics(look, true)),
+        )
+        .child(
+            div()
+                .px_3()
+                .py_1()
+                .flex()
+                .justify_between()
+                .items_center()
+                .text_size(text_px(14.))
+                .line_height(even_px(19.))
+                .child(
+                    theater_help_label("Preview", "Hover over a preset to see what changes.")
+                        .text_color(rgb(palette().muted)),
+                )
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(look.preset_name().unwrap_or("Custom")),
+                ),
+        )
 }
 
-fn settings_row(label: &'static str) -> Div {
+fn preview_tile(
+    id: impl Into<ElementId>,
+    (title, description): (&'static str, &'static str),
+    artwork: Option<&art::TheaterArtwork>,
+    look: Look,
+    show_lyrics: bool,
+    selected: bool,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    home::inset_surface()
+        .id(id)
+        .h_full()
+        .min_w_0()
+        .p_1()
+        .when(selected, |el| {
+            el.border_color(rgba(accent_rgba(0x60)))
+                .bg(rgba(accent_rgba(0x16)))
+        })
+        .cursor_pointer()
+        .hover(|el| {
+            el.border_color(rgba(accent_rgba(0x59)))
+                .bg(rgb(palette().hover))
+        })
+        .tooltip(theater_tooltip(title, description))
+        .on_click(click)
+        .child(
+            div()
+                .relative()
+                .h(px(if show_lyrics { 54. } else { 40. }))
+                .overflow_hidden()
+                .rounded(px(5.))
+                .child(backdrop(artwork, look, 0.72, [0., 0.], 1., 0., true))
+                .when(show_lyrics, |el| el.child(preview_lyrics(look, false))),
+        )
+        .child(
+            div()
+                .h(even_px(24.))
+                .px(gpui::px(4.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .text_size(text_px(14.))
+                .line_height(even_px(19.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(if selected {
+                    palette().accent
+                } else {
+                    palette().text
+                }))
+                .child(div().min_w_0().truncate().child(title))
+                .child(
+                    div()
+                        .size(even_px(14.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(selected, |el| {
+                            el.child(draw_icon(Icon::Check, 12., rgb(palette().accent).into()))
+                        }),
+                ),
+        )
+}
+
+fn theater_settings_section(title: &'static str, controls: Div) -> Div {
     div()
         .flex()
-        .flex_wrap()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .truncate()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette().heading))
+                .child(title),
+        )
+        .child(controls)
+}
+
+fn settings_row(label: &'static str, help: &'static str) -> Div {
+    home::inset_surface()
+        .flex()
         .items_center()
         .justify_between()
         .gap_2()
-        .px(px(12.))
-        .py(px(9.))
-        .rounded(px(9.))
-        .bg(rgb(palette().elevated))
-        .border_1()
-        .border_color(rgba(0xffffff0e))
-        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label))
+        .px_2p5()
+        .py_1p5()
+        .child(
+            theater_help_label(label, help)
+                .flex_shrink_0()
+                .max_w(relative(0.5))
+                .text_size(text_px(15.))
+                .line_height(even_px(20.))
+                .font_weight(FontWeight::MEDIUM),
+        )
 }
 
-pub(super) fn set_number(
+fn number_text(value: i32, units_per_value: i32) -> String {
+    if units_per_value == 1 {
+        value.to_string()
+    } else {
+        format!("{:.3}", f64::from(value) / f64::from(units_per_value))
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
+    }
+}
+
+fn set_number(
     label: &'static str,
+    help: &'static str,
     value: i32,
     range: std::ops::RangeInclusive<i32>,
     step: i32,
-    display: String,
+    (suffix, units_per_value): (&'static str, i32),
     set: impl Fn(&mut Desk, i32) + Clone + 'static,
+    number_edit: Option<&TheaterNumberEdit>,
     cx: &mut Context<Desk>,
 ) -> Stateful<Div> {
     let (min, max) = range.into_inner();
+    let edit = number_edit.filter(|edit| edit.label == label);
+    let value_text = number_text(value, units_per_value);
     let fraction = ((value.clamp(min, max) - min) as f32 / (max - min).max(1) as f32).clamp(0., 1.);
     let bounds = std::rc::Rc::new(std::cell::Cell::<Option<Bounds<Pixels>>>::new(None));
     let measured = bounds.clone();
     let bounds_down = bounds.clone();
     let bounds_move = bounds.clone();
-    let dragging = std::rc::Rc::new(std::cell::Cell::new(false));
-    let drag_move = dragging.clone();
-    let drag_up = dragging.clone();
-    let drag_out = dragging.clone();
     let apply_x = move |s: &mut Desk,
                         x: Pixels,
                         bounds: &std::cell::Cell<Option<Bounds<Pixels>>>,
@@ -815,69 +1036,168 @@ pub(super) fn set_number(
     };
     let set_down = set.clone();
     let set_move = set.clone();
-    let adjust = |direction: i32| {
+    let step_button = |direction: i32| {
         let set = set.clone();
-        cx.listener(move |s, _, _, cx| {
-            set(s, (value + direction * step).clamp(min, max));
-            cx.notify();
+        div()
+            .id(SharedString::from(format!(
+                "lyric-step-{label}-{direction}"
+            )))
+            .size(even_px(24.))
+            .flex_shrink_0()
+            .rounded(px(5.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|el| el.bg(rgb(palette().hover)))
+            .on_click(cx.listener(move |s, _, _, cx| {
+                set(s, (value + direction * step).clamp(min, max));
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .relative()
+                    .size(gpui::px(10.))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(gpui::px(4.))
+                            .left_0()
+                            .w_full()
+                            .h(gpui::px(2.))
+                            .bg(rgb(palette().muted)),
+                    )
+                    .when(direction > 0, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(gpui::px(4.))
+                                .h_full()
+                                .w(gpui::px(2.))
+                                .bg(rgb(palette().muted)),
+                        )
+                    }),
+            )
+    };
+    let clear_drag = || {
+        cx.listener(move |s, _, _, _| {
+            if s.theater.settings_drag == Some(label) {
+                s.theater.settings_drag = None;
+            }
         })
     };
-    let lower = pill_btn(
-        SharedString::from(format!("lyric-lower-{label}")),
-        "−",
-        false,
-        adjust(-1),
-    );
-    let higher = pill_btn(
-        SharedString::from(format!("lyric-higher-{label}")),
-        "+",
-        false,
-        adjust(1),
-    );
-    settings_row(label)
+    let value_field = div()
+        .id("lyric-edit-value")
+        .min_w(gpui::px(38.))
+        .h(even_px(24.))
+        .px(gpui::px(3.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(gpui::px(5.))
+        .border_1()
+        .border_color(rgba(0x00000000))
+        .text_color(rgb(palette().muted))
+        .cursor_text()
+        .when(edit.is_none(), |el| {
+            let apply = set.clone();
+            let initial = value_text.clone();
+            el.hover(|el| el.bg(rgb(palette().hover)).text_color(rgb(palette().text)))
+                .tooltip(theater_tooltip(
+                    label,
+                    "Click to type a value, then press Enter.",
+                ))
+                .on_click(cx.listener(move |s, _, window, cx| {
+                    s.focus.focus(window);
+                    s.close_search();
+                    s.theater.offset_input = None;
+                    let mut input = Input::default();
+                    input.set(initial.clone(), true);
+                    s.theater.number_edit = Some(TheaterNumberEdit {
+                        label,
+                        input,
+                        range: (min, max),
+                        units_per_value,
+                        suffix,
+                        invalid: false,
+                        apply: Box::new(apply.clone()),
+                    });
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_size(text_px(14.))
+                        .line_height(even_px(19.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .whitespace_nowrap()
+                        .child(format!("{value_text}{suffix}")),
+                )
+        })
+        .when_some(edit, |el, edit| {
+            el.max_w(gpui::px(64.))
+                .bg(rgb(palette().elevated))
+                .border_color(rgb(if edit.invalid {
+                    0xff8787
+                } else {
+                    palette().accent
+                }))
+                .on_mouse_down_out(cx.listener(move |s, _, _, cx| {
+                    if s.theater
+                        .number_edit
+                        .as_ref()
+                        .is_some_and(|edit| edit.label == label)
+                    {
+                        s.theater.number_edit = None;
+                        cx.notify();
+                    }
+                }))
+                .child(input_display(&edit.input, true, ""))
+        });
+    let row = settings_row(label, help)
         .id(SharedString::from(format!("lyric-value-{label}")))
         .child(
             div()
+                .flex_1()
+                .min_w_0()
+                .max_w(relative(0.55))
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap_1()
                 .child(
                     div()
                         .id(SharedString::from(format!("lyric-slider-{label}")))
                         .relative()
-                        .w(px(132.))
-                        .h(px(26.))
+                        .flex_1()
+                        .min_w(px(26.))
+                        .h(even_px(24.))
+                        .mx_1()
                         .flex()
                         .items_center()
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
-                                dragging.set(true);
+                                s.theater.settings_drag = Some(label);
                                 apply_x(s, event.position.x, &bounds_down, &set_down);
                                 cx.notify();
                             }),
                         )
                         .on_mouse_move(cx.listener(
                             move |s, event: &gpui::MouseMoveEvent, _, cx| {
-                                if drag_move.get() {
+                                if s.theater.settings_drag == Some(label) {
                                     if event.dragging() {
                                         apply_x(s, event.position.x, &bounds_move, &set_move);
                                         cx.notify();
                                     } else {
-                                        drag_move.set(false);
+                                        s.theater.settings_drag = None;
                                     }
                                 }
                             },
                         ))
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(move |_, _, _, _| drag_up.set(false)),
-                        )
-                        .on_mouse_up_out(
-                            MouseButton::Left,
-                            cx.listener(move |_, _, _, _| drag_out.set(false)),
-                        )
+                        .on_mouse_up(MouseButton::Left, clear_drag())
+                        .on_mouse_up_out(MouseButton::Left, clear_drag())
                         .child(
                             canvas(
                                 move |bounds, _, _| measured.set(Some(bounds)),
@@ -890,7 +1210,7 @@ pub(super) fn set_number(
                             div()
                                 .relative()
                                 .w_full()
-                                .h(px(4.))
+                                .h(gpui::px(2.))
                                 .rounded_full()
                                 .bg(rgb(palette().outline))
                                 .child(
@@ -904,29 +1224,49 @@ pub(super) fn set_number(
                                     div()
                                         .absolute()
                                         .left(relative(fraction))
-                                        .top(px(-4.))
-                                        .ml(px(-6.))
-                                        .size(px(12.))
+                                        .top(gpui::px(-3.))
+                                        .ml(gpui::px(-4.))
+                                        .size(gpui::px(8.))
                                         .rounded_full()
-                                        .bg(rgb(0xffffff))
-                                        .border_2()
-                                        .border_color(rgb(palette().accent))
+                                        .bg(rgb(palette().accent))
                                         .shadow_xs(),
                                 ),
                         ),
                 )
-                .child(lower)
                 .child(
                     div()
-                        .w(px(62.))
-                        .text_center()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(palette().muted))
-                        .child(display),
-                )
-                .child(higher),
-        )
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .rounded(px(6.))
+                        .bg(rgb(palette().panel))
+                        .child(step_button(-1))
+                        .child(value_field)
+                        .child(step_button(1)),
+                ),
+        );
+    div()
+        .id(SharedString::from(format!("lyric-number-{label}")))
+        .flex()
+        .flex_col()
+        .child(row)
+        .when(edit.is_some_and(|edit| edit.invalid), |el| {
+            let min = number_text(min, units_per_value);
+            let max = number_text(max, units_per_value);
+            let instruction = if units_per_value == 1 {
+                "Enter a whole number"
+            } else {
+                "Use up to 3 decimal places"
+            };
+            el.child(
+                div()
+                    .px_2()
+                    .text_size(text_px(14.))
+                    .line_height(even_px(19.))
+                    .text_color(rgb(0xff8787))
+                    .child(format!("{instruction} ({min} to {max}{suffix}).")),
+            )
+        })
 }
 
 impl Desk {
@@ -941,30 +1281,31 @@ impl Desk {
     pub(super) fn lyrics_settings_controls(
         &self,
         wide: bool,
-        popup: bool,
+        tab: Option<TheaterSettingsTab>,
         cx: &mut Context<Self>,
     ) -> Div {
+        let in_theater = tab.is_some();
         let prefs = &self.library.data.lyrics;
         let look = prefs.look;
-        let preset = Look::presets()
-            .iter()
-            .find(|(_, preset)| *preset == look)
-            .map(|(name, _)| *name);
+        let preset = look.preset_name();
         let mut presets = Vec::new();
-        for (name, snapshot) in Look::presets() {
+        for (name, snapshot) in Look::presets()
+            .into_iter()
+            .filter(|_| tab.is_none_or(|tab| tab == TheaterSettingsTab::Presets))
+        {
             let hint = match name {
-                "Balanced" => "Artwork and motion",
-                "Vivid" => "Richer colors",
-                "Minimal" => "Soft and still",
-                _ => "Focus on the words",
+                "Balanced" => "Soft album artwork with a steady drift and an audio pulse.",
+                "Vivid" => "Brighter artwork, stronger glow, and faster motion.",
+                "Minimal" => "A still, softly blurred backdrop with restrained lyric styling.",
+                _ => "Larger lyrics on a still, darker backdrop.",
             };
             presets.push(
                 preview_tile(
                     SharedString::from(format!("theater-preset-{name}")),
-                    name,
-                    Some(hint),
+                    (name, hint),
                     self.theater.artwork.as_ref(),
                     snapshot,
+                    true,
                     preset == Some(name),
                     cx.listener(move |s, _, _, cx| {
                         s.edit(|lib| {
@@ -977,20 +1318,31 @@ impl Desk {
                 .into_any_element(),
             );
         }
-        let mut presets_body = home::shelf(presets, if popup { 2 } else { 4 }, 8.);
-        if let Some(custom) = prefs.custom_look {
-            presets_body = presets_body.child(div().pt_2().flex().child(pill_btn(
-                "theater-custom",
-                "Custom",
-                preset.is_none(),
-                cx.listener(move |s, _, _, cx| {
-                    s.edit(|lib| {
-                        lib.lyrics.look = custom;
-                        Ok(())
-                    });
-                    cx.notify();
-                }),
-            )));
+        let mut presets_body = home::shelf(presets, if in_theater || !wide { 2 } else { 4 }, 6.);
+        if let Some(custom) = prefs
+            .custom_look
+            .filter(|custom| custom.preset_name().is_none())
+        {
+            presets_body = presets_body.child(
+                div().flex().child(
+                    home::section_tab(
+                        "theater-custom",
+                        "Custom",
+                        look == custom,
+                        cx.listener(move |s, _, _, cx| {
+                            s.edit(|lib| {
+                                lib.lyrics.look = custom;
+                                Ok(())
+                            });
+                            cx.notify();
+                        }),
+                    )
+                    .tooltip(theater_tooltip(
+                        "Custom",
+                        "Reapply your most recent custom Theatre look.",
+                    )),
+                ),
+            );
         }
 
         let mini = prefs.mini;
@@ -1001,94 +1353,141 @@ impl Desk {
             .flex()
             .flex_col()
             .gap_2()
-            .child(settings_row("Lyrics in the player bar").child(switch_pill(
-                "setting-mini-lyrics",
-                mini,
-                cx.listener(|s, _, _, cx| {
-                    s.edit(|lib| {
-                        lib.lyrics.mini = !lib.lyrics.mini;
-                        Ok(())
-                    });
-                    cx.notify();
-                }),
-            )))
-            .child(settings_row("Reduce motion").child(switch_pill(
-                "setting-lyric-motion",
-                reduced,
-                cx.listener(|s, _, _, cx| {
-                    s.edit(|lib| {
-                        lib.lyrics.reduce_motion = !lib.lyrics.reduce_motion;
-                        Ok(())
-                    });
-                    cx.notify();
-                }),
-            )))
+            .child(
+                settings_row(
+                    "Player bar lyrics",
+                    "Show the current and next lyric above the player bar.",
+                )
+                .child(switch_pill(
+                    "setting-mini-lyrics",
+                    mini,
+                    cx.listener(|s, _, _, cx| {
+                        s.edit(|lib| {
+                            lib.lyrics.mini = !lib.lyrics.mini;
+                            Ok(())
+                        });
+                        cx.notify();
+                    }),
+                )),
+            )
+            .child(
+                settings_row(
+                    "Reduce motion",
+                    "Turn off animated artwork and lyric transitions.",
+                )
+                .child(switch_pill(
+                    "setting-lyric-motion",
+                    reduced,
+                    cx.listener(|s, _, _, cx| {
+                        s.edit(|lib| {
+                            lib.lyrics.reduce_motion = !lib.lyrics.reduce_motion;
+                            Ok(())
+                        });
+                        cx.notify();
+                    }),
+                )),
+            )
             .child(set_number(
                 "Default timing offset",
+                "Shift when synced lyrics appear. Positive values delay the lyrics.",
                 offset,
                 -300_000..=300_000,
                 100,
-                format!("{:+.1} s", f64::from(offset) / 1000.),
+                (" s", 1000),
                 |s, v| {
                     s.edit(|lib| {
                         lib.lyrics.offset_ms = v;
                         Ok(())
                     });
                 },
+                self.theater.number_edit.as_ref(),
                 cx,
             ))
-            .child(
-                div()
-                    .pt_1()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(pill_btn(
-                        "theater-advanced",
-                        if self.theater.advanced {
-                            "Hide advanced appearance"
-                        } else {
-                            "Advanced appearance"
-                        },
-                        self.theater.advanced,
-                        cx.listener(|s, _, _, cx| {
-                            s.theater.advanced = !s.theater.advanced;
-                            cx.notify();
-                        }),
-                    ))
-                    .when(!popup, |el| {
-                        el.child(pill_btn(
-                            "theater-reset-top",
-                            "Restore Balanced",
-                            false,
+            .when(!in_theater, |el| {
+                el.child(
+                    div()
+                        .pt_1()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(pill_btn(
+                            "theater-advanced",
+                            if self.theater.advanced {
+                                "Hide advanced appearance"
+                            } else {
+                                "Advanced appearance"
+                            },
+                            self.theater.advanced,
                             cx.listener(|s, _, _, cx| {
-                                s.edit(|lib| {
-                                    lib.lyrics.look = Look::default();
-                                    Ok(())
-                                });
+                                s.theater.advanced = !s.theater.advanced;
                                 cx.notify();
                             }),
                         ))
-                    }),
-            );
+                        .child(theater_reset_button("theater-reset-top", cx)),
+                )
+            });
+
+        if tab == Some(TheaterSettingsTab::Presets) {
+            return div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(current_look_preview(self.theater.artwork.as_ref(), look))
+                .child(presets_body)
+                .child(theater_settings_section("Playback", general_controls));
+        }
 
         let mut scene_tiles = Vec::new();
-        for (name, mode) in [
-            ("Fluid", Background::Fluid),
-            ("Grid", Background::Grid),
-            ("Mosaic", Background::Mosaic),
-            ("Strips", Background::Strips),
-            ("Orbit", Background::Orbit),
-            ("Aurora", Background::Aurora),
-            ("Prism", Background::Prism),
-            ("Focus", Background::Focus),
-        ] {
+        for (name, help, mode) in [
+            (
+                "Fluid",
+                "Blend large, softly overlapping pieces of the cover.",
+                Background::Fluid,
+            ),
+            (
+                "Grid",
+                "Repeat the artwork in an even grid.",
+                Background::Grid,
+            ),
+            (
+                "Mosaic",
+                "Stagger softly rounded artwork tiles.",
+                Background::Mosaic,
+            ),
+            (
+                "Strips",
+                "Repeat the cover in narrow vertical strips.",
+                Background::Strips,
+            ),
+            (
+                "Orbit",
+                "Arrange rounded pieces of artwork around the center.",
+                Background::Orbit,
+            ),
+            (
+                "Aurora",
+                "Sweep wide, diagonal bands of artwork across the screen.",
+                Background::Aurora,
+            ),
+            (
+                "Prism",
+                "Layer angled regions of color and artwork.",
+                Background::Prism,
+            ),
+            (
+                "Focus",
+                "Use one broad artwork layer behind the lyrics.",
+                Background::Focus,
+            ),
+        ]
+        .into_iter()
+        .filter(|_| tab != Some(TheaterSettingsTab::Lyrics))
+        {
             scene_tiles.push(
                 preview_tile(
                     SharedString::from(format!("theater-background-{name}")),
-                    name,
-                    None,
+                    (name, help),
                     self.theater.artwork.as_ref(),
                     Look {
                         background: mode,
@@ -1096,6 +1495,7 @@ impl Desk {
                         shade: 46,
                         ..look
                     },
+                    false,
                     look.background == mode,
                     cx.listener(move |s, _, _, cx| {
                         s.edit_lyric_look(|look| look.background = mode);
@@ -1109,37 +1509,77 @@ impl Desk {
         fn choices<T: Copy + PartialEq + 'static>(
             title: &'static str,
             current: T,
-            options: &[(&'static str, T)],
+            options: &[(&'static str, &'static str, T)],
             field: fn(&mut Look) -> &mut T,
             cx: &Context<Desk>,
         ) -> Stateful<Div> {
-            settings_row(title)
+            div()
                 .id(SharedString::from(format!("lyric-choice-{title}")))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    theater_help_label(title, "Hover over an option to see what it changes.")
+                        .px_1()
+                        .text_size(text_px(14.))
+                        .line_height(even_px(19.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette().muted)),
+                )
                 .child(
                     div()
                         .flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .children(options.iter().map(|&(label, value)| {
-                            pill_btn(
-                                SharedString::from(format!("lyric-option-{label}")),
-                                label,
-                                current == value,
-                                cx.listener(move |s, _, _, cx| {
+                        .gap(px(2.))
+                        .p(px(2.))
+                        .rounded(px(6.))
+                        .bg(rgb(palette().panel))
+                        .children(options.iter().map(|&(label, help, value)| {
+                            let selected = current == value;
+                            div()
+                                .id(SharedString::from(format!("lyric-option-{title}-{label}")))
+                                .flex_1()
+                                .min_w_0()
+                                .h(even_px(28.))
+                                .px(gpui::px(3.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(rgba(0x00000000))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_size(text_px(14.))
+                                .line_height(even_px(19.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette().muted))
+                                .when(selected, |el| {
+                                    el.bg(rgba(accent_rgba(0x20)))
+                                        .border_color(rgba(accent_rgba(0x43)))
+                                        .text_color(rgb(palette().accent))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                })
+                                .when(!selected, |el| {
+                                    el.hover(|el| {
+                                        el.bg(rgb(palette().hover)).text_color(rgb(palette().text))
+                                    })
+                                })
+                                .tooltip(theater_tooltip(label, help))
+                                .on_click(cx.listener(move |s, _, _, cx| {
                                     s.edit_lyric_look(|look| *field(look) = value);
                                     cx.notify();
-                                }),
-                            )
+                                }))
+                                .child(div().min_w_0().truncate().child(label))
                         })),
                 )
         }
 
         let toggle = |label: &'static str,
+                      help: &'static str,
                       mut look: Look,
                       field: fn(&mut Look) -> &mut bool,
                       cx: &Context<Self>| {
             let enabled = *field(&mut look);
-            settings_row(label)
+            settings_row(label, help)
                 .id(SharedString::from(format!("lyric-toggle-{label}")))
                 .child(switch_pill(
                     SharedString::from(format!("lyric-toggle-switch-{label}")),
@@ -1152,6 +1592,7 @@ impl Desk {
         };
 
         let number = |label: &'static str,
+                      help: &'static str,
                       min: i32,
                       max: i32,
                       unit: &'static str,
@@ -1160,68 +1601,136 @@ impl Desk {
             let value = i32::from(*field(&mut look.clone()));
             set_number(
                 label,
+                help,
                 value,
                 min..=max,
                 1,
-                format!("{value}{unit}"),
+                (unit, 1),
                 move |s, value| {
                     s.edit_lyric_look(|look| *field(look) = value as u16);
                 },
+                self.theater.number_edit.as_ref(),
                 cx,
             )
         };
 
-        let backdrop_section = div()
+        let appearance_choices = home::inset_surface()
             .flex()
             .flex_col()
             .gap_2()
-            .child(home::shelf(scene_tiles, 4, 6.))
+            .p_2()
             .child(choices(
-                "Scene",
+                "Color palette",
                 look.scene,
                 &[
-                    ("Artwork", Scene::Artwork),
-                    ("Designed", Scene::Designed),
-                    ("Vivid", Scene::Vivid),
-                    ("Minimal", Scene::Minimal),
-                    ("High contrast", Scene::Contrast),
+                    (
+                        "Art",
+                        "Use colors from the current album cover.",
+                        Scene::Artwork,
+                    ),
+                    ("Theme", "Use colors from the Sona theme.", Scene::Designed),
+                    (
+                        "Vivid",
+                        "Blend album colors with more of your accent color.",
+                        Scene::Vivid,
+                    ),
+                    (
+                        "Minimal",
+                        "Mute album colors with a darker tint.",
+                        Scene::Minimal,
+                    ),
+                    (
+                        "Contrast",
+                        "Use neutral shades to make the lyrics stand out.",
+                        Scene::Contrast,
+                    ),
                 ],
                 |look| &mut look.scene,
                 cx,
             ))
             .child(choices(
-                "Blur mode",
+                "Blur style",
                 look.blur,
                 &[
-                    ("Gaussian", Blur::Gaussian),
-                    ("Directional", Blur::Directional),
-                    ("Liquid", Blur::Liquid),
-                    ("Bloom", Blur::Bloom),
+                    (
+                        "Soft",
+                        "Gaussian blur softens the cover evenly in every direction.",
+                        Blur::Gaussian,
+                    ),
+                    (
+                        "Streak",
+                        "Directional blur pulls color into diagonal streaks.",
+                        Blur::Directional,
+                    ),
+                    (
+                        "Liquid",
+                        "Warp the softened artwork into flowing curves.",
+                        Blur::Liquid,
+                    ),
+                    (
+                        "Bloom",
+                        "Spread the brighter colors into a soft glow.",
+                        Blur::Bloom,
+                    ),
                 ],
                 |look| &mut look.blur,
                 cx,
             ))
             .child(choices(
-                "Morph motion",
+                "Motion pattern",
                 look.morph,
                 &[
-                    ("Organic drift", Morph::Drift),
-                    ("Liquid warp", Morph::Liquid),
-                    ("Wave bend", Morph::Wave),
-                    ("Ripple field", Morph::Ripple),
+                    (
+                        "Drift",
+                        "Move the artwork in a slow, smooth drift.",
+                        Morph::Drift,
+                    ),
+                    (
+                        "Warp",
+                        "Give the artwork a fluid, uneven movement.",
+                        Morph::Liquid,
+                    ),
+                    (
+                        "Wave",
+                        "Move artwork layers in a repeating wave.",
+                        Morph::Wave,
+                    ),
+                    (
+                        "Ripple",
+                        "Move artwork layers inward and outward in a ripple.",
+                        Morph::Ripple,
+                    ),
                 ],
                 |look| &mut look.morph,
                 cx,
+            ));
+
+        let backdrop_section = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(appearance_choices)
+            .child(theater_settings_section(
+                "Backdrop layout",
+                home::shelf(scene_tiles, 4, 6.),
             ))
-            .child(toggle("Animate artwork", look, |l| &mut l.animated, cx))
             .child(toggle(
-                "React to playing audio",
+                "Animate artwork",
+                "Move the artwork layers during playback.",
+                look,
+                |l| &mut l.animated,
+                cx,
+            ))
+            .child(toggle(
+                "React to audio",
+                "Pulse the size and color of the artwork with the track.",
                 look,
                 |l| &mut l.reactive,
                 cx,
             ))
             .child(toggle(
-                "Respond to pointer",
+                "Follow pointer",
+                "Shift the artwork slightly as you move the pointer across the lyrics.",
                 look,
                 |l| &mut l.interactive,
                 cx,
@@ -1233,6 +1742,7 @@ impl Desk {
             .gap_2()
             .child(number(
                 "Effect intensity",
+                "Control how strongly the backdrop effect is applied.",
                 0,
                 200,
                 "%",
@@ -1241,6 +1751,7 @@ impl Desk {
             ))
             .child(number(
                 "Artwork opacity",
+                "Set how much of the album artwork shows through.",
                 0,
                 100,
                 "%",
@@ -1249,25 +1760,52 @@ impl Desk {
             ))
             .child(number(
                 "Artwork blur",
+                "Set the amount of blur used by the selected blur style.",
                 0,
                 160,
                 "",
                 |l| &mut l.artwork_blur,
                 cx,
             ))
-            .child(number("Morph cycle", 2, 120, " s", |l| &mut l.speed, cx))
-            .child(number("Morph depth", 0, 100, "%", |l| &mut l.depth, cx))
             .child(number(
-                "Audio response strength",
+                "Motion cycle",
+                "Set how long one loop of artwork motion takes.",
+                2,
+                120,
+                " s",
+                |l| &mut l.speed,
+                cx,
+            ))
+            .child(number(
+                "Motion depth",
+                "Set how far the artwork layers move from their starting positions.",
+                0,
+                100,
+                "%",
+                |l| &mut l.depth,
+                cx,
+            ))
+            .child(number(
+                "Audio response",
+                "Set how strongly the artwork pulses when React to audio is on.",
                 0,
                 200,
                 "%",
                 |l| &mut l.reactive_strength,
                 cx,
             ))
-            .child(number("Shade opacity", 0, 100, "%", |l| &mut l.shade, cx))
+            .child(number(
+                "Backdrop shade",
+                "Darken the backdrop so lyrics are easier to read.",
+                0,
+                100,
+                "%",
+                |l| &mut l.shade,
+                cx,
+            ))
             .child(number(
                 "Entrance fade",
+                "Set how long the Theatre view and artwork take to fade in.",
                 0,
                 2000,
                 " ms",
@@ -1279,11 +1817,34 @@ impl Desk {
             .flex()
             .flex_col()
             .gap_2()
-            .child(toggle("Ambient text", look, |l| &mut l.ambient_text, cx))
-            .child(number("Font size", 20, 72, " px", |l| &mut l.font_size, cx))
-            .child(number("Text glow", 0, 200, "%", |l| &mut l.glow, cx))
+            .child(toggle(
+                "Ambient text",
+                "Allow a glow around the active lyric.",
+                look,
+                |l| &mut l.ambient_text,
+                cx,
+            ))
+            .child(number(
+                "Font size",
+                "Set the size of synced lyrics.",
+                20,
+                72,
+                " px",
+                |l| &mut l.font_size,
+                cx,
+            ))
+            .child(number(
+                "Text glow",
+                "Set the strength of the active lyric’s glow.",
+                0,
+                200,
+                "%",
+                |l| &mut l.glow,
+                cx,
+            ))
             .child(number(
                 "Inactive opacity",
+                "Set the brightness of lyrics around the active line.",
                 0,
                 100,
                 "%",
@@ -1292,6 +1853,7 @@ impl Desk {
             ))
             .child(number(
                 "Highlight lead",
+                "Start highlighting the active lyric slightly before its timestamp.",
                 0,
                 1000,
                 " ms",
@@ -1300,6 +1862,7 @@ impl Desk {
             ))
             .child(number(
                 "Highlight duration",
+                "Set how quickly a new active line brightens.",
                 0,
                 800,
                 " ms",
@@ -1308,6 +1871,7 @@ impl Desk {
             ))
             .child(number(
                 "Scroll duration",
+                "Set how long the lyrics take to scroll to the next line.",
                 0,
                 1200,
                 " ms",
@@ -1316,48 +1880,36 @@ impl Desk {
             ))
             .child(number(
                 "Lines above",
+                "Set how many earlier lines are visible around the active lyric.",
                 0,
                 12,
                 "",
                 |l| &mut l.lines_before,
                 cx,
             ))
-            .child(number("Lines below", 0, 12, "", |l| &mut l.lines_after, cx));
+            .child(number(
+                "Lines below",
+                "Set how many upcoming lines are visible around the active lyric.",
+                0,
+                12,
+                "",
+                |l| &mut l.lines_after,
+                cx,
+            ));
 
-        if popup {
-            let panel = div()
+        if tab == Some(TheaterSettingsTab::Artwork) {
+            return div()
                 .flex()
                 .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Theater presets"),
-                )
-                .child(presets_body)
-                .child(general_controls);
-            if !self.theater.advanced {
-                return panel;
-            }
-            return panel
-                .child(settings_title("Artwork"))
-                .child(backdrop_section)
-                .child(levels_section)
-                .child(settings_title("Lyric lines"))
-                .child(lines_section)
-                .child(div().flex().justify_center().py_1().child(pill_btn(
-                    "theater-reset",
-                    "Restore Balanced",
-                    false,
-                    cx.listener(|s, _, _, cx| {
-                        s.edit(|lib| {
-                            lib.lyrics.look = Look::default();
-                            Ok(())
-                        });
-                        cx.notify();
-                    }),
-                )));
+                .gap_4()
+                .child(theater_settings_section(
+                    "Backdrop & motion",
+                    backdrop_section,
+                ))
+                .child(theater_settings_section("Artwork levels", levels_section));
+        }
+        if tab == Some(TheaterSettingsTab::Lyrics) {
+            return theater_settings_section("Lyric lines", lines_section);
         }
 
         let presets_card = super::settings::settings_card(
@@ -1514,7 +2066,9 @@ fn backdrop(
             .when_some(artwork, |el, art| {
                 let source = if soft_layers {
                     &art.soft
-                } else if preview {
+                } else if preview
+                    && (art.blur != look.blur || art.amount != look.artwork_blur.min(160))
+                {
                     &art.preview
                 } else {
                     &art.image
@@ -1536,6 +2090,13 @@ fn backdrop(
             .when(artwork.is_none() && !soft_layers, |el| {
                 el.bg(rgb(colors[slot % 3]))
             })
+            .when(artwork.is_none() && soft_layers && preview, |el| {
+                el.bg(linear_gradient(
+                    135.,
+                    linear_color_stop(alpha_color(colors[slot % 3], 0.72), 0.),
+                    linear_color_stop(alpha_color(colors[(slot + 1) % 3], 0.), 1.),
+                ))
+            })
     };
     let mut layer = div()
         .absolute()
@@ -1556,7 +2117,7 @@ fn backdrop(
             )
         });
     // With no visible tiles, avoid submitting transparent screen-sized sprites.
-    if opacity > 0. && (artwork.is_some() || !soft_layers) {
+    if opacity > 0. && (preview || artwork.is_some() || !soft_layers) {
         layer = match look.background {
             Background::Fluid => layer
                 .child(tile(0, -0.30, -0.52, 1.43, 1.71, 0., 0.98))
@@ -1633,6 +2194,8 @@ fn backdrop(
 impl Desk {
     pub(crate) fn toggle_lyrics_settings(&mut self) {
         self.theater.settings_open = !self.theater.settings_open;
+        self.theater.settings_drag = None;
+        self.theater.number_edit = None;
         self.theater.versions_open = false;
         if self.theater.settings_open {
             self.theater
@@ -1654,78 +2217,97 @@ impl Desk {
         });
     }
 
-    fn lyrics_settings_dropdown(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
-        div()
+    fn theater_settings_panel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let tab = self.theater.settings_tab;
+        let controls = self.lyrics_settings_controls(false, Some(tab), cx);
+        home::surface()
             .id("theater-appearance-panel")
             .absolute()
-            .top(px(53.))
-            .right(px(10.))
-            .w(px(432.))
+            .top(px(54.))
+            .right(px(THEATER_SETTINGS_MARGIN))
+            .bottom(px(THEATER_SETTINGS_MARGIN))
+            .w(px(THEATER_SETTINGS_WIDTH))
             .max_w(relative(0.96))
-            .max_h((window.viewport_size().height - px(188.)).max(px(170.)))
             .occlude()
             .overflow_hidden()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(rgb(palette().outline))
-            .bg(rgb(palette().modal))
-            .shadow_2xl()
+            .shadow_lg()
             .flex()
             .flex_col()
-            .on_mouse_down_out(cx.listener(|s, event: &gpui::MouseDownEvent, _, cx| {
-                if event.position.y >= px(108.) {
-                    s.theater.settings_open = false;
-                    cx.notify();
-                }
-            }))
             .child(
                 div()
-                    .h(px(60.))
                     .px_3()
+                    .py_2()
                     .flex_shrink_0()
-                    .border_b_1()
-                    .border_color(rgba(0xffffff18))
+                    .bg(linear_gradient(
+                        105.,
+                        linear_color_stop(rgb(palette().panel), 0.),
+                        linear_color_stop(rgb(palette().home_glow), 1.),
+                    ))
                     .flex()
                     .items_center()
-                    .gap_3()
+                    .justify_between()
+                    .gap_2()
                     .child(
-                        div()
-                            .size(px(37.))
-                            .rounded(px(10.))
-                            .bg(rgb(palette().active))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(draw_icon(Icon::Lyrics, 22., rgb(palette().accent).into())),
+                        theater_help_label(
+                            "Theatre settings",
+                            "Hover for details. Click a number and press Enter to apply a typed value.",
+                        )
+                            .text_size(text_px(19.))
+                            .line_height(even_px(24.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette().heading)),
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(palette().muted))
-                                    .child("Lyrics theater"),
+                        icon_btn(
+                            "close-appearance-panel",
+                            Icon::Close,
+                            16.,
+                            palette().text,
+                            cx.listener(|s, _, _, cx| {
+                                s.toggle_lyrics_settings();
+                                cx.notify();
+                            }),
+                        )
+                        .size(px(28.)),
+                    ),
+            )
+            .child(
+                home::inset_surface()
+                    .mx_2p5()
+                    .mt_1p5()
+                    .p(px(3.))
+                    .flex()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .children(
+                        [
+                            (TheaterSettingsTab::Presets, "Presets"),
+                            (TheaterSettingsTab::Artwork, "Artwork"),
+                            (TheaterSettingsTab::Lyrics, "Lyrics"),
+                        ]
+                        .into_iter()
+                        .map(|(choice, label)| {
+                            home::section_tab(
+                                ("theater-settings-tab", choice as usize),
+                                label,
+                                tab == choice,
+                                cx.listener(move |s, _, _, cx| {
+                                    if s.theater.settings_tab != choice {
+                                        s.theater.settings_tab = choice;
+                                        s.theater.settings_drag = None;
+                                        s.theater.settings_scroll.set_offset(point(px(0.), px(0.)));
+                                        cx.notify();
+                                    }
+                                }),
                             )
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Appearance"),
-                            ),
-                    )
-                    .child(icon_btn(
-                        "close-appearance-panel",
-                        Icon::Close,
-                        16.,
-                        palette().text,
-                        cx.listener(|s, _, _, cx| {
-                            s.theater.settings_open = false;
-                            cx.notify();
+                            .h(even_px(30.))
+                            .line_height(even_px(19.))
+                            .px_2()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                         }),
-                    )),
+                    ),
             )
             .child(
                 div()
@@ -1734,8 +2316,19 @@ impl Desk {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p_3()
-                    .child(self.lyrics_settings_controls(false, true, cx)),
+                    .p_2p5()
+                    .child(controls),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .justify_end()
+                    .px_3()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(rgb(palette().border))
+                    .child(theater_reset_button("theater-reset", cx)),
             )
     }
 
@@ -2133,6 +2726,7 @@ impl Desk {
             .relative()
             .size_full()
             .pt(gpui::px(44.))
+            .pr(self.theater_settings_inset(window))
             .flex()
             .flex_col();
         let loading = track
@@ -2196,7 +2790,7 @@ impl Desk {
         pane.child(content)
             .child(controls)
             .when(self.theater.settings_open, |el| {
-                el.child(deferred(self.lyrics_settings_dropdown(window, cx)))
+                el.child(deferred(self.theater_settings_panel(cx)))
             })
             .into_any_element()
     }
@@ -2206,15 +2800,9 @@ impl Desk {
         window: &Window,
         synced: bool,
     ) -> (f32, f32, f32, f32) {
-        let fullscreen_theater = window.is_fullscreen() && self.page == Page::Lyrics;
-        let side_w = if fullscreen_theater {
-            0.
-        } else {
-            let scale = window.scale_factor();
-            (self.sidebar_width(window) * UI_SCALE * scale).round() / scale
-        };
         let width = f32::from(window.viewport_size().width);
-        let pane_width = width - side_w;
+        let pane_width =
+            self.theater_pane_width(window) - f32::from(self.theater_settings_inset(window));
         let (size, left, right) = theater_lyric_metrics(
             self.library.data.lyrics.look.font_size,
             width,
@@ -2222,6 +2810,24 @@ impl Desk {
             synced,
         );
         (size, left, right, pane_width)
+    }
+
+    fn theater_pane_width(&self, window: &Window) -> f32 {
+        let side_width = if window.is_fullscreen() && self.page == Page::Lyrics {
+            0.
+        } else {
+            let scale = window.scale_factor();
+            (self.sidebar_width(window) * UI_SCALE * scale).round() / scale
+        };
+        f32::from(window.viewport_size().width) - side_width
+    }
+
+    fn theater_settings_inset(&self, window: &Window) -> Pixels {
+        if self.theater.settings_open && self.theater_pane_width(window) >= f32::from(px(940.)) {
+            px(THEATER_SETTINGS_WIDTH + 2. * THEATER_SETTINGS_MARGIN)
+        } else {
+            px(0.)
+        }
     }
 
     fn theater_lyric_loader(&self, reduced: bool, window: &Window) -> Div {

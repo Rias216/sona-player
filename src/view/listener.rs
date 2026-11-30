@@ -909,11 +909,7 @@ fn section(title: &'static str, subtitle: impl Into<SharedString>) -> Div {
 }
 
 fn profile_inset() -> Div {
-    div()
-        .rounded(px(8.))
-        .border_1()
-        .border_color(rgba(accent_rgba(0x19)))
-        .bg(rgba((palette().panel << 8) | 0xad))
+    home::inset_surface()
 }
 
 fn empty_message(icon: Icon, title: &'static str, detail: impl Into<SharedString>) -> Div {
@@ -3606,38 +3602,17 @@ impl Desk {
                 .into_iter()
                 .map(|choice| {
                     let active = tab == choice;
-                    div()
-                        .id(("profile-tab", choice as usize))
-                        .h(px(32.))
-                        .px(px(if narrow { 7. } else { 15. }))
-                        .rounded(px(7.))
-                        .border_1()
-                        .border_color(transparent_black())
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(text_px(if narrow { 13. } else { 14. }))
-                        .cursor_pointer()
-                        .text_color(rgb(if active {
-                            palette().text
-                        } else {
-                            palette().muted
-                        }))
-                        .when(active, |el| {
-                            el.font_weight(FontWeight::SEMIBOLD)
-                                .border_color(rgba(accent_rgba(0x45)))
-                                .bg(rgba(accent_rgba(0x23)))
-                        })
-                        .when(!active, |el| {
-                            el.hover(|el| {
-                                el.text_color(rgb(palette().text)).bg(rgb(palette().hover))
-                            })
-                        })
-                        .child(choice.label())
-                        .on_click(cx.listener(move |s, _, _, cx| {
+                    home::section_tab(
+                        ("profile-tab", choice as usize),
+                        choice.label(),
+                        active,
+                        cx.listener(move |s, _, _, cx| {
                             s.switch_profile_tab(choice);
                             cx.notify();
-                        }))
+                        }),
+                    )
+                    .px(px(if narrow { 7. } else { 15. }))
+                    .text_size(text_px(if narrow { 13. } else { 14. }))
                 }),
             );
         let period = self.listener_view.period;

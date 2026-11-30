@@ -1,5 +1,5 @@
 use crate::net::NetClient;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -375,6 +375,29 @@ fn parse_track_row(row: &Value) -> Option<(Track, String)> {
         .into(),
         plays,
     ))
+}
+
+fn find_renderer<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+    match value {
+        Value::Object(fields) => fields
+            .get(name)
+            .or_else(|| fields.values().find_map(|child| find_renderer(child, name))),
+        Value::Array(items) => items.iter().find_map(|item| find_renderer(item, name)),
+        _ => None,
+    }
+}
+
+fn playlist_continuation<'a>(page: &'a Value, items: &'a [Value]) -> Option<&'a str> {
+    items
+        .iter()
+        .find_map(|item| {
+            item.pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token")
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            page.pointer("/continuations/0/nextContinuationData/continuation")
+                .and_then(Value::as_str)
+        })
 }
 
 fn walk(v: &Value, seen: &mut HashSet<String>, out: &mut Vec<Track>) {
@@ -976,6 +999,73 @@ impl Catalog {
         let mut tracks = Vec::new();
         walk(&self.song_search_response(query)?, &mut HashSet::new(), &mut tracks);
         Ok(tracks)
+    }
+
+    pub fn fetch_playlist(
+        &self,
+        id: &str,
+        cancelled: &impl Fn() -> bool,
+        progress: &impl Fn(usize),
+    ) -> Result<(String, Vec<Track>, usize)> {
+        let unavailable = "Could not open the YouTube Music playlist. Check that the link is public.";
+        let mut response = self
+            .post_innertube("browse", json!({"browseId": format!("VL{id}")}))
+            .context(unavailable)?;
+        let name = find_renderer(&response["contents"], "musicResponsiveHeaderRenderer")
+            .or_else(|| find_renderer(&response["header"], "musicDetailHeaderRenderer"))
+            .map(|header| runs(&header["title"]))
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| "YouTube Music playlist".into());
+        let mut page =
+            find_renderer(&response["contents"], "musicPlaylistShelfRenderer").context(unavailable)?;
+        let mut tracks = Vec::new();
+        let mut skipped = 0;
+        let mut seen_tokens = HashSet::new();
+
+        loop {
+            ensure!(!cancelled(), "Playlist import cancelled.");
+            let items = page["contents"]
+                .as_array()
+                .or_else(|| page["continuationItems"].as_array())
+                .context("YouTube Music returned an unreadable playlist page.")?;
+            for row in items
+                .iter()
+                .filter_map(|item| item.get("musicResponsiveListItemRenderer"))
+            {
+                if row["musicItemRendererDisplayPolicy"] != "MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT"
+                    && let Some((track, _)) = parse_track_row(row)
+                {
+                    tracks.push(track);
+                } else {
+                    skipped += 1;
+                }
+            }
+            progress(tracks.len() + skipped);
+            let Some(token) = playlist_continuation(page, items).map(str::to_owned) else {
+                break;
+            };
+            ensure!(
+                seen_tokens.insert(token.clone()),
+                "YouTube Music repeated a playlist page."
+            );
+            response = self
+                .post_innertube("browse", json!({"continuation": token}))
+                .context("Could not load the rest of the YouTube Music playlist.")?;
+            page = response
+                .pointer("/continuationContents/musicPlaylistShelfContinuation")
+                .or_else(|| {
+                    response["onResponseReceivedActions"]
+                        .as_array()?
+                        .iter()
+                        .find_map(|action| action.get("appendContinuationItemsAction"))
+                })
+                .context("YouTube Music returned an unreadable playlist page.")?;
+        }
+        ensure!(
+            !tracks.is_empty(),
+            "This YouTube Music playlist has no available songs."
+        );
+        Ok((name, tracks, skipped))
     }
 
     pub fn radio_for(&self, track: &Track) -> Result<Vec<Track>> {

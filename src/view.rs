@@ -1,5 +1,5 @@
 use crate::{
-    Desk, Dialog, Drag, Input, Page, SettingsSection, UI_SCALE, art,
+    Desk, Dialog, Drag, Input, Page, PlaylistEditor, PlaylistImport, SettingsSection, UI_SCALE, art,
     catalog::{ArtistCredit, RelatedArtist, Track},
     library::{SearchHistoryEntry, ShuffleMode},
     player::Message,
@@ -13,7 +13,9 @@ use gpui::{
     point, prelude::*, relative, rgb, rgba, svg,
 };
 use std::{
+    cell::Cell,
     ops::Range,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -163,6 +165,7 @@ enum Icon {
     Heart(bool),
     Plus,
     Check,
+    Help,
     Dots,
     Back,
     Forward,
@@ -221,6 +224,7 @@ fn draw_icon(kind: Icon, sz: f32, color: Hsla) -> impl IntoElement {
         Icon::Heart(true) => "icons/heart-filled.svg",
         Icon::Plus => "icons/plus.svg",
         Icon::Check => "icons/check.svg",
+        Icon::Help => "icons/help.svg",
         Icon::Dots => "icons/dots.svg",
         Icon::Back => "icons/back.svg",
         Icon::Forward => "icons/forward.svg",
@@ -405,11 +409,18 @@ fn input_display(input: &Input, focused: bool, placeholder: &str) -> impl IntoEl
             .min_w_0()
             .overflow_hidden()
             .when(focused, |el| {
-                el.child(div().w(px(1.5)).h(px(16.)).bg(rgb(palette().text)).mr(px(1.)))
+                el.child(
+                    div()
+                        .w(gpui::px(1.))
+                        .h(gpui::px(13.))
+                        .bg(rgb(palette().text))
+                        .mr(gpui::px(1.)),
+                )
             })
             .child(
                 div()
-                    .text_sm()
+                    .text_size(text_px(16.))
+                    .line_height(even_px(20.))
                     .text_color(rgb(palette().muted))
                     .whitespace_nowrap()
                     .child(SharedString::from(placeholder.to_owned())),
@@ -427,7 +438,8 @@ fn input_display(input: &Input, focused: bool, placeholder: &str) -> impl IntoEl
                     .px_1()
                     .rounded(px(3.))
                     .bg(rgb(palette().active))
-                    .text_sm()
+                    .text_size(text_px(16.))
+                    .line_height(even_px(20.))
                     .text_color(rgb(palette().text))
                     .whitespace_nowrap()
                     .child(input.value.clone()),
@@ -444,12 +456,19 @@ fn input_display(input: &Input, focused: bool, placeholder: &str) -> impl IntoEl
         .items_center()
         .min_w_0()
         .overflow_hidden()
-        .text_sm()
+        .text_size(text_px(16.))
+        .line_height(even_px(20.))
         .text_color(rgb(palette().text))
         .whitespace_nowrap()
         .when(!before.is_empty(), |el| el.child(before.to_owned()))
         .when(focused, |el| {
-            el.child(div().w(px(1.5)).h(px(16.)).bg(rgb(palette().text)).flex_shrink_0())
+            el.child(
+                div()
+                    .w(gpui::px(1.))
+                    .h(gpui::px(13.))
+                    .bg(rgb(palette().text))
+                    .flex_shrink_0(),
+            )
         })
         .when(!after.is_empty(), |el| el.child(after.to_owned()))
 }
@@ -545,9 +564,10 @@ pub(super) fn switch_pill(
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .w(px(40.))
-        .h(px(22.))
-        .p(px(2.))
+        .w(even_px(40.))
+        .h(even_px(22.))
+        .p(gpui::px(1.))
+        .flex_shrink_0()
         .rounded_full()
         .border_1()
         .border_color(if on {
@@ -570,7 +590,7 @@ pub(super) fn switch_pill(
         })
         .child(
             div()
-                .size(px(16.))
+                .size(even_px(16.))
                 .rounded_full()
                 .bg(rgb(if on { palette().on_accent } else { palette().muted }))
                 .shadow_xs(),
@@ -1185,27 +1205,69 @@ impl Desk {
             ));
         }
 
-        let notifications_btn = || {
-            div()
-                .id("notifications")
-                .size(px(34.))
-                .rounded(px(9.))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .occlude()
-                .hover(|s| s.bg(rgb(palette().hover)))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(draw_icon(Icon::Bell, 18., rgb(palette().muted).into()))
-                .on_click(cx.listener(move |s, _, _, cx| {
+        let notifications_open = matches!(self.dialog, Some(Dialog::Notifications));
+        let notifications_button = div()
+            .id("notifications")
+            .relative()
+            .size(px(34.))
+            .rounded(px(9.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .occlude()
+            .when(notifications_open, |el| el.bg(rgb(palette().active)))
+            .hover(|s| s.bg(rgb(palette().hover)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(draw_icon(
+                Icon::Bell,
+                18.,
+                rgb(if notifications_open { palette().text } else { palette().muted }).into(),
+            ))
+            .when(self.notifications_unread, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(7.))
+                        .right(px(7.))
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(rgb(palette().accent)),
+                )
+            })
+            .on_click(cx.listener(|s, _, window, cx| {
+                if matches!(s.dialog, Some(Dialog::Notifications)) {
+                    s.dialog = None;
+                } else {
                     s.close_search();
+                    s.focus.focus(window);
                     s.notifications_unread = false;
                     s.dialog = Some(Dialog::Notifications);
-                    cx.notify();
-                }))
-        };
+                }
+                cx.notify();
+            }));
+        let notifications_control = div()
+            .relative()
+            .flex_shrink_0()
+            .child(notifications_button)
+            .when(notifications_open, |el| {
+                let bell_bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
+                let measured_bounds = bell_bounds.clone();
+                el.on_children_prepainted(move |bounds, _, _| {
+                    measured_bounds.set(bounds.first().copied());
+                })
+                .child(deferred(
+                    self.render_notifications_dropdown(window, cx)
+                        .on_mouse_down_out(cx.listener(move |s, e: &gpui::MouseDownEvent, _, cx| {
+                            if matches!(s.dialog, Some(Dialog::Notifications))
+                                && !bell_bounds.get().is_some_and(|bounds| bounds.contains(&e.position))
+                            {
+                                s.dialog = None;
+                                cx.notify();
+                            }
+                        })),
+                ))
+            });
 
         let window_button = |id, kind, area| {
             div()
@@ -1257,21 +1319,7 @@ impl Desk {
                     .items_center()
                     .gap(px(2.))
                     .child(div().flex_1().min_w(px(8.)).h_full())
-                    .child(
-                        notifications_btn()
-                            .relative()
-                            .when(self.notifications_unread, |el| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .top(px(7.))
-                                        .right(px(7.))
-                                        .size(px(6.))
-                                        .rounded_full()
-                                        .bg(rgb(palette().accent)),
-                                )
-                            }),
-                    )
+                    .child(notifications_control)
                     .child(
                         icon_btn(
                             "settings",
@@ -1549,8 +1597,9 @@ impl Desk {
                     Icon::Edit,
                     18.,
                     palette().muted,
-                    cx.listener(move |s, _, _, cx| {
-                        s.name_dialog(Some(id), None);
+                    cx.listener(move |s, event: &ClickEvent, window, cx| {
+                        s.focus.focus(window);
+                        s.open_playlist_editor(PlaylistEditor::Rename(id), event.position());
                         cx.notify();
                     }),
                 ))
@@ -1822,8 +1871,8 @@ impl Desk {
                         Icon::Plus,
                         15.,
                         palette().muted,
-                        cx.listener(move |s, _, _, cx| {
-                            s.dialog = Some(Dialog::AddTo(t_add.clone()));
+                        cx.listener(move |s, event: &ClickEvent, _, cx| {
+                            s.dialog = Some(Dialog::AddTo(t_add.clone(), event.position()));
                             cx.notify();
                         }),
                     ))
@@ -3364,8 +3413,8 @@ impl Desk {
                                 30.,
                                 palette().muted,
                                 false,
-                                cx.listener(move |s, _, _, cx| {
-                                    s.dialog = Some(Dialog::AddTo(t_add.clone()));
+                                cx.listener(move |s, event: &ClickEvent, _, cx| {
+                                    s.dialog = Some(Dialog::AddTo(t_add.clone(), event.position()));
                                     cx.notify();
                                 }),
                             )
@@ -3909,6 +3958,436 @@ impl Desk {
             .into_any_element()
     }
 
+    fn render_notifications_dropdown(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id("notifications-dropdown")
+            .absolute()
+            .top(px(42.))
+            .right_0()
+            .w(px(355.))
+            .p_4()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgb(palette().border))
+            .bg(rgb(palette().modal))
+            .shadow_2xl()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Notifications"),
+                    )
+                    .child(icon_btn(
+                        "close-notifications",
+                        Icon::Close,
+                        17.,
+                        palette().text,
+                        cx.listener(|s, _, _, cx| {
+                            s.dialog = None;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .when(self.notifications.is_empty(), |el| {
+                el.child(
+                    div()
+                        .pb_2()
+                        .text_sm()
+                        .text_color(rgb(palette().muted))
+                        .child("No new notifications"),
+                )
+            })
+            .when(!self.notifications.is_empty(), |el| {
+                el.child(
+                    div()
+                        .id("notification-list")
+                        .max_h(px(300.).min(window.viewport_size().height - px(138.)))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .children(self.notifications.iter().map(|message| {
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .bg(rgb(palette().elevated))
+                                .text_sm()
+                                .child(message.clone())
+                        })),
+                )
+            })
+    }
+
+    fn render_playlist_editor(
+        &self,
+        editor: &PlaylistEditor,
+        position: gpui::Point<Pixels>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let row = || div().flex().items_center().gap_2();
+        let input = |placeholder| {
+            home::inset_surface()
+                .flex_1()
+                .min_w_0()
+                .px_3()
+                .py_2()
+                .cursor_text()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, _, window, _| {
+                        s.focus.focus(window);
+                    }),
+                )
+                .child(input_display(&self.playlist_input, true, placeholder))
+        };
+        let heading = |title: &'static str| {
+            div()
+                .text_base()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette().heading))
+                .child(title)
+        };
+        let summary = |name: String, detail: String| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette().text))
+                        .truncate()
+                        .child(name),
+                )
+                .child(div().text_xs().child(detail))
+        };
+        let (title, body) = match editor {
+            PlaylistEditor::New(track) => {
+                let form = row().child(input("Playlist name")).child(pill_btn(
+                    "playlist-create",
+                    "Create",
+                    true,
+                    cx.listener(|s, _, _, cx| {
+                        s.commit_playlist_name();
+                        cx.notify();
+                    }),
+                ));
+                (
+                    "New playlist",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .when_some(track.as_ref(), |el, track| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .truncate()
+                                    .child(format!("Includes {}", track.title)),
+                            )
+                        })
+                        .child(form),
+                )
+            }
+            PlaylistEditor::Rename(_) => (
+                "Rename playlist",
+                row().child(input("Playlist name")).child(pill_btn(
+                    "playlist-save-name",
+                    "Save",
+                    true,
+                    cx.listener(|s, _, _, cx| {
+                        s.commit_playlist_name();
+                        cx.notify();
+                    }),
+                )),
+            ),
+            PlaylistEditor::Import(PlaylistImport::Link) => (
+                "Import playlist",
+                row()
+                    .child(input("Spotify or YouTube Music playlist link"))
+                    .child(pill_btn(
+                        "playlist-paste",
+                        "Paste",
+                        false,
+                        cx.listener(|s, _, window, cx| {
+                            s.focus.focus(window);
+                            s.paste_playlist_link(cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(pill_btn(
+                        "playlist-start-import",
+                        "Import",
+                        true,
+                        cx.listener(|s, _, _, cx| {
+                            s.start_playlist_import(cx);
+                            cx.notify();
+                        }),
+                    )),
+            ),
+            PlaylistEditor::Import(PlaylistImport::Loading {
+                source,
+                progress,
+                started,
+                ..
+            }) => {
+                use crate::playlist_import::Progress;
+                let (status, count, fraction) = match *progress {
+                    Progress::Fetching(entries) => (
+                        format!("Loading from {source}…"),
+                        (entries > 0).then(|| format!("{entries} entries loaded")),
+                        None,
+                    ),
+                    Progress::Matching {
+                        checked,
+                        matched,
+                        total,
+                    } => (
+                        "Matching tracks in Sona…".into(),
+                        Some(format!("{checked}/{total} checked · {matched} matched")),
+                        Some(checked as f32 / total.max(1) as f32),
+                    ),
+                };
+                let (left, width) = if let Some(fraction) = fraction {
+                    (0., fraction.clamp(0., 1.))
+                } else if self.library.data.lyrics.reduce_motion {
+                    (0.38, 0.24)
+                } else {
+                    window.request_animation_frame();
+                    let phase = started.elapsed().as_secs_f32() * std::f32::consts::TAU / 1.6;
+                    (0.38 * (1. - phase.cos()), 0.24)
+                };
+                (
+                    "Import playlist",
+                    row()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    row()
+                                        .justify_between()
+                                        .child(div().truncate().child(status))
+                                        .children(count.map(|count| {
+                                            div().text_xs().whitespace_nowrap().child(count)
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .relative()
+                                        .h(px(5.))
+                                        .rounded_full()
+                                        .overflow_hidden()
+                                        .bg(rgb(palette().active))
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .left(relative(left))
+                                                .top_0()
+                                                .h_full()
+                                                .w(relative(width))
+                                                .rounded_full()
+                                                .bg(rgb(palette().accent)),
+                                        ),
+                                ),
+                        )
+                        .child(pill_btn(
+                            "playlist-cancel-import",
+                            "Cancel",
+                            false,
+                            cx.listener(|s, _, _, cx| {
+                                s.close_playlist_editor();
+                                cx.notify();
+                            }),
+                        )),
+                )
+            }
+            PlaylistEditor::Import(PlaylistImport::Review(playlist)) => {
+                let mut detail = format!("{} ready to import", song_count(playlist.tracks.len()));
+                if playlist.skipped > 0 {
+                    detail.push_str(&format!(" · {} skipped", playlist.skipped));
+                }
+                (
+                    "Review import",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            row()
+                                .child(summary(playlist.name.clone(), detail))
+                                .child(pill_btn(
+                                    "playlist-save-import",
+                                    "Save playlist",
+                                    true,
+                                    cx.listener(|s, _, _, cx| {
+                                        s.commit_playlist_import();
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .when(playlist.spotify_preview_limit_reached, |el| {
+                            el.child(
+                                div().text_xs().child(
+                                    "Spotify’s public preview covers the first 100 entries.",
+                                ),
+                            )
+                        }),
+                )
+            }
+            PlaylistEditor::Saved(id) => {
+                let id = *id;
+                let playlist = self.library.data.playlists.iter().find(|p| p.id == id)?;
+                (
+                    "Saved to Playlists",
+                    row()
+                        .child(
+                            div()
+                                .size(px(28.))
+                                .flex_shrink_0()
+                                .rounded(px(7.))
+                                .bg(rgba(accent_rgba(0x20)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(draw_icon(Icon::Check, 15., rgb(palette().accent).into())),
+                        )
+                        .child(summary(
+                            playlist.name.clone(),
+                            song_count(playlist.tracks.len()),
+                        ))
+                        .child(pill_btn(
+                            "playlist-open-saved",
+                            "Open playlist",
+                            false,
+                            cx.listener(move |s, _, _, cx| {
+                                s.navigate(Page::Playlist(id));
+                                cx.notify();
+                            }),
+                        )),
+                )
+            }
+        };
+        let modes = if matches!(
+            editor,
+            PlaylistEditor::New(None) | PlaylistEditor::Import(PlaylistImport::Link)
+        ) {
+            home::inset_surface()
+                .flex()
+                .gap(px(3.))
+                .p(px(3.))
+                .child(home::section_tab(
+                    "playlist-mode-new",
+                    "New playlist",
+                    matches!(editor, PlaylistEditor::New(_)),
+                    cx.listener(move |s, _, _, cx| {
+                        if !matches!(
+                            s.dialog,
+                            Some(Dialog::PlaylistEditor(PlaylistEditor::New(_), _))
+                        ) {
+                            s.open_playlist_editor(PlaylistEditor::New(None), position);
+                            cx.notify();
+                        }
+                    }),
+                ))
+                .child(home::section_tab(
+                    "playlist-mode-import",
+                    "Import",
+                    matches!(editor, PlaylistEditor::Import(_)),
+                    cx.listener(move |s, _, _, cx| {
+                        if !matches!(
+                            s.dialog,
+                            Some(Dialog::PlaylistEditor(PlaylistEditor::Import(_), _))
+                        ) {
+                            s.open_playlist_editor(
+                                PlaylistEditor::Import(PlaylistImport::Link),
+                                position,
+                            );
+                            cx.notify();
+                        }
+                    }),
+                ))
+        } else {
+            heading(title)
+        };
+        let close_on_outside = !matches!(
+            editor,
+            PlaylistEditor::Import(PlaylistImport::Loading { .. } | PlaylistImport::Review(_))
+        );
+        let card = home::surface()
+            .id("playlist-popover")
+            .w(px(490.))
+            .max_w(window.viewport_size().width - px(24.))
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .shadow_2xl()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(close_on_outside, |el| {
+                el.on_mouse_down_out(cx.listener(|s, _, _, cx| {
+                    s.close_playlist_editor();
+                    cx.notify();
+                }))
+            })
+            .child(row().justify_between().child(modes).child(icon_btn(
+                "close-playlist-editor",
+                Icon::Close,
+                15.,
+                palette().muted,
+                cx.listener(|s, _, _, cx| {
+                    s.close_playlist_editor();
+                    cx.notify();
+                }),
+            )))
+            .child(body.text_sm().text_color(rgb(palette().muted)))
+            .when(!self.feedback.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xff7a7a))
+                        .child(self.feedback.clone()),
+                )
+            });
+        let below = position.y + px(190.) < window.viewport_size().height;
+        Some(
+            deferred(
+                anchored()
+                    .anchor(if below {
+                        gpui::Corner::TopLeft
+                    } else {
+                        gpui::Corner::BottomLeft
+                    })
+                    .position(position + point(px(8.), if below { px(12.) } else { -px(12.) }))
+                    .snap_to_window_with_margin(gpui::Edges::all(px(10.)))
+                    .child(card),
+            )
+            .into_any_element(),
+        )
+    }
+
     fn render_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         profile_scope!("render_dialog");
         let dialog = self.dialog.clone()?;
@@ -3950,6 +4429,7 @@ impl Desk {
         let menu_position = match &dialog {
             Dialog::Track(_, _, position)
             | Dialog::Sidebar(_, position)
+            | Dialog::AddTo(_, position)
             | Dialog::ProfileAvatar(position)
             | Dialog::ProfileBanner(position) => Some(*position),
             _ => None,
@@ -4072,7 +4552,7 @@ impl Desk {
                     .into_any_element()
             }
             Dialog::ProfileBannerCrop(crop) => self.render_banner_crop(crop, window, cx),
-            Dialog::Track(t, i, _) => {
+            Dialog::Track(t, i, position) => {
                 let cover = dialog_cover;
                 let liked = self.is_liked(&t.id);
                 let removable = matches!(self.page, Page::Playlist(_) | Page::Queue)
@@ -4184,7 +4664,7 @@ impl Desk {
                         Icon::Library,
                         palette().text,
                         Box::new(move |s, _| {
-                            s.dialog = Some(Dialog::AddTo(t5.clone()));
+                            s.dialog = Some(Dialog::AddTo(t5.clone(), position));
                         }),
                     ))
                     .when_some(release, |list, release| {
@@ -4264,7 +4744,7 @@ impl Desk {
                 }
                 list.into_any_element()
             }
-            Dialog::Sidebar(item, _) => {
+            Dialog::Sidebar(item, position) => {
                 let page = item.page();
                 let title = self.page_title(page);
                 let hidden = self.library.data.sidebar.hidden_items.contains(&item);
@@ -4350,7 +4830,7 @@ impl Desk {
                             Icon::Edit,
                             palette().text,
                             Box::new(move |s, _| {
-                                s.name_dialog(Some(id), None);
+                                s.open_playlist_editor(PlaylistEditor::Rename(id), position);
                             }),
                         ))
                         .child(menu_item(
@@ -4404,17 +4884,14 @@ impl Desk {
                 ))
                 .into_any_element()
             }
-            Dialog::AddTo(t) => {
+            Dialog::AddTo(t, position) => {
                 let t_new = t.clone();
-                let mut modal = div()
-                    .w(px(340.))
-                    .max_h(px(440.))
-                    .bg(rgb(palette().modal))
-                    .rounded(px(6.))
-                    .p_4()
-                    .shadow_2xl()
-                    .border_1()
-                    .border_color(rgba(0xffffff1a))
+                let mut menu = home::surface()
+                    .w(px(300.))
+                    .max_h((window.viewport_size().height - px(36.)).min(px(380.)))
+                    .p_2()
+                    .shadow_lg()
+                    .occlude()
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -4422,6 +4899,7 @@ impl Desk {
                     .child(
                         div()
                             .flex()
+                            .px_2()
                             .items_center()
                             .justify_between()
                             .child(
@@ -4446,7 +4924,9 @@ impl Desk {
                         "New playlist".into(),
                         Icon::Plus,
                         palette().accent,
-                        Box::new(move |s, _| s.name_dialog(None, Some(t_new.clone()))),
+                        Box::new(move |s, _| {
+                            s.open_playlist_editor(PlaylistEditor::New(Some(t_new.clone())), position);
+                        }),
                     ));
                 let playlists: Vec<_> = self
                     .library
@@ -4475,7 +4955,7 @@ impl Desk {
                             .items_center()
                             .justify_between()
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgba(0xffffff14)))
+                            .hover(|s| s.bg(rgb(palette().hover)))
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 s.add_to(id, t_add.clone());
                                 cx.notify();
@@ -4486,74 +4966,8 @@ impl Desk {
                             }),
                     );
                 }
-                modal = modal.child(rows);
-                modal.into_any_element()
-            }
-            Dialog::Name { rename, .. } => {
-                div()
-                    .w(px(360.))
-                    .bg(rgb(palette().modal))
-                    .rounded(px(6.))
-                    .p_5()
-                    .shadow_2xl()
-                    .border_1()
-                    .border_color(rgba(0xffffff1a))
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(div().text_lg().font_weight(FontWeight::BOLD).child(
-                        if rename.is_some() {
-                            "Rename playlist"
-                        } else {
-                            "Create playlist"
-                        },
-                    ))
-                    .child(
-                        div()
-                            .px_3()
-                            .py_2()
-                            .rounded(px(4.))
-                            .bg(rgb(palette().elevated))
-                            .border_1()
-                            .border_color(rgba(0xffffff26))
-                            .child(input_display(&self.name_input, true, "My Playlist")),
-                    )
-                    .when(!self.feedback.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(0xff7a7a))
-                                .child(self.feedback.clone()),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap_2()
-                            .child(pill_btn(
-                                "name-cancel",
-                                "Cancel",
-                                false,
-                                cx.listener(|s, _, _, cx| {
-                                    s.dialog = None;
-                                    s.feedback.clear();
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(pill_btn(
-                                "name-save",
-                                if rename.is_some() { "Save" } else { "Create" },
-                                true,
-                                cx.listener(|s, _, _, cx| {
-                                    s.commit_name();
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    .into_any_element()
+                menu = menu.child(rows);
+                menu.into_any_element()
             }
             Dialog::Delete(id) => {
                 let name = self.page_title(Page::Playlist(id));
@@ -4616,71 +5030,10 @@ impl Desk {
                     )
                     .into_any_element()
             }
-            Dialog::Notifications => div()
-                .id("desk-menu")
-                .w(px(355.))
-                .p_4()
-                .rounded(px(12.))
-                .border_1()
-                .border_color(rgb(palette().border))
-                .bg(rgb(palette().modal))
-                .shadow_2xl()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xl()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Notifications"),
-                        )
-                        .child(icon_btn(
-                            "close-desk-menu",
-                            Icon::Close,
-                            17.,
-                            palette().text,
-                            cx.listener(|s, _, _, cx| {
-                                s.dialog = None;
-                                cx.notify();
-                            }),
-                        )),
-                )
-                .when(self.notifications.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .pb_2()
-                            .text_sm()
-                            .text_color(rgb(palette().muted))
-                            .child("No new notifications"),
-                    )
-                })
-                .when(!self.notifications.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .id("notification-list")
-                            .max_h(px(300.))
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .children(self.notifications.iter().map(|message| {
-                                div()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .bg(rgb(palette().elevated))
-                                    .text_sm()
-                                    .child(message.clone())
-                            })),
-                    )
-                })
-                .into_any_element(),
+            Dialog::PlaylistEditor(editor, position) => {
+                return self.render_playlist_editor(&editor, position, window, cx);
+            }
+            Dialog::Notifications => return None,
         };
 
         if let Some(position) = menu_position {

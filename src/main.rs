@@ -26,6 +26,7 @@ mod mixes;
 mod mp4;
 mod net;
 mod player;
+mod playlist_import;
 mod stream;
 mod view;
 
@@ -45,7 +46,8 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::BufRead,
     path::{Path, PathBuf},
-    sync::mpsc::Sender,
+    rc::Rc,
+    sync::{Arc, mpsc::Sender},
     thread,
     time::{Duration, Instant},
 };
@@ -154,13 +156,30 @@ enum Dialog {
     ProfileAvatar(Point<Pixels>),
     ProfileBanner(Point<Pixels>),
     ProfileBannerCrop(view::BannerCrop),
-    AddTo(Track),
-    Name {
-        rename: Option<u64>,
-        add: Option<Track>,
-    },
+    AddTo(Track, Point<Pixels>),
+    PlaylistEditor(PlaylistEditor, Point<Pixels>),
     Delete(u64),
     Notifications,
+}
+
+#[derive(Clone)]
+enum PlaylistEditor {
+    New(Option<Track>),
+    Rename(u64),
+    Import(PlaylistImport),
+    Saved(u64),
+}
+
+#[derive(Clone)]
+enum PlaylistImport {
+    Link,
+    Loading {
+        request: Arc<()>,
+        source: &'static str,
+        progress: playlist_import::Progress,
+        started: Instant,
+    },
+    Review(Rc<playlist_import::ImportedPlaylist>),
 }
 
 #[derive(Default)]
@@ -253,7 +272,7 @@ struct Desk {
     history: Vec<Page>,
     forward: Vec<Page>,
     search_input: Input,
-    name_input: Input,
+    playlist_input: Input,
     listener_name: Option<Input>,
     listener_view: view::ListenerView,
     theme_edit: Option<view::ThemePicker>,
@@ -486,6 +505,8 @@ impl Desk {
     fn open_search(&mut self, window: &mut Window) {
         self.focus.focus(window);
         self.dialog = None;
+        self.theater.number_edit = None;
+        self.feedback.clear();
         if !self.editing_search {
             self.editing_search = true;
             self.search_motion = (!self.library.data.lyrics.reduce_motion)
@@ -534,6 +555,8 @@ impl Desk {
     fn enter_page_dir(&mut self, page: Page, direction: i8) {
         self.theme_edit = None;
         self.listener_name = None;
+        self.theater.settings_drag = None;
+        self.theater.number_edit = None;
         if page != Page::Profile {
             self.listener_view.reset_genre_preview();
         }
@@ -1513,34 +1536,188 @@ impl Desk {
             Ok(())
         });
     }
-    fn name_dialog(&mut self, rename: Option<u64>, add: Option<Track>) {
-        let name = rename
-            .and_then(|id| self.library.data.playlists.iter().find(|p| p.id == id))
-            .map(|p| p.name.clone())
-            .unwrap_or_default();
-        self.name_input.set(name, true);
-        self.feedback.clear();
-        self.dialog = Some(Dialog::Name { rename, add });
+    fn close_playlist_editor(&mut self) {
+        if matches!(self.dialog, Some(Dialog::PlaylistEditor(..))) {
+            self.dialog = None;
+            self.feedback.clear();
+        }
     }
-    fn commit_name(&mut self) {
-        let Some(Dialog::Name { rename, add }) = self.dialog.clone() else {
+    fn open_playlist_editor(&mut self, editor: PlaylistEditor, position: Point<Pixels>) {
+        let value = if let PlaylistEditor::Rename(id) = editor {
+            self.library
+                .data
+                .playlists
+                .iter()
+                .find(|playlist| playlist.id == id)
+                .map(|playlist| playlist.name.clone())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        self.close_search();
+        self.listener_name = None;
+        self.theme_edit = None;
+        self.theater.number_edit = None;
+        self.theater.offset_input = None;
+        self.feedback.clear();
+        self.playlist_input.set(value, true);
+        self.dialog = Some(Dialog::PlaylistEditor(editor, position));
+    }
+    fn commit_playlist_name(&mut self) {
+        let Some(Dialog::PlaylistEditor(editor, position)) = self.dialog.clone() else {
             return;
         };
-        let name = self.name_input.value.trim().to_owned();
+        let name = self.playlist_input.value.trim().to_owned();
         if name.is_empty() {
             self.feedback = "Enter a playlist name".into();
             return;
         }
-        let id = self.edit(move |lib| {
-            if let Some(id) = rename {
-                lib.playlist_mut(id)?.name = name;
-                Ok(id)
-            } else {
-                lib.create(name, add)
+        match editor {
+            PlaylistEditor::Rename(id) => {
+                if self
+                    .edit(move |lib| {
+                        lib.playlist_mut(id)?.name = name;
+                        Ok(())
+                    })
+                    .is_some()
+                {
+                    self.close_playlist_editor();
+                }
             }
+            PlaylistEditor::New(add) => {
+                if let Some(id) = self.edit(move |lib| lib.create(name, add)) {
+                    self.dialog = Some(Dialog::PlaylistEditor(PlaylistEditor::Saved(id), position));
+                }
+            }
+            _ => {}
+        }
+    }
+    fn paste_playlist_link(&mut self, cx: &App) {
+        if let Some(link) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let link = link.trim().chars().filter(|c| !c.is_control()).take(2048);
+            self.playlist_input.set(link.collect(), false);
+            self.feedback.clear();
+        } else {
+            self.feedback = "Copy a playlist link first.".into();
+        }
+    }
+    fn start_playlist_import(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::PlaylistEditor(PlaylistEditor::Import(PlaylistImport::Link), position)) =
+            self.dialog
+        else {
+            return;
+        };
+        let link = match playlist_import::PlaylistLink::parse(&self.playlist_input.value) {
+            Ok(link) => link,
+            Err(error) => {
+                self.feedback = error.to_string();
+                return;
+            }
+        };
+        let active = Arc::new(());
+        let request = Arc::downgrade(&active);
+        self.dialog = Some(Dialog::PlaylistEditor(
+            PlaylistEditor::Import(PlaylistImport::Loading {
+                request: active,
+                source: link.service_name(),
+                progress: playlist_import::Progress::Fetching(0),
+                started: Instant::now(),
+            }),
+            position,
+        ));
+        self.feedback.clear();
+        enum Update {
+            Progress(playlist_import::Progress),
+            Finished(Result<playlist_import::ImportedPlaylist>),
+        }
+        let (tx, rx) = async_channel::unbounded();
+        let catalog = self.catalog.clone();
+        let worker_request = request.clone();
+        thread::spawn(move || {
+            let result = playlist_import::fetch(
+                &catalog,
+                link,
+                || worker_request.strong_count() == 0,
+                |progress| {
+                    let _ = tx.try_send(Update::Progress(progress));
+                },
+            );
+            let _ = tx.try_send(Update::Finished(result));
         });
-        if let Some(id) = id {
-            self.navigate(Page::Playlist(id));
+        cx.spawn(async move |desk, cx| {
+            loop {
+                let update = rx.recv().await.unwrap_or_else(|_| {
+                    Update::Finished(Err(anyhow::anyhow!(
+                        "Playlist import stopped unexpectedly."
+                    )))
+                });
+                let listening = desk
+                    .update(cx, |s, cx| {
+                        let Some(Dialog::PlaylistEditor(
+                            PlaylistEditor::Import(PlaylistImport::Loading {
+                                request: active,
+                                progress,
+                                ..
+                            }),
+                            position,
+                        )) = &mut s.dialog
+                        else {
+                            return false;
+                        };
+                        if !request.ptr_eq(&Arc::downgrade(active)) {
+                            return false;
+                        }
+                        cx.notify();
+                        let position = *position;
+                        match update {
+                            Update::Progress(next) => {
+                                *progress = next;
+                                true
+                            }
+                            Update::Finished(Ok(playlist)) => {
+                                let complete = playlist.skipped == 0
+                                    && !playlist.spotify_preview_limit_reached;
+                                s.dialog = Some(Dialog::PlaylistEditor(
+                                    PlaylistEditor::Import(PlaylistImport::Review(Rc::new(
+                                        playlist,
+                                    ))),
+                                    position,
+                                ));
+                                if complete {
+                                    s.commit_playlist_import();
+                                }
+                                false
+                            }
+                            Update::Finished(Err(error)) => {
+                                s.feedback = error.to_string();
+                                s.dialog = Some(Dialog::PlaylistEditor(
+                                    PlaylistEditor::Import(PlaylistImport::Link),
+                                    position,
+                                ));
+                                false
+                            }
+                        }
+                    })
+                    .unwrap_or(false);
+                if !listening {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+    fn commit_playlist_import(&mut self) {
+        let Some(Dialog::PlaylistEditor(
+            PlaylistEditor::Import(PlaylistImport::Review(playlist)),
+            position,
+        )) = self.dialog.clone()
+        else {
+            return;
+        };
+        if let Some(id) =
+            self.edit(move |lib| lib.create(playlist.name.clone(), playlist.tracks.clone()))
+        {
+            self.dialog = Some(Dialog::PlaylistEditor(PlaylistEditor::Saved(id), position));
         }
     }
     fn add_to(&mut self, id: u64, t: Track) {
@@ -1560,9 +1737,20 @@ impl Desk {
     fn remove_row(&mut self, i: usize) {
         match self.page {
             Page::Playlist(id) => {
-                if let Some(t) = self.track_at(self.page, i).cloned() {
+                let tracks = self.list(self.page);
+                if let Some(track) = tracks.get(i) {
+                    let track_id = track.id.clone();
+                    let occurrence = tracks[..i].iter().filter(|t| t.id == track_id).count();
                     self.edit(|lib| {
-                        lib.playlist_mut(id)?.tracks.retain(|x| x.id != t.id);
+                        let tracks = &mut lib.playlist_mut(id)?.tracks;
+                        if let Some((index, _)) = tracks
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, t)| t.id == track_id)
+                            .nth(occurrence)
+                        {
+                            tracks.remove(index);
+                        }
                         Ok(())
                     });
                 }
@@ -1783,6 +1971,18 @@ impl Desk {
             cx.notify();
             return;
         }
+        if let Some(edit) = &mut self.theater.number_edit {
+            match k.key.as_str() {
+                "escape" => self.theater.number_edit = None,
+                "enter" => self.commit_theater_number(),
+                _ => {
+                    edit.input.key(k, cx);
+                    edit.invalid = false;
+                }
+            }
+            cx.notify();
+            return;
+        }
         if self.page == Page::Lyrics && self.theater.offset_input.is_some() {
             match k.key.as_str() {
                 "escape" => self.theater.offset_input = None,
@@ -1818,11 +2018,28 @@ impl Desk {
             }
         } else if k.key == "f11" {
             window.toggle_fullscreen();
-        } else if matches!(self.dialog, Some(Dialog::Name { .. })) {
-            if k.key == "enter" {
-                self.commit_name();
-            } else {
-                self.name_input.key(k, cx);
+        } else if let Some(Dialog::PlaylistEditor(editor, _)) = &self.dialog {
+            match (editor, k.key.as_str()) {
+                (PlaylistEditor::Import(PlaylistImport::Link), "enter") => {
+                    self.start_playlist_import(cx);
+                }
+                (PlaylistEditor::Import(PlaylistImport::Review(_)), "enter") => {
+                    self.commit_playlist_import();
+                }
+                (PlaylistEditor::New(_) | PlaylistEditor::Rename(_), "enter") => {
+                    self.commit_playlist_name();
+                }
+                (PlaylistEditor::Saved(id), "enter") => self.navigate(Page::Playlist(*id)),
+                (
+                    PlaylistEditor::New(_)
+                    | PlaylistEditor::Rename(_)
+                    | PlaylistEditor::Import(PlaylistImport::Link),
+                    _,
+                ) => {
+                    self.playlist_input.key(k, cx);
+                    self.feedback.clear();
+                }
+                _ => return,
             }
         } else if self.dialog.is_some() {
             return;
@@ -1832,7 +2049,8 @@ impl Desk {
             self.open_search(window);
             self.search_input.selected = true;
         } else if k.modifiers.control && k.key == "n" {
-            self.name_dialog(None, None);
+            let x = (self.sidebar_width(window) + 16.) * UI_SCALE;
+            self.open_playlist_editor(PlaylistEditor::New(None), point(px(x), px(85.)));
         } else if k.modifiers.alt && matches!(k.key.as_str(), "left" | "right") {
             self.travel(k.key == "left");
         } else if self.editing_search {
@@ -2098,8 +2316,7 @@ impl Desk {
                         "active": window.is_window_active(),
                         "scrollY": f32::from(self.scroll.offset().y),
                         "lyricFontSize": self.theater_text_metrics(window, synced).0,
-                        "theaterPreset": lyrics::Look::presets().into_iter().find_map(|(name, look)|
-                            (look == self.library.data.lyrics.look).then_some(name)),
+                        "theaterPreset": self.library.data.lyrics.look.preset_name(),
                         "menu": matches!(self.dialog, Some(Dialog::Track(..)) | Some(Dialog::Sidebar(..))),
                     })
                 );
@@ -2630,7 +2847,7 @@ fn run() -> Result<()> {
                     history: vec![],
                     forward: vec![],
                     search_input: Input::default(),
-                    name_input: Input::default(),
+                    playlist_input: Input::default(),
                     listener_name: None,
                     listener_view: view::ListenerView::default(),
                     theme_edit: None,

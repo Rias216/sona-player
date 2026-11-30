@@ -377,6 +377,49 @@ pub(super) fn surface() -> Div {
         ))
 }
 
+pub(super) fn inset_surface() -> Div {
+    div()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgba(accent_rgba(0x19)))
+        .bg(rgba((palette().panel << 8) | 0xad))
+}
+
+pub(super) fn section_tab(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    active: bool,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(32.))
+        .px(px(12.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(rgba(0x00000000))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(text_px(14.))
+        .text_color(rgb(if active {
+            palette().text
+        } else {
+            palette().muted
+        }))
+        .cursor_pointer()
+        .when(active, |el| {
+            el.font_weight(FontWeight::SEMIBOLD)
+                .border_color(rgba(accent_rgba(0x45)))
+                .bg(rgba(accent_rgba(0x23)))
+        })
+        .when(!active, |el| {
+            el.hover(|el| el.text_color(rgb(palette().text)).bg(rgb(palette().hover)))
+        })
+        .child(label)
+        .on_click(click)
+}
+
 pub(super) fn shelf(rows: impl IntoIterator<Item = AnyElement>, columns: usize, gap: f32) -> Div {
     let mut grid = div().flex().flex_col().gap(px(gap));
     let mut row = div().flex().gap(px(gap));
@@ -1793,13 +1836,15 @@ impl Desk {
         let collection_columns = if width >= 1040. { 6 } else { 3 };
         let track_columns = ((width / 205.) as usize).clamp(3, 8);
         let card_size = |columns: usize| {
-            ((width + CARD_GAP) / columns as f32 - CARD_GAP - ART_PADDING * 2. - 2.).max(96.)
+            let cell = (width + CARD_GAP) / columns as f32 - CARD_GAP;
+            // Surface borders are one logical pixel on each side.
+            (cell - ART_PADDING * 2. - 2. / UI_SCALE).max(96.)
         };
         let quick_access = self.quick_access(width, quick_columns, window, cx);
         let collections = self.home_collections(
             width,
             collection_columns,
-            card_size(collection_columns).min(201.),
+            card_size(collection_columns),
             window,
             cx,
         );
@@ -1949,15 +1994,62 @@ impl Desk {
                                 .into_any_element(),
                         );
                     }
-                    body = body.child(div().flex().child(pill_btn(
-                        "index-create-playlist",
-                        "New playlist",
-                        true,
-                        cx.listener(|s, _, _, cx| {
-                            s.name_dialog(None, None);
-                            cx.notify();
-                        }),
-                    )));
+                    let creating = matches!(
+                        self.dialog,
+                        Some(Dialog::PlaylistEditor(PlaylistEditor::New(_), _))
+                    );
+                    let importing = matches!(
+                        self.dialog,
+                        Some(Dialog::PlaylistEditor(PlaylistEditor::Import(_), _))
+                    );
+                    body = body.child(
+                        div().flex().child(
+                            surface()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .p_1()
+                                .child(section_tab(
+                                    "index-create-playlist",
+                                    "New playlist",
+                                    creating,
+                                    cx.listener(|s, event: &ClickEvent, window, cx| {
+                                        if !matches!(
+                                            s.dialog,
+                                            Some(Dialog::PlaylistEditor(PlaylistEditor::New(_), _))
+                                        ) {
+                                            s.focus.focus(window);
+                                            s.open_playlist_editor(
+                                                PlaylistEditor::New(None),
+                                                event.position(),
+                                            );
+                                            cx.notify();
+                                        }
+                                    }),
+                                ))
+                                .child(section_tab(
+                                    "index-import-playlist",
+                                    "Import playlist",
+                                    importing,
+                                    cx.listener(|s, event: &ClickEvent, window, cx| {
+                                        if !matches!(
+                                            s.dialog,
+                                            Some(Dialog::PlaylistEditor(
+                                                PlaylistEditor::Import(_),
+                                                _
+                                            ))
+                                        ) {
+                                            s.focus.focus(window);
+                                            s.open_playlist_editor(
+                                                PlaylistEditor::Import(PlaylistImport::Link),
+                                                event.position(),
+                                            );
+                                            cx.notify();
+                                        }
+                                    }),
+                                )),
+                        ),
+                    );
                 } else {
                     cards.push(self.shortcut(
                         "index-recent",

@@ -45,6 +45,13 @@ Temporary library/download writes and lock files stay beside their data files
 in this AppData tree. The executable directory is not used for mutable
 user files.
 
+Use **+** in **Your Library** to open the playlist pop-out. Choose **New playlist**
+or **Import**. To import, paste a public Spotify or YouTube Music playlist link
+and select **Import**. The progress bar shows when Sona is loading or matching
+tracks. If entries will be skipped, review the count before saving. Select
+**Open playlist** to view the saved playlist. Spotify imports match up to 100
+entries from Spotify’s public preview against YouTube Music.
+
 Set `SONA_DATA_DIR` to use a different directory. On first run, an existing
 `%LOCALAPPDATA%\MusicDesk\library.json` is migrated automatically. To uninstall,
 delete the application folder and `%LOCALAPPDATA%\Sona`; the portable version
