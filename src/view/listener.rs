@@ -3612,11 +3612,28 @@ impl Desk {
             "profile-history-track"
         };
         let track_to_play = track.clone();
+        let menu_track = track.clone();
+        let current = self.is_current_track(&track.id);
         profile_list_row(kind, key)
             .on_click(cx.listener(move |s, _, _, cx| {
-                s.play(track_to_play.clone());
+                if s.is_current_track(&track_to_play.id) {
+                    s.toggle();
+                } else {
+                    s.play(track_to_play.clone());
+                }
                 cx.notify();
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
+                    s.dialog = Some(Dialog::Track(
+                        menu_track.clone(),
+                        usize::MAX,
+                        event.position,
+                    ));
+                    cx.notify();
+                }),
+            )
             .when(rank.is_some(), |el| el.child(profile_list_position(index)))
             .child(
                 div()
@@ -3628,7 +3645,7 @@ impl Desk {
                 Some(track.artist.clone().into()),
             ))
             .child(profile_list_meta(right, rank.filter(|_| show_bar)))
-            .when(rank.is_none(), |el| {
+            .when(rank.is_none() || current, |el| {
                 el.child(
                     div()
                         .size(px(25.))
@@ -3640,7 +3657,16 @@ impl Desk {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(draw_icon(Icon::Play, 11., rgb(palette().text).into())),
+                        .child(playback_glyph(
+                            current && self.state.playing,
+                            11.,
+                            rgb(if current {
+                                palette().accent
+                            } else {
+                                palette().text
+                            })
+                            .into(),
+                        )),
                 )
             })
             .into_any_element()

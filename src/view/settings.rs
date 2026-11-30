@@ -2548,23 +2548,24 @@ impl Desk {
     }
 
     fn render_shortcuts_settings(&self) -> Div {
-        let playback_keys = [
-            ("Play or pause", vec!["Space"]),
-            ("Seek 10 seconds", vec!["←", "→"]),
-            ("Previous or next track", vec!["Ctrl", "←", "→"]),
-            ("Adjust volume", vec!["Ctrl", "↑", "↓"]),
-            ("Mute or unmute", vec!["Ctrl", "M"]),
+        let playback_keys: &[(&str, &[&str])] = &[
+            ("Play or pause", &["Space"]),
+            ("Seek 10 seconds", &["←", "→"]),
+            ("Previous or next track", &["Ctrl", "←", "→"]),
+            ("Adjust volume", &["Ctrl", "↑", "↓"]),
+            ("Mute or unmute", &["Ctrl", "M"]),
         ];
-        let nav_keys = [
-            ("Quick search", vec!["Ctrl", "K"]),
-            ("Create new playlist", vec!["Ctrl", "N"]),
-            ("Navigate back / forward", vec!["Alt", "←", "→"]),
-            ("Lyrics theater", vec!["Ctrl", "Shift", "L"]),
-            ("Toggle fullscreen", vec!["F11"]),
+        let nav_keys: &[(&str, &[&str])] = &[
+            ("Quick search", &["Ctrl", "K"]),
+            ("Create new playlist", &["Ctrl", "N"]),
+            ("Navigate back / forward", &["Alt", "←", "→"]),
+            ("Lyrics theater", &["Ctrl", "Shift", "L"]),
+            ("Open or close Queue", &["Ctrl", "Shift", "Q"]),
+            ("Toggle fullscreen", &["F11"]),
         ];
-        let rows = |list: [(&'static str, Vec<&'static str>); 5]| -> Vec<AnyElement> {
-            list.into_iter()
-                .map(|(label, keys)| {
+        let rows = |list: &[(&'static str, &[&'static str])]| -> Vec<AnyElement> {
+            list.iter()
+                .map(|&(label, keys)| {
                     div()
                         .px(px(16.))
                         .py(px(12.))
@@ -2578,7 +2579,7 @@ impl Desk {
                                 .flex()
                                 .items_center()
                                 .gap(px(4.))
-                                .children(keys.into_iter().map(keycap)),
+                                .children(keys.iter().copied().map(keycap)),
                         )
                         .into_any_element()
                 })

@@ -1073,11 +1073,7 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let current = self
-            .state
-            .track
-            .as_ref()
-            .is_some_and(|active| active.id == track.id);
+        let current = self.is_current_track(&track.id);
         let playing = current && self.state.playing;
         let height = art_size.unwrap_or(QUICK_ART);
         let cover = cover_artwork(self.covers.get(&track, window, cx), height, 7., || {
@@ -1120,15 +1116,7 @@ impl Desk {
                 }),
             )
             .on_click(cx.listener(move |s, _, _, cx| {
-                if s.state
-                    .track
-                    .as_ref()
-                    .is_some_and(|active| active.id == menu_id)
-                {
-                    s.toggle();
-                } else {
-                    s.play_from(page, index);
-                }
+                s.play_track_row(page, index, &menu_id);
                 cx.notify();
             }))
             .into_any_element()

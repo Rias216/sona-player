@@ -86,6 +86,11 @@ enum Page {
     Lyrics,
 }
 
+struct NavigationEntry {
+    page: Page,
+    scroll: Point<Pixels>,
+}
+
 fn key_hash(value: &str) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
     for byte in value.trim().bytes() {
@@ -206,15 +211,33 @@ impl Input {
         self.selected = selected;
     }
     fn key(&mut self, key: &Keystroke, cx: &App) {
-        let previous = |s: &str, i| s[..i].char_indices().next_back().map_or(0, |(p, _)| p);
-        let next = |s: &str, i| s[i..].char_indices().nth(1).map_or(s.len(), |(p, _)| i + p);
+        use unicode_segmentation::GraphemeCursor;
+
+        let previous = |s: &str, i| {
+            GraphemeCursor::new(i, s.len(), true)
+                .prev_boundary(s, 0)
+                .ok()
+                .flatten()
+                .unwrap_or(0)
+        };
+        let next = |s: &str, i| {
+            GraphemeCursor::new(i, s.len(), true)
+                .next_boundary(s, 0)
+                .ok()
+                .flatten()
+                .unwrap_or(s.len())
+        };
         let insert = if key.modifiers.control {
             match key.key.as_str() {
                 "a" => {
                     self.selected = true;
                     return;
                 }
-                "c" if self.selected => {
+                "c" | "x" if self.selected => {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(self.value.clone()));
+                    if key.key == "x" {
+                        self.set(String::new(), false);
+                    }
                     return;
                 }
                 "v" => cx.read_from_clipboard().and_then(|i| i.text()),
@@ -280,8 +303,8 @@ impl Input {
 struct Desk {
     focus: FocusHandle,
     page: Page,
-    history: Vec<Page>,
-    forward: Vec<Page>,
+    history: Vec<NavigationEntry>,
+    forward: Vec<NavigationEntry>,
     search_input: Input,
     playlist_input: Input,
     listener_name: Option<Input>,
@@ -352,6 +375,7 @@ struct Desk {
     request: u64,
     notice: String,
     feedback: String,
+    action_notice: Option<(String, Task<()>)>,
     player: Sender<Message>,
     state: State,
     updated: Instant,
@@ -362,12 +386,14 @@ struct Desk {
     raf_requested: bool,
     covers: art::Covers,
     scroll: ScrollHandle,
+    main_wheel: Option<view::WheelMotion>,
     track_rows_top: [Option<Pixels>; 2],
     seek_bar: Cell<Option<Bounds<Pixels>>>,
     vol_bar: Cell<Option<Bounds<Pixels>>>,
     drag: Option<Drag>,
     settings_slider_drag: Option<&'static str>,
     drag_seek: Option<f64>,
+    seek_preview: Option<f64>,
     sidebar_drag_width: Option<f32>,
     sidebar_motion: Option<(f32, Instant)>,
     sidebar_customizing: bool,
@@ -394,7 +420,7 @@ fn timestamp(v: f64) -> String {
 }
 
 impl Desk {
-    fn download(&mut self, track: Track) {
+    fn download(&mut self, track: Track, cx: &mut Context<Self>) {
         self.dialog = None;
         if self.downloads.path(&track.id).is_some()
             || self
@@ -406,6 +432,9 @@ impl Desk {
         }
         if self.player.send(Message::Download(track.clone())).is_ok() {
             self.pending_downloads.push(track);
+            if self.page != Page::Downloads {
+                self.show_action_notice("Download started", cx);
+            }
         } else {
             self.add_notification("Could not start the download".into());
         }
@@ -464,6 +493,17 @@ impl Desk {
             self.notifications.truncate(12);
         }
         self.notifications_unread = true;
+    }
+
+    fn show_action_notice(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        let expiry = cx.spawn(async |desk, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let _ = desk.update(cx, |desk, cx| {
+                desk.action_notice = None;
+                cx.notify();
+            });
+        });
+        self.action_notice = Some((message.into(), expiry));
     }
 
     fn resume_home(&mut self) {
@@ -570,7 +610,10 @@ impl Desk {
     fn navigate(&mut self, page: Page) {
         self.close_search();
         if self.page != page {
-            self.history.push(self.page);
+            self.history.push(NavigationEntry {
+                page: self.page,
+                scroll: self.scroll.offset(),
+            });
             self.forward.clear();
             self.enter_page(page);
         }
@@ -578,17 +621,31 @@ impl Desk {
         self.feedback.clear();
     }
     fn travel(&mut self, back: bool) {
+        let current = NavigationEntry {
+            page: self.page,
+            scroll: self.scroll.offset(),
+        };
         let (from, to) = if back {
             (&mut self.history, &mut self.forward)
         } else {
             (&mut self.forward, &mut self.history)
         };
-        if let Some(page) = from.pop() {
-            to.push(self.page);
+        if let Some(entry) = from.pop() {
+            to.push(current);
             self.close_search();
-            self.enter_page(page);
+            self.enter_page(entry.page);
+            self.scroll.set_offset(entry.scroll);
             self.dialog = None;
             self.feedback.clear();
+        }
+    }
+    fn toggle_panel(&mut self, page: Page) {
+        if self.page != page {
+            self.navigate(page);
+        } else if self.history.is_empty() {
+            self.navigate(Page::Home);
+        } else {
+            self.travel(true);
         }
     }
     fn enter_page(&mut self, page: Page) {
@@ -647,6 +704,7 @@ impl Desk {
         self.navigation_motion
             .begin(!self.library.data.lyrics.reduce_motion && page != Page::Lyrics);
         self.scroll.set_offset(point(px(0.), px(0.)));
+        self.main_wheel = None;
         self.track_rows_top = [None; 2];
         match page {
             Page::Home | Page::Mixes | Page::Radio | Page::Mix(_) | Page::Station(_) => {
@@ -1266,6 +1324,13 @@ impl Desk {
         self.play_at(t, 0.);
     }
 
+    fn is_current_track(&self, id: &str) -> bool {
+        self.state
+            .track
+            .as_ref()
+            .is_some_and(|track| track.id == id)
+    }
+
     fn play_at(&mut self, t: Track, position: f64) {
         self.play_at_with(t, position, Some(false), true);
     }
@@ -1356,6 +1421,34 @@ impl Desk {
     fn play_index(&mut self, i: usize) {
         self.play_from(self.page, i);
     }
+    fn play_track_row(&mut self, page: Page, index: usize, id: &str) {
+        if self
+            .track_at(page, index)
+            .is_some_and(|track| track.id == id)
+        {
+            if page != Page::Queue && self.is_current_track(id) {
+                self.toggle();
+            } else {
+                self.play_from(page, index);
+            }
+        }
+    }
+    fn enqueue(&mut self, track: Track, next: bool, cx: &mut Context<Self>) {
+        if next {
+            self.queue.insert(0, track);
+        } else {
+            self.queue.push(track);
+        }
+        self.sync_preload();
+        self.show_action_notice(
+            if next {
+                "Playing next"
+            } else {
+                "Added to queue"
+            },
+            cx,
+        );
+    }
     fn next(&mut self, ended: bool) {
         if ended && self.repeat == Repeat::One {
             if let Some(t) = self.state.track.clone() {
@@ -1435,6 +1528,15 @@ impl Desk {
                 0.
             })
         .min(self.state.duration)
+    }
+    fn seek_to(&mut self, target: f64) {
+        if self.state.track.is_some() && self.state.duration > 0. {
+            let target = target.clamp(0., self.state.duration);
+            if self.player.send(Message::SeekTo(target)).is_ok() {
+                self.state.position = target;
+                self.updated = Instant::now();
+            }
+        }
     }
     fn change_volume(&mut self, v: f64) {
         self.volume = v.clamp(0., 1.);
@@ -1569,22 +1671,25 @@ impl Desk {
             }
         }
     }
-    fn like(&mut self, t: Track) {
-        let now_liked = if self.liked_ids.remove(&t.id) {
-            false
-        } else {
-            self.liked_ids.insert(t.id.clone());
-            true
-        };
+    fn like(&mut self, t: Track) -> bool {
         let t_saved = t.clone();
-        self.edit(move |lib| {
+        let Some(now_liked) = self.edit(move |lib| {
             if let Some(i) = lib.liked.iter().position(|s| s.id == t_saved.id) {
                 lib.liked.remove(i);
+                Ok(false)
             } else {
                 lib.liked.insert(0, t_saved);
+                Ok(true)
             }
-            Ok(())
-        });
+        }) else {
+            self.add_notification("Could not update Liked Songs".into());
+            return false;
+        };
+        if now_liked {
+            self.liked_ids.insert(t.id.clone());
+        } else {
+            self.liked_ids.remove(&t.id);
+        }
         self.session_taste.record_like(&t, now_liked);
         if self.shuffle == ShuffleMode::Endless {
             if now_liked {
@@ -1595,6 +1700,7 @@ impl Desk {
         }
         self.ensure_daily_mixes();
         self.warm_mix_seeds();
+        true
     }
     fn favorite(&mut self) {
         let page = self.page;
@@ -1794,18 +1900,26 @@ impl Desk {
             self.dialog = Some(Dialog::PlaylistEditor(PlaylistEditor::Saved(id), position));
         }
     }
-    fn add_to(&mut self, id: u64, t: Track) {
-        if self
-            .edit(|lib| {
-                let p = lib.playlist_mut(id)?;
-                if !p.tracks.iter().any(|a| a.id == t.id) {
-                    p.tracks.push(t);
-                }
-                Ok(())
-            })
-            .is_some()
-        {
+    fn add_to(&mut self, id: u64, t: Track, cx: &mut Context<Self>) {
+        if let Some(added) = self.edit(|lib| {
+            let p = lib.playlist_mut(id)?;
+            if p.tracks.iter().any(|a| a.id == t.id) {
+                return Ok(false);
+            }
+            p.tracks.push(t);
+            Ok(true)
+        }) {
             self.dialog = None;
+            self.show_action_notice(
+                if added {
+                    "Added to playlist"
+                } else {
+                    "Already in this playlist"
+                },
+                cx,
+            );
+        } else {
+            self.show_action_notice("Could not update playlist", cx);
         }
     }
     fn remove_row(&mut self, i: usize) {
@@ -1862,6 +1976,10 @@ impl Desk {
         self.search_debounce = None;
         self.search_failed = false;
         self.search_selection = None;
+        self.found.clear();
+        self.found_artists.clear();
+        self.search_results_at = None;
+        self.search_scroll.set_offset(point(px(0.), px(0.)));
         self.hover_warm = None;
         let _ = self.player.send(Message::WarmSearch(Vec::new()));
 
@@ -1870,12 +1988,8 @@ impl Desk {
             let _ = self.search.force_send(None);
         }
         if !self.search_pending {
-            self.found.clear();
-            self.found_artists.clear();
             self.notice.clear();
             self.search_pending_since = None;
-            self.search_results_at = None;
-            self.search_scroll.set_offset(point(px(0.), px(0.)));
             if self.page == Page::Search {
                 self.scroll.set_offset(point(px(0.), px(0.)));
             }
@@ -1943,6 +2057,21 @@ impl Desk {
         self.navigate(Page::Search);
         self.update_search(true, cx);
     }
+    fn play_search_track(&mut self, id: &str) {
+        if (self.editing_search || self.page == Page::Search)
+            && let Some(index) = self.found.iter().position(|track| track.id == id)
+        {
+            if !self.is_current_track(id) {
+                self.record_search_entry(SearchHistoryEntry {
+                    query: self.search_query.clone(),
+                    track: Some(self.found[index].clone()),
+                    artist: None,
+                });
+            }
+            self.play_track_row(Page::Search, index, id);
+            self.close_search();
+        }
+    }
     fn apply_search_results(&mut self, result: Result<SearchResults>) {
         self.search_pending = false;
         self.search_pending_since = None;
@@ -1967,7 +2096,8 @@ impl Desk {
             }
             Err(error) => {
                 self.search_failed = true;
-                self.notice = format!("Search failed · {error}");
+                eprintln!("Search failed: {error}");
+                self.notice = "Couldn’t load search results.".into();
                 self.found.clear();
                 self.found_artists.clear();
             }
@@ -1986,7 +2116,8 @@ impl Desk {
         }
     }
     fn move_search_selection(&mut self, down: bool) {
-        let count = self.found.len() + self.found_artists.len().min(3);
+        let artists = self.found_artists.len().min(3);
+        let count = self.found.len() + artists;
         if count == 0 || self.search_pending {
             return;
         }
@@ -1998,7 +2129,8 @@ impl Desk {
             (Some(index), false) => index.saturating_sub(1),
         };
         self.search_selection = Some(index);
-        self.search_scroll.scroll_to_item(index);
+        let section_headers = usize::from(artists > 0) + usize::from(index >= artists);
+        self.search_scroll.scroll_to_item(index + section_headers);
     }
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
@@ -2067,12 +2199,14 @@ impl Desk {
             return;
         }
         if k.key == "escape" {
+            let stopped_drag = self.cancel_queue_drag();
             let closed_overlay =
-                self.dialog.is_some() || self.editing_search || self.drag.is_some();
+                self.dialog.is_some() || self.editing_search || self.drag.is_some() || stopped_drag;
             self.dialog = None;
             self.close_search();
             self.drag = None;
             self.drag_seek = None;
+            self.seek_preview = None;
             self.sidebar_drag_width = None;
             self.feedback.clear();
             if self.page == Page::Lyrics && !closed_overlay {
@@ -2119,6 +2253,8 @@ impl Desk {
             return;
         } else if k.modifiers.control && k.modifiers.shift && k.key == "l" {
             self.toggle_lyrics();
+        } else if k.modifiers.control && k.modifiers.shift && k.key == "q" {
+            self.toggle_panel(Page::Queue);
         } else if k.modifiers.control && matches!(k.key.as_str(), "k" | "l" | "f") {
             self.open_search(window);
             self.search_input.selected = true;
@@ -2147,12 +2283,7 @@ impl Desk {
                                 cx,
                             );
                         } else if let Some(track) = self.found.get(index - artist_count).cloned() {
-                            self.record_search_entry(SearchHistoryEntry {
-                                query,
-                                track: Some(track),
-                                artist: None,
-                            });
-                            self.play_from(Page::Search, index - artist_count);
+                            self.play_search_track(&track.id);
                         }
                     } else {
                         self.submit(cx);
@@ -2188,14 +2319,12 @@ impl Desk {
             };
             self.change_volume(volume);
             self.save_playback_preferences();
-        } else if k.key == "space" {
+        } else if k.key == "space" && !e.is_held {
             if window.focused(cx).is_none() || self.focus.is_focused(window) {
                 self.toggle();
             }
         } else if k.key == "left" || k.key == "right" {
-            let _ = self
-                .player
-                .send(Message::Seek(if k.key == "left" { -10. } else { 10. }));
+            self.seek_to(self.elapsed() + if k.key == "left" { -10. } else { 10. });
         } else {
             return;
         }
@@ -2252,7 +2381,7 @@ impl Desk {
             }
             "download-first" => {
                 if let Some(track) = self.found.first().cloned() {
-                    self.download(track);
+                    self.download(track, cx);
                 }
             }
             #[cfg(feature = "profiling")]
@@ -2774,6 +2903,15 @@ fn run() -> Result<()> {
                                 match event {
                                     Event::Player(state) => {
                                         let paused = desk.state.playing && state.status == "Paused";
+                                        if desk.state.track.as_ref().map(|t| &t.id)
+                                            != state.track.as_ref().map(|t| &t.id)
+                                        {
+                                            if matches!(desk.drag, Some(Drag::Seek)) {
+                                                desk.drag = None;
+                                                desk.drag_seek = None;
+                                            }
+                                            desk.seek_preview = None;
+                                        }
                                         if let Some(track) = state.track.clone() {
                                             if state.playing {
                                                 desk.record_recent(track.clone());
@@ -3002,6 +3140,7 @@ fn run() -> Result<()> {
                     request: 0,
                     notice: String::new(),
                     feedback: String::new(),
+                    action_notice: None,
                     player,
                     state: State::default(),
                     updated: Instant::now(),
@@ -3012,12 +3151,14 @@ fn run() -> Result<()> {
                     raf_requested: false,
                     covers: Default::default(),
                     scroll: ScrollHandle::new(),
+                    main_wheel: None,
                     track_rows_top: [None; 2],
                     seek_bar: Cell::new(None),
                     vol_bar: Cell::new(None),
                     drag: None,
                     settings_slider_drag: None,
                     drag_seek: None,
+                    seek_preview: None,
                     sidebar_drag_width: None,
                     sidebar_motion: None,
                     sidebar_customizing: false,

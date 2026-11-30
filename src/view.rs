@@ -7,7 +7,7 @@ use crate::{
 };
 use gpui::{
     AnyElement, AnyView, App, Bounds, ClickEvent, Context, Div, ElementId, Empty, Entity,
-    FontWeight, Hsla, IntoElement, MouseButton, ObjectFit, Pixels, Render, RenderImage,
+    FontWeight, Hsla, IntoElement, MouseButton, ObjectFit, Pixels, Point, Render, RenderImage,
     SharedString, Stateful, WeakEntity, Window,
     WindowControlArea, anchored, canvas, deferred, div, img, linear_color_stop, linear_gradient,
     point, prelude::*, relative, rgb, rgba, svg,
@@ -32,7 +32,7 @@ mod theme;
 pub(crate) use color_picker::{ThemePicker, ThemePickerMotion};
 pub(crate) use home::{HomeMotion, LibraryIndex};
 pub(crate) use listener::{BannerCrop, ListenerView};
-pub(crate) use motion::{MeasuredReveal, NavigationMotion, PopupHeight, Reveal, Tween};
+pub(crate) use motion::{MeasuredReveal, NavigationMotion, PopupHeight, Reveal, Tween, WheelMotion};
 pub(crate) use theme::ThemeMotion;
 use home::{labeled_tile, song_count};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -49,6 +49,8 @@ const PROGRESS_PIXEL_STEP: f32 = 0.5;
 #[derive(Default)]
 pub(crate) struct QueueMotion {
     rows: [motion::RowReflow<Track>; 2],
+    drag: Option<QueueDrag>,
+    cancelled_press: bool,
     headings: [MeasuredReveal; 2],
     tools: Reveal,
     tool_count: usize,
@@ -249,23 +251,63 @@ enum Icon {
     Maximize(bool),
 }
 
-#[derive(Clone)]
 struct QueueDrag {
-    index: usize,
+    source: (usize, usize),
+    target: (usize, usize),
     id: String,
-    title: String,
+    start: Point<Pixels>,
+    pointer: Point<Pixels>,
+    grab_offset: Pixels,
+    section_tops: [Pixels; 2],
+    counts: [usize; 2],
+    top: Pixels,
+    active: bool,
+    last_frame: Instant,
 }
 
-impl Render for QueueDrag {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .rounded_md()
-            .px_3()
-            .py_2()
-            .text_sm()
-            .bg(rgb(palette().modal))
-            .shadow_md()
-            .child(self.title.clone())
+impl QueueDrag {
+    fn source_index(&self) -> usize {
+        self.source.0 * self.counts[0] + self.source.1
+    }
+
+    fn locate(&mut self, scroll: &gpui::ScrollHandle) {
+        let height = px(TRACK_ROW_HEIGHT);
+        let viewport_top = -scroll.offset().y;
+        let viewport_end = viewport_top + (scroll.bounds().size.height - height).max(px(0.));
+        let y = self.pointer.y - scroll.bounds().top() + viewport_top;
+        let first = usize::from(self.counts[0] == 0);
+        let last = usize::from(self.counts[1] > 0);
+        let end = (self.section_tops[last] + height * (self.counts[last] - 1))
+            .max(self.section_tops[first]);
+        self.top = (y - self.grab_offset)
+            .clamp(self.section_tops[first], end)
+            .clamp(viewport_top, viewport_end);
+        let center = self.top + height * 0.5;
+        // Use the original section boundaries as the lists resize around the dragged row.
+        let boundary =
+            (self.section_tops[0] + height * self.counts[0] + self.section_tops[1]) * 0.5;
+        let section = if first == last {
+            first
+        } else {
+            usize::from(center >= boundary)
+        };
+        let origin = self.destination_top(section);
+        let index = ((center - origin) / height).floor().max(0.) as usize;
+        self.target = (section, index.min(self.counts[section] - 1));
+    }
+
+    fn destination_top(&self, section: usize) -> Pixels {
+        self.section_tops[section]
+            - px(TRACK_ROW_HEIGHT) * usize::from(self.source.0 == 0 && section == 1)
+    }
+
+    fn position(&self, section: usize, index: usize, section_top: Pixels) -> (Pixels, bool) {
+        if self.source == (section, index) {
+            return (self.top - section_top, true);
+        }
+        let index = index - usize::from(self.source.0 == section && index > self.source.1);
+        let index = index + usize::from(self.target.0 == section && index >= self.target.1);
+        (px(TRACK_ROW_HEIGHT) * index, false)
     }
 }
 
@@ -678,6 +720,7 @@ fn icon_btn(
         .justify_center()
         .cursor_pointer()
         .hover(|s| s.bg(rgba(0xffffff10)))
+        .active(|s| s.bg(rgb(palette().active)))
         .child(draw_icon(kind, sz, rgb(color).into()))
         .on_click(on_click)
 }
@@ -708,6 +751,7 @@ fn bar_icon_btn(
                 0xffffff14
             }))
         })
+        .active(|s| s.bg(rgba(accent_rgba(0x38))))
         .child(draw_icon(kind, sz, rgb(color).into()))
         .on_click(on_click)
 }
@@ -1883,7 +1927,13 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let cover = self.covers.get(&track, window, cx);
-        let is_current = self.state.track.as_ref().is_some_and(|t| t.id == track.id);
+        let page = self.page;
+        let lifted = page == Page::Queue
+            && self.queue_motion.drag.as_ref().is_some_and(|drag| {
+                drag.active && drag.id == track.id && drag.source_index() == i
+            });
+        // A second copy of the current song in the queue is a different entry.
+        let is_current = page != Page::Queue && self.is_current_track(&track.id);
         let is_playing = is_current && self.state.playing;
         let liked = self.is_liked(&track.id);
         let dur = if track.duration > 0 {
@@ -1906,6 +1956,7 @@ impl Desk {
         let t_hover = track.clone();
         let group_name: SharedString = format!("row-{i}").into();
         let track_key = crate::key_hash(&track.id);
+        let row_track_id = track.id.clone();
         let search_id = search_row.then(|| track.id.clone());
         let row_id = search_id.as_ref().map_or_else(
             || ElementId::from(("track-row", i)),
@@ -1922,7 +1973,10 @@ impl Desk {
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |s, _, _, _| {
+                cx.listener(move |s, event: &gpui::MouseDownEvent, _, _| {
+                    if page == Page::Queue && s.page == Page::Queue {
+                        s.start_queue_drag(i, event.position);
+                    }
                     s.warm_for_click(i);
                 }),
             )
@@ -1953,10 +2007,15 @@ impl Desk {
                 }
             }))
             .on_click(cx.listener(move |s, _, _, cx| {
+                if page == Page::Queue && (s.queue_motion.cancelled_press
+                    || s.queue_motion.drag.as_ref().is_some_and(|drag| drag.active))
+                {
+                    return;
+                }
                 if let Some(id) = &search_id {
                     s.play_search_track(id);
                 } else {
-                    s.play_index(i);
+                    s.play_track_row(page, i, &row_track_id);
                 }
                 cx.notify();
             }))
@@ -2087,20 +2146,10 @@ impl Desk {
             .items_center()
             .gap_2()
             .hover(|s| s.bg(rgb(palette().hover)))
-            .when(self.page == Page::Queue, |el| {
-                let drag = QueueDrag {
-                    index: i,
-                    id: track.id.clone(),
-                    title: track.title.clone(),
-                };
-                let target_id = drag.id.clone();
-                el.block_mouse_except_scroll()
-                    .drag_over(|style, _: &QueueDrag, _, _| style.bg(rgb(palette().active)))
-                    .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
-                    .on_drop(cx.listener(move |s, drag: &QueueDrag, _, cx| {
-                        s.move_queue_track(drag.index, &drag.id, i, &target_id);
-                        cx.notify();
-                    }))
+            .when(lifted, |el| {
+                el.bg(rgb(palette().elevated))
+                    .font_family(self.library.data.ui_font.family())
+                    .shadow_md()
             })
             .on_mouse_down(
                 MouseButton::Right,
@@ -2117,26 +2166,42 @@ impl Desk {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(icon_btn(
-                        ("row-like", i),
-                        Icon::Heart(liked),
-                        16.,
-                        if liked { palette().accent } else { palette().muted },
-                        cx.listener(move |s, _, _, cx| {
-                            s.like(t_like.clone());
-                            cx.notify();
+                    .child(
+                        icon_btn(
+                            ("row-like", i),
+                            Icon::Heart(liked),
+                            16.,
+                            if liked { palette().accent } else { palette().muted },
+                            cx.listener(move |s, _, _, cx| {
+                                s.like(t_like.clone());
+                                cx.notify();
+                            }),
+                        )
+                        .tooltip(move |_, cx| {
+                            let label = if liked {
+                                "Remove from Liked Songs"
+                            } else {
+                                "Save to Liked Songs"
+                            };
+                            cx.new(|_| settings::SidebarTooltip(label.into())).into()
                         }),
-                    ))
-                    .child(icon_btn(
-                        ("row-add", i),
-                        Icon::Plus,
-                        15.,
-                        palette().muted,
-                        cx.listener(move |s, event: &ClickEvent, _, cx| {
-                            s.dialog = Some(Dialog::AddTo(t_add.clone(), event.position()));
-                            cx.notify();
+                    )
+                    .child(
+                        icon_btn(
+                            ("row-add", i),
+                            Icon::Plus,
+                            15.,
+                            palette().muted,
+                            cx.listener(move |s, event: &ClickEvent, _, cx| {
+                                s.dialog = Some(Dialog::AddTo(t_add.clone(), event.position()));
+                                cx.notify();
+                            }),
+                        )
+                        .tooltip(|_, cx| {
+                            cx.new(|_| settings::SidebarTooltip("Add to playlist".into()))
+                                .into()
                         }),
-                    ))
+                    )
                     .child(
                         div()
                             .w(px(44.))
@@ -2145,20 +2210,22 @@ impl Desk {
                             .text_color(rgb(palette().muted))
                             .child(dur),
                     )
-                    .child(icon_btn(
-                        ("row-more", i),
-                        Icon::Dots,
-                        15.,
-                        palette().muted,
-                        cx.listener(move |s, _, window, cx| {
-                            s.dialog = Some(Dialog::Track(
-                                t_more.clone(),
-                                i,
-                                window.mouse_position(),
-                            ));
-                            cx.notify();
+                    .child(
+                        icon_btn(
+                            ("row-more", i),
+                            Icon::Dots,
+                            15.,
+                            palette().muted,
+                            cx.listener(move |s, event: &ClickEvent, _, cx| {
+                                s.dialog = Some(Dialog::Track(t_more.clone(), i, event.position()));
+                                cx.notify();
+                            }),
+                        )
+                        .tooltip(|_, cx| {
+                            cx.new(|_| settings::SidebarTooltip("More options".into()))
+                                .into()
                         }),
-                    )),
+                    ),
             )
             .into_any_element()
     }
@@ -2192,21 +2259,6 @@ impl Desk {
                     .child(draw_icon(Icon::Clock, 14., rgb(palette().muted).into())),
             )
             .into_any_element()
-    }
-
-    fn play_search_track(&mut self, id: &str) {
-        if (self.editing_search || self.page == Page::Search)
-            && let Some(index) = self.found.iter().position(|track| track.id == id)
-        {
-            let query = self.search_query.clone();
-            let track = self.found[index].clone();
-            self.record_search_entry(SearchHistoryEntry {
-                query,
-                track: Some(track),
-                artist: None,
-            });
-            self.play_from(Page::Search, index);
-        }
     }
 
     fn search_spinner_angle(&mut self, window: &Window) -> Option<f32> {
@@ -2548,7 +2600,7 @@ impl Desk {
                         .justify_between()
                         .text_size(text_px(11.))
                         .text_color(rgb(palette().dim))
-                        .child("↑↓ Navigate  ·  ↵ Play  ·  Right-click Options")
+                        .child("↑↓ Navigate  ·  ↵ Open selected result")
                         .child("Esc Close"),
                 )
             });
@@ -2682,19 +2734,7 @@ impl Desk {
                     .items_center()
                     .justify_center()
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        if s.page == Page::Search
-                            && s.found.first().is_some_and(|track| track.id == play_id)
-                        {
-                            if s.state
-                                .track
-                                .as_ref()
-                                .is_some_and(|track| track.id == play_id)
-                            {
-                                s.toggle();
-                            } else {
-                                s.play_search_track(&play_id);
-                            }
-                        }
+                        s.play_search_track(&play_id);
                         cx.notify();
                     }))
                     .child(playback_glyph(
@@ -2802,6 +2842,7 @@ impl Desk {
                 )
                 .child(
                     div()
+                        .flex_1()
                         .text_sm()
                         .text_color(rgb(if self.search_pending {
                             palette().accent
@@ -2811,9 +2852,23 @@ impl Desk {
                         .child(if self.search_pending || self.search_failed {
                             self.notice.clone()
                         } else {
-                            "No songs found".into()
+                            "No results. Try a different song or artist.".into()
                         }),
                 )
+                .when(self.search_failed, |el| {
+                    el.child(
+                        pill_btn(
+                            "retry-search",
+                            "Retry",
+                            false,
+                            cx.listener(|s, _, _, cx| {
+                                s.update_search(true, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .flex_shrink_0(),
+                    )
+                })
                 .into_any_element();
         }
         let history: Vec<SearchHistoryEntry> = self
@@ -3118,6 +3173,110 @@ impl Desk {
             .into_any_element()
     }
 
+    fn start_queue_drag(&mut self, index: usize, position: Point<Pixels>) {
+        self.queue_motion.cancelled_press = false;
+        let counts = [self.queue.len(), self.upcoming.len()];
+        let section = usize::from(index >= counts[0]);
+        let row = index - section * counts[0];
+        let Some(track) = self.track_at(Page::Queue, index) else {
+            return;
+        };
+        let Some(top) = self.track_rows_top[section] else {
+            return;
+        };
+        let row_top = self.queue_motion.rows[section]
+            .row_top(row)
+            .unwrap_or_else(|| px(TRACK_ROW_HEIGHT) * row);
+        let top = top + row_top;
+        self.queue_motion.drag = Some(QueueDrag {
+            source: (section, row),
+            target: (section, row),
+            id: track.id.clone(),
+            start: position,
+            pointer: position,
+            grab_offset: position.y - self.scroll.bounds().top() - self.scroll.offset().y - top,
+            section_tops: self.track_rows_top.map(|top| top.unwrap_or_default()),
+            counts,
+            top,
+            active: false,
+            last_frame: Instant::now(),
+        });
+    }
+
+    pub(crate) fn cancel_queue_drag(&mut self) -> bool {
+        if self.queue_motion.drag.take().is_some() {
+            self.queue_motion.cancelled_press = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn finish_queue_drag(&mut self, position: Point<Pixels>) -> bool {
+        self.queue_motion.cancelled_press = false;
+        let Some(mut drag) = self.queue_motion.drag.take() else {
+            return false;
+        };
+        if !drag.active {
+            return false;
+        }
+        if self.scroll.bounds().contains(&position) && self.queue_drag_is_valid(&drag) {
+            drag.pointer = position;
+            drag.locate(&self.scroll);
+            let to = drag.target.0 * drag.counts[0] + drag.target.1;
+            if let Some(target) = self.track_at(Page::Queue, to) {
+                let target_id = target.id.clone();
+                self.move_queue_track(drag.source_index(), &drag.id, to, &target_id);
+                if drag.source.0 != drag.target.0 {
+                    self.queue_motion.rows = Default::default();
+                    let (section, index) = drag.target;
+                    let top = drag.top - drag.destination_top(section);
+                    self.queue_motion.rows[section].arrive_at(index, top);
+                }
+            }
+        }
+        true
+    }
+
+    fn queue_drag_is_valid(&self, drag: &QueueDrag) -> bool {
+        drag.counts == [self.queue.len(), self.upcoming.len()]
+            && self
+                .track_at(Page::Queue, drag.source_index())
+                .is_some_and(|track| track.id == drag.id)
+    }
+
+    fn update_queue_drag(&mut self, window: &Window) {
+        if self
+            .queue_motion
+            .drag
+            .as_ref()
+            .is_some_and(|drag| !self.queue_drag_is_valid(drag))
+        {
+            self.cancel_queue_drag();
+        }
+        let Some(drag) = self.queue_motion.drag.as_mut().filter(|drag| drag.active) else {
+            return;
+        };
+        let now = Instant::now();
+        let dt = now.duration_since(drag.last_frame).as_secs_f32().min(0.05);
+        drag.last_frame = now;
+        let bounds = self.scroll.bounds();
+        if drag.pointer.x >= bounds.left() && drag.pointer.x <= bounds.right() {
+            let edge = px(48.);
+            let up = (1. - (drag.pointer.y - bounds.top()) / edge).clamp(0., 1.);
+            let down = (1. - (bounds.bottom() - drag.pointer.y) / edge).clamp(0., 1.);
+            let mut offset = self.scroll.offset();
+            let next = (offset.y + px(620.) * ((up - down) * dt))
+                .clamp(-self.scroll.max_offset().height, px(0.));
+            if next != offset.y {
+                offset.y = next;
+                self.scroll.set_offset(offset);
+                window.request_animation_frame();
+            }
+        }
+        drag.locate(&self.scroll);
+    }
+
     fn render_queue_body(
         &mut self,
         compact: bool,
@@ -3125,6 +3284,7 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         profile_scope!("render_queue_body");
+        self.update_queue_drag(window);
         let reduced = self.library.data.lyrics.reduce_motion;
         let queued = self.size_of(Page::Queue);
         if queued > 0 {
@@ -3165,6 +3325,7 @@ impl Desk {
                                         fastrand::shuffle(&mut s.queue);
                                         fastrand::shuffle(&mut s.upcoming);
                                         s.sync_preload();
+                                        s.show_action_notice("Queue shuffled", cx);
                                         cx.notify();
                                     }),
                                 ))
@@ -3180,6 +3341,7 @@ impl Desk {
                                         s.context = Page::Radio;
                                     }
                                     s.sync_preload();
+                                    s.show_action_notice("Queue cleared", cx);
                                     cx.notify();
                                 }),
                             )),
@@ -3195,6 +3357,7 @@ impl Desk {
         let playing_amount = self.queue_motion.now_playing.update(playing, reduced, window);
         if let Some((current, amount)) = self.queue_motion.current.clone().zip(playing_amount) {
             let menu_track = current.clone();
+            let click_menu_track = current.clone();
             let cover = self.covers.get(&current, window, cx);
             let current_artists =
                 Self::artist_links("queue-current-artists", &current.credits_cow(), cx);
@@ -3253,6 +3416,26 @@ impl Desk {
                                 .child(div().text_xs().text_color(rgb(palette().muted)).child(
                                     current_artists,
                                 )),
+                        )
+                        .child(
+                            icon_btn(
+                                "queue-current-more",
+                                Icon::Dots,
+                                15.,
+                                palette().muted,
+                                cx.listener(move |s, event: &ClickEvent, _, cx| {
+                                    s.dialog = Some(Dialog::Track(
+                                        click_menu_track.clone(),
+                                        usize::MAX,
+                                        event.position(),
+                                    ));
+                                    cx.notify();
+                                }),
+                            )
+                            .tooltip(|_, cx| {
+                                cx.new(|_| settings::SidebarTooltip("More options".into()))
+                                    .into()
+                            }),
                         ),
                     reduced,
                 ));
@@ -3278,7 +3461,7 @@ impl Desk {
         }
         let manual = self.render_queue_section(0, compact, reduced, window, cx);
         let upcoming = self.render_queue_section(1, compact, reduced, window, cx);
-        let empty = playing_amount.is_none() && manual.is_none() && upcoming.is_none();
+        let empty = manual.is_none() && upcoming.is_none();
         body = body.children(manual).children(upcoming);
 
         if empty {
@@ -3289,7 +3472,11 @@ impl Desk {
                     .py_8()
                     .text_sm()
                     .text_color(rgb(palette().muted))
-                    .child("Nothing queued yet. Play a playlist or add songs from Search."),
+                    .child(if playing_amount.is_some() {
+                        "Nothing up next. Add songs from any song’s menu."
+                    } else {
+                        "Nothing queued yet. Play a playlist or add songs from Search."
+                    }),
                 reduced,
             ));
         }
@@ -3327,7 +3514,17 @@ impl Desk {
             *occurrence += 1;
             (key, track.clone())
         });
-        let layout = self.queue_motion.rows[section].update(
+        let drag = self.queue_motion.drag.as_ref().filter(|drag| drag.active);
+        let section_top = self.track_rows_top[section].unwrap_or_default();
+        let position = |index| drag.map_or((height * index, false), |drag| {
+            drag.position(section, index, section_top)
+        });
+        let arrangement = drag.map(|drag| motion::RowArrangement {
+            count: source.len() - usize::from(drag.source.0 == section)
+                + usize::from(drag.target.0 == section),
+            position: &position,
+        });
+        let layout = self.queue_motion.rows[section].arrange(
             items,
             &motion::RowGeometry {
                 height,
@@ -3337,6 +3534,7 @@ impl Desk {
             Some(height * range.start..height * range.end),
             reduced,
             window,
+            arrangement,
         );
         let heading = &mut self.queue_motion.headings[section];
         let amount = heading.update(open, reduced, window);
@@ -3388,6 +3586,33 @@ impl Desk {
         Some(div().flex().flex_col().children(heading).child(list))
     }
 
+    fn scroll_main(
+        &mut self,
+        event: &gpui::ScrollWheelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let coarse = matches!(event.delta, gpui::ScrollDelta::Lines(lines)
+            if lines.x == 0. && lines.y != 0. && lines.y.fract() == 0.);
+        let limit = self.scroll.max_offset().height;
+        if !coarse
+            || self.library.data.lyrics.reduce_motion
+            || self.queue_motion.drag.is_some()
+            || limit <= px(0.)
+        {
+            self.main_wheel = None;
+            return;
+        }
+
+        cx.stop_propagation();
+        let delta = event.delta.pixel_delta(window.line_height()).y;
+        self.main_wheel =
+            WheelMotion::retarget(self.main_wheel.take(), self.scroll.offset().y, limit, delta);
+        if self.main_wheel.is_some() {
+            App::notify(cx, self.panes.main.entity_id());
+        }
+    }
+
     fn render_main(
         &mut self,
         compact: bool,
@@ -3396,6 +3621,13 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         profile_scope!("render_main");
+        if let Some(motion) = &mut self.main_wheel {
+            if !self.library.data.lyrics.reduce_motion && motion.advance(&self.scroll) {
+                window.request_animation_frame();
+            } else {
+                self.main_wheel = None;
+            }
+        }
         let mut content = div().flex().flex_col().pb_6().pt(px(30.));
         let content = match self.page {
             Page::Home => self.render_home(compact, side_width, window, cx),
@@ -3446,7 +3678,7 @@ impl Desk {
                     );
                 }
                 let count = self.list(page).len();
-                if count == 0 {
+                if count == 0 && (page != Page::Downloads || self.pending_downloads.is_empty()) {
                     let empty_msg = match page {
                         Page::Liked => "Songs you like will appear here.",
                         Page::Playlist(_) => "Search for songs and add them to this playlist.",
@@ -3470,7 +3702,7 @@ impl Desk {
                             .text_color(rgb(palette().muted))
                             .child(empty_msg),
                     ));
-                } else {
+                } else if count > 0 {
                     let table = div()
                         .child(motion::reveal_at(
                             download_empty_reveal,
@@ -3492,10 +3724,17 @@ impl Desk {
             .when(self.page != Page::Home, |el| el.bg(rgb(palette().panel)))
             .overflow_y_scroll()
             .child(
-                div().w_full().child(self.navigation_motion.render(
-                    content,
-                    self.library.data.lyrics.reduce_motion,
-                )),
+                div()
+                    .w_full()
+                    // This listener bubbles before the enclosing native scroll container.
+                    .on_scroll_wheel(cx.listener(Self::scroll_main))
+                    .capture_any_mouse_down(cx.listener(|s, _, _, _| {
+                        s.main_wheel = None;
+                    }))
+                    .child(self.navigation_motion.render(
+                        content,
+                        self.library.data.lyrics.reduce_motion,
+                    )),
             );
         if self.page == Page::Profile {
             let preview = self.render_genre_preview(window, cx);
@@ -3866,6 +4105,11 @@ impl Desk {
             self.raf_requested = true;
         }
 
+        let play_label = if self.state.playing {
+            "Pause (Space)"
+        } else {
+            "Play (Space)"
+        };
         let controls = div()
             .flex()
             .items_center()
@@ -3903,7 +4147,7 @@ impl Desk {
                     }),
                 )
                 .tooltip(|_, cx| {
-                    cx.new(|_| settings::SidebarTooltip("Previous".into()))
+                    cx.new(|_| settings::SidebarTooltip("Previous (Ctrl+←)".into()))
                         .into()
                 }),
             )
@@ -3924,6 +4168,11 @@ impl Desk {
                     .justify_center()
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(palette().accent_hover)))
+                    .active(|s| s.bg(rgb(palette().accent)).shadow_sm())
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| settings::SidebarTooltip(play_label.into()))
+                            .into()
+                    })
                     .child(playback_glyph(
                         self.state.playing,
                         18.,
@@ -3948,7 +4197,7 @@ impl Desk {
                     }),
                 )
                 .tooltip(|_, cx| {
-                    cx.new(|_| settings::SidebarTooltip("Next".into()))
+                    cx.new(|_| settings::SidebarTooltip("Next (Ctrl+→)".into()))
                         .into()
                 }),
             )
@@ -4003,6 +4252,14 @@ impl Desk {
         let seeking = matches!(self.drag, Some(Drag::Seek));
         let seek_hover = self.seek_hover_motion.clone();
         let seek_enabled = self.state.track.is_some() && duration > 0.;
+        let preview_ratio = seek_enabled
+            .then(|| {
+                self.drag_seek
+                    .map(|target| target / duration)
+                    .or(self.seek_preview)
+            })
+            .flatten()
+            .filter(|_| self.dialog.is_none());
         let seek_entity = cx.entity();
         let seek_bar = div()
             .flex_1()
@@ -4016,25 +4273,49 @@ impl Desk {
             .child(
                 div()
                     .id("seek-hit")
+                    .relative()
                     .w_full()
                     .h(px(16.))
                     .flex()
                     .items_center()
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|s, e: &gpui::MouseDownEvent, _, cx| {
-                            if s.state.track.is_some()
-                                && s.state.duration > 0.
-                                && let Some(b) = s.seek_bar.get()
-                            {
-                                let target = ratio_for_x(b, e.position.x) * s.state.duration;
-                                s.drag = Some(Drag::Seek);
-                                s.drag_seek = Some(target);
-                                cx.notify();
-                            }
-                        }),
-                    )
+                    .when(seek_enabled, |el| {
+                        el.cursor_pointer()
+                            .on_mouse_move(cx.listener(|s, e: &gpui::MouseMoveEvent, _, cx| {
+                                if s.drag.is_none()
+                                    && let Some(bounds) = s.seek_bar.get()
+                                {
+                                    let ratio = ratio_for_x(bounds, e.position.x);
+                                    if s.seek_preview.is_none_or(|previous| {
+                                        ((ratio - previous).abs()
+                                            * f64::from(f32::from(bounds.size.width)))
+                                            >= 1.
+                                    }) {
+                                        s.seek_preview = Some(ratio);
+                                        App::notify(cx, s.panes.transport.entity_id());
+                                    }
+                                }
+                            }))
+                            .on_hover(cx.listener(|s, hovered: &bool, _, cx| {
+                                if !hovered && s.seek_preview.take().is_some() {
+                                    App::notify(cx, s.panes.transport.entity_id());
+                                }
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|s, e: &gpui::MouseDownEvent, _, cx| {
+                                    if s.state.track.is_some()
+                                        && s.state.duration > 0.
+                                        && let Some(b) = s.seek_bar.get()
+                                    {
+                                        let target =
+                                            ratio_for_x(b, e.position.x) * s.state.duration;
+                                        s.drag = Some(Drag::Seek);
+                                        s.drag_seek = Some(target);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                    })
                     .child(
                         gpui::canvas(
                             |_, _, _| {},
@@ -4104,7 +4385,31 @@ impl Desk {
                         )
                         .w_full()
                         .h(px(16.)),
-                    ),
+                    )
+                    .when_some(preview_ratio, |el, ratio| {
+                        let width = self.seek_bar.get().map_or(px(0.), |b| b.size.width);
+                        let half = px(29.);
+                        let center = (width * ratio as f32).clamp(half, (width - half).max(half));
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(-66.))
+                                .left(center - half)
+                                .w(half * 2.)
+                                .h(px(22.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(rgb(palette().outline))
+                                .bg(rgb(palette().modal))
+                                .shadow_sm()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(text_px(11.5))
+                                .text_color(rgb(palette().text))
+                                .child(timestamp(duration * ratio)),
+                        )
+                    }),
             );
 
         let time_label = || {
@@ -4140,12 +4445,28 @@ impl Desk {
                     .child(
                         time_label()
                             .id("bar-duration-toggle")
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(rgb(palette().text)))
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.show_remaining = !s.show_remaining;
-                                cx.notify();
-                            }))
+                            .when(duration > 0., |el| {
+                                let remaining = self.show_remaining;
+                                el.cursor_pointer()
+                                    .hover(|s| s.text_color(rgb(palette().text)))
+                                    .tooltip(move |_, cx| {
+                                        cx.new(|_| {
+                                            settings::SidebarTooltip(
+                                                if remaining {
+                                                    "Show total time"
+                                                } else {
+                                                    "Show remaining time"
+                                                }
+                                                .into(),
+                                            )
+                                        })
+                                        .into()
+                                    })
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        s.show_remaining = !s.show_remaining;
+                                        cx.notify();
+                                    }))
+                            })
                             .child(motion::reveal(
                                 ("duration-mode", usize::from(self.show_remaining)),
                                 div().child(end_time),
@@ -4258,7 +4579,7 @@ impl Desk {
                     }),
                 )
                 .tooltip(|_, cx| {
-                    cx.new(|_| settings::SidebarTooltip("Lyrics theater".into()))
+                    cx.new(|_| settings::SidebarTooltip("Lyrics theater (Ctrl+Shift+L)".into()))
                         .into()
                 }),
             )
@@ -4275,16 +4596,14 @@ impl Desk {
                     },
                     self.page == Page::Queue,
                     cx.listener(|s, _, _, cx| {
-                        let target = if s.page == Page::Queue {
-                            Page::Home
-                        } else {
-                            Page::Queue
-                        };
-                        s.navigate(target);
+                        s.toggle_panel(Page::Queue);
                         cx.notify();
                     }),
                 )
-                .tooltip(|_, cx| cx.new(|_| settings::SidebarTooltip("Queue".into())).into()),
+                .tooltip(|_, cx| {
+                    cx.new(|_| settings::SidebarTooltip("Queue (Ctrl+Shift+Q)".into()))
+                        .into()
+                }),
             )
             .child(
                 div()
@@ -4317,7 +4636,12 @@ impl Desk {
                     move |_, cx| {
                         cx.new(|_| {
                             settings::SidebarTooltip(
-                                if muted { "Unmute" } else { "Mute" }.into(),
+                                if muted {
+                                    "Unmute (Ctrl+M)"
+                                } else {
+                                    "Mute (Ctrl+M)"
+                                }
+                                .into(),
                             )
                         })
                         .into()
@@ -5071,6 +5395,7 @@ impl Desk {
                     && self
                         .track_at(self.page, i)
                         .is_some_and(|track| track.id == t.id);
+                let queued = self.page == Page::Queue && removable;
                 let release = self.album_for_track(&t);
                 let album_artist = t.artist.clone();
                 let song_link = format!("https://music.youtube.com/watch?v={}", t.id);
@@ -5130,7 +5455,11 @@ impl Desk {
                         Icon::Play,
                         palette().text,
                         Box::new(move |s, _| {
-                            s.play(t1.clone());
+                            if queued {
+                                s.play_track_row(Page::Queue, i, &t1.id);
+                            } else {
+                                s.play(t1.clone());
+                            }
                             s.dialog = None;
                         }),
                     ))
@@ -5139,9 +5468,23 @@ impl Desk {
                         "Play next".into(),
                         Icon::Queue,
                         palette().text,
-                        Box::new(move |s, _| {
-                            s.queue.insert(0, t2.clone());
-                            s.sync_preload();
+                        Box::new(move |s, cx| {
+                            if queued {
+                                let queue_len = s.queue.len();
+                                if !s
+                                    .track_at(Page::Queue, i)
+                                    .is_some_and(|track| track.id == t2.id)
+                                {
+                                    s.dialog = None;
+                                    return;
+                                }
+                                if i < queue_len {
+                                    s.queue.remove(i);
+                                } else {
+                                    s.upcoming.remove(i - queue_len);
+                                }
+                            }
+                            s.enqueue(t2.clone(), true, cx);
                             s.dialog = None;
                         }),
                     ))
@@ -5150,9 +5493,8 @@ impl Desk {
                         "Add to queue".into(),
                         Icon::Plus,
                         palette().text,
-                        Box::new(move |s, _| {
-                            s.queue.push(t3.clone());
-                            s.sync_preload();
+                        Box::new(move |s, cx| {
+                            s.enqueue(t3.clone(), false, cx);
                             s.dialog = None;
                         }),
                     ))
@@ -5165,8 +5507,17 @@ impl Desk {
                         },
                         Icon::Heart(liked),
                         if liked { palette().accent } else { palette().text },
-                        Box::new(move |s, _| {
-                            s.like(t4.clone());
+                        Box::new(move |s, cx| {
+                            if s.like(t4.clone()) {
+                                s.show_action_notice(
+                                    if s.is_liked(&t4.id) {
+                                        "Saved to Liked Songs"
+                                    } else {
+                                        "Removed from Liked Songs"
+                                    },
+                                    cx,
+                                );
+                            }
                             s.dialog = None;
                         }),
                     ))
@@ -5199,7 +5550,7 @@ impl Desk {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                                 song_link.clone(),
                             ));
-                            s.add_notification("Song link copied".into());
+                            s.show_action_notice("Song link copied", cx);
                             s.dialog = None;
                         }),
                     ))
@@ -5213,11 +5564,11 @@ impl Desk {
                             },
                             Icon::Download,
                             palette().text,
-                            Box::new(move |s, _| {
+                            Box::new(move |s, cx| {
                                 if downloaded {
                                     s.remove_download(&download_track);
                                 } else {
-                                    s.download(download_track.clone());
+                                    s.download(download_track.clone(), cx);
                                 }
                             }),
                         ))
@@ -5460,7 +5811,7 @@ impl Desk {
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(palette().hover)))
                             .on_click(cx.listener(move |s, _, _, cx| {
-                                s.add_to(id, t_add.clone());
+                                s.add_to(id, t_add.clone(), cx);
                                 cx.notify();
                             }))
                             .child(div().text_sm().truncate().child(name))
@@ -5732,6 +6083,27 @@ impl Render for Desk {
                 .child(motion::pointer_events(strip.opacity(amount), show_mini))
         });
         let dialog = self.render_dialog(window, cx);
+        let action_notice = self.action_notice.as_ref().map(|(message, _)| {
+            let inset = px(86.) + (px(54.) + gpui::px(1.)) * mini_amount.unwrap_or(0.);
+            div()
+                .absolute()
+                .left(px(20.))
+                .bottom(inset)
+                .child(motion::reveal(
+                    ("action-notice", crate::key_hash(message)),
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(palette().outline))
+                        .bg(rgb(palette().modal))
+                        .shadow_md()
+                        .text_sm()
+                        .child(message.clone()),
+                    self.library.data.lyrics.reduce_motion,
+                ))
+        });
 
         if self.state.playing && !self.raf_requested {
             let smooth_progress = !self.benchmark || self.benchmark_foreground;
@@ -5775,38 +6147,63 @@ impl Render for Desk {
             .flex_col()
             .on_key_down(cx.listener(Self::key))
             .on_mouse_move(
-                cx.listener(|s, e: &gpui::MouseMoveEvent, window, cx| match s.drag {
-                    Some(Drag::Seek) => {
-                        if let Some(b) = s.seek_bar.get()
-                            && s.state.duration > 0.
-                        {
-                            s.drag_seek = Some(ratio_for_x(b, e.position.x) * s.state.duration);
+                cx.listener(|s, e: &gpui::MouseMoveEvent, window, cx| {
+                    if let Some(drag) = s.queue_motion.drag.as_mut() {
+                        if !e.dragging() {
+                            s.cancel_queue_drag();
                             cx.notify();
-                        }
-                    }
-                    Some(Drag::Volume) => {
-                        if let Some(b) = s.vol_bar.get() {
-                            s.change_volume(ratio_for_x(b, e.position.x));
-                            cx.notify();
-                        }
-                    }
-                    Some(Drag::Sidebar { start, width }) => {
-                        if e.dragging() {
-                            s.update_sidebar_drag(start, width, e.position.x, window);
                         } else {
-                            s.drag = None;
-                            s.finish_sidebar_drag();
+                            drag.pointer = e.position;
+                            if (drag.pointer - drag.start).magnitude() >= f64::from(px(5.)) {
+                                drag.active = true;
+                            }
+                            if drag.active {
+                                App::notify(cx, s.panes.main.entity_id());
+                            }
                         }
-                        cx.notify();
+                        return;
                     }
-                    None => {
-                        let lyrics = &s.library.data.lyrics;
-                        if s.page == Page::Lyrics
-                            && s.state.playing
-                            && lyrics.look.interactive
-                            && !lyrics.reduce_motion
-                        {
+                    match s.drag {
+                        Some(Drag::Seek) => {
+                            if !e.dragging() {
+                                s.drag = None;
+                                s.drag_seek = None;
+                                cx.notify();
+                            } else if let Some(b) = s.seek_bar.get()
+                                && s.state.duration > 0.
+                            {
+                                s.drag_seek = Some(ratio_for_x(b, e.position.x) * s.state.duration);
+                                cx.notify();
+                            }
+                        }
+                        Some(Drag::Volume) => {
+                            if !e.dragging() {
+                                s.drag = None;
+                                s.save_playback_preferences();
+                                cx.notify();
+                            } else if let Some(b) = s.vol_bar.get() {
+                                s.change_volume(ratio_for_x(b, e.position.x));
+                                cx.notify();
+                            }
+                        }
+                        Some(Drag::Sidebar { start, width }) => {
+                            if e.dragging() {
+                                s.update_sidebar_drag(start, width, e.position.x, window);
+                            } else {
+                                s.drag = None;
+                                s.finish_sidebar_drag();
+                            }
                             cx.notify();
+                        }
+                        None => {
+                            let lyrics = &s.library.data.lyrics;
+                            if s.page == Page::Lyrics
+                                && s.state.playing
+                                && lyrics.look.interactive
+                                && !lyrics.reduce_motion
+                            {
+                                cx.notify();
+                            }
                         }
                     }
                 }),
@@ -5814,40 +6211,47 @@ impl Render for Desk {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(
-                    |s, e: &gpui::MouseUpEvent, window, cx| match s.drag.take() {
-                        Some(Drag::Seek) => {
-                            let target = s
-                                .seek_bar
-                                .get()
-                                .map(|b| ratio_for_x(b, e.position.x) * s.state.duration)
-                                .or(s.drag_seek.take());
-                            s.drag_seek = None;
-                            if let Some(target) = target.filter(|_| s.state.track.is_some()) {
-                                s.state.position = target;
-                                s.updated = std::time::Instant::now();
-                                let _ = s.player.send(Message::SeekTo(target));
+                    |s, e: &gpui::MouseUpEvent, window, cx| {
+                        if s.finish_queue_drag(e.position) {
+                            cx.notify();
+                            return;
+                        }
+                        match s.drag.take() {
+                            Some(Drag::Seek) => {
+                                let target = s
+                                    .seek_bar
+                                    .get()
+                                    .map(|b| ratio_for_x(b, e.position.x) * s.state.duration)
+                                    .or(s.drag_seek.take());
+                                s.drag_seek = None;
+                                if let Some(target) = target {
+                                    s.seek_to(target);
+                                }
+                                cx.notify();
                             }
-                            cx.notify();
-                        }
-                        Some(Drag::Volume) => {
-                            if let Some(b) = s.vol_bar.get() {
-                                s.change_volume(ratio_for_x(b, e.position.x));
+                            Some(Drag::Volume) => {
+                                if let Some(b) = s.vol_bar.get() {
+                                    s.change_volume(ratio_for_x(b, e.position.x));
+                                }
+                                s.save_playback_preferences();
+                                cx.notify();
                             }
-                            s.save_playback_preferences();
-                            cx.notify();
+                            Some(Drag::Sidebar { start, width }) => {
+                                s.update_sidebar_drag(start, width, e.position.x, window);
+                                s.finish_sidebar_drag();
+                                cx.notify();
+                            }
+                            None => {}
                         }
-                        Some(Drag::Sidebar { start, width }) => {
-                            s.update_sidebar_drag(start, width, e.position.x, window);
-                            s.finish_sidebar_drag();
-                            cx.notify();
-                        }
-                        None => {}
                     },
                 ),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|s, e: &gpui::MouseUpEvent, window, cx| {
+                    if s.finish_queue_drag(e.position) {
+                        cx.notify();
+                    }
                     if let Some(Drag::Sidebar { start, width }) = s.drag {
                         s.drag = None;
                         s.update_sidebar_drag(start, width, e.position.x, window);
@@ -5875,6 +6279,9 @@ impl Render for Desk {
                     .when_some(mini_lyrics, |el, lyrics| el.child(lyrics))
                     .child(player_bar),
             )
+            .when_some(action_notice, |el, notice| {
+                el.child(motion::pointer_events(notice, false))
+            })
             .when_some(dialog, |el, d| el.child(d))
     }
 }

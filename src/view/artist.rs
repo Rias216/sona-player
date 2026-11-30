@@ -531,23 +531,37 @@ impl Desk {
 
         let mut body = div().flex().flex_col().pb_6().child(hero).child(actions);
 
-        if let Some((error, amount)) = error_layout {
+        if let Some((_, amount)) = error_layout {
+            let retry_available = self.artists[&key].error.is_some() && !loading;
             let notice = div().pt_2().child(
                 surface()
                     .mx_6()
                     .px_4()
                     .py_3()
-                    .text_xs()
-                    .text_color(rgb(palette().muted))
-                    .child(format!(
-                        "Could not load full YouTube Music profile ({error}). Showing available tracks."
-                    )),
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().flex_1().text_xs().text_color(rgb(palette().muted)).child(
+                        if track_count > 0 {
+                            "Couldn’t load the full artist profile. Available songs are listed below."
+                        } else {
+                            "Couldn’t load this artist profile."
+                        },
+                    ))
+                    .when(retry_available, |el| {
+                        el.child(pill_btn("retry-artist", "Retry", false, cx.listener(move |s, _, _, cx| {
+                            if let Some(artist) = s.artists.get(&key) {
+                                s.prepare_artist(artist.name.clone(), artist.browse_id.clone(), None, true);
+                                cx.notify();
+                            }
+                        })).flex_shrink_0())
+                    }),
             );
             body = body.child(self.artists[&key].error_motion.render(
                 "artist-error",
                 notice,
                 amount,
-                false,
+                retry_available,
                 reduced,
             ));
         }
@@ -1022,12 +1036,37 @@ impl Desk {
                     .p_6()
                     .text_sm()
                     .text_color(rgb(palette().muted))
-                    .child(if let Some(error) = error {
-                        format!("Could not load album tracks ({error}).")
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().flex_1().child(if error.is_some() {
+                        "Couldn’t load album tracks."
                     } else if loading {
-                        "Loading album tracks…".into()
+                        "Loading album tracks…"
                     } else {
-                        "No tracks found for this album.".into()
+                        "No tracks found for this album."
+                    }))
+                    .when(error.is_some(), |el| {
+                        el.child(
+                            pill_btn(
+                                "retry-album",
+                                "Retry",
+                                false,
+                                cx.listener(move |s, _, _, cx| {
+                                    if let Some(album) = s.albums.get(&key) {
+                                        let release = ArtistRelease {
+                                            browse_id: album.browse_id.clone(),
+                                            title: album.title.clone(),
+                                            subtitle: album.subtitle.clone(),
+                                            thumbnail: album.cover.clone(),
+                                        };
+                                        s.prepare_album(release, album.artist.clone(), true);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .flex_shrink_0(),
+                        )
                     }),
             ));
         } else {

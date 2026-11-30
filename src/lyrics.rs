@@ -589,15 +589,7 @@ impl Desk {
     }
 
     pub fn toggle_lyrics(&mut self) {
-        if self.page == Page::Lyrics && !self.history.is_empty() {
-            self.travel(true);
-        } else {
-            self.navigate(if self.page == Page::Lyrics {
-                Page::Home
-            } else {
-                Page::Lyrics
-            });
-        }
+        self.toggle_panel(Page::Lyrics);
     }
 
     pub fn commit_lyrics_offset(&mut self) {

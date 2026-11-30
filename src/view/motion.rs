@@ -1,7 +1,7 @@
 use gpui::{
     AnyElement, App, Bounds, Corners, Div, Element, ElementId, GlobalElementId, Hsla,
     InspectorElementId, InteractiveElement, IntoElement, LayoutId, ParentElement, Pixels, Point,
-    Stateful, Styled, Window, point, px,
+    Stateful, Styled, Window, point, prelude::FluentBuilder, px,
 };
 use std::{
     cell::Cell,
@@ -175,6 +175,48 @@ impl Tween {
     }
 }
 
+pub(crate) struct WheelMotion {
+    tween: Tween,
+    shown: Pixels,
+}
+
+impl WheelMotion {
+    pub(super) fn retarget(
+        previous: Option<Self>,
+        shown: Pixels,
+        limit: Pixels,
+        delta: Pixels,
+    ) -> Option<Self> {
+        let current = f32::from(shown);
+        let delta = f32::from(delta);
+        let base = previous
+            .filter(|motion| {
+                motion.shown == shown
+                    && (motion.tween.target - current) * delta > 0.
+            })
+            .map_or(current, |motion| motion.tween.target);
+        let target = (base + delta).clamp(-f32::from(limit), 0.);
+        if target == current {
+            return None;
+        }
+        let mut tween = Tween::new(current);
+        tween.update(target, 0.105, false);
+        Some(Self { tween, shown })
+    }
+
+    pub(super) fn advance(&mut self, scroll: &gpui::ScrollHandle) -> bool {
+        let mut offset = scroll.offset();
+        if offset.y != self.shown {
+            return false;
+        }
+        let min = -scroll.max_offset().height;
+        self.shown = px(self.tween.sample()).clamp(min, px(0.));
+        offset.y = self.shown;
+        scroll.set_offset(offset);
+        self.shown != px(self.tween.target).clamp(min, px(0.))
+    }
+}
+
 pub(super) struct RowGeometry {
     pub height: Pixels,
     pub gap: Pixels,
@@ -185,6 +227,7 @@ pub(super) struct RowGeometry {
 pub(super) struct RowReflow<T> {
     height: Option<Tween>,
     rows: HashMap<u64, ReflowRow<T>>,
+    arrival: Option<(usize, Pixels)>,
 }
 
 impl<T> Default for RowReflow<T> {
@@ -192,6 +235,7 @@ impl<T> Default for RowReflow<T> {
         Self {
             height: None,
             rows: HashMap::new(),
+            arrival: None,
         }
     }
 }
@@ -216,6 +260,12 @@ struct PlacedRow<T> {
     top: Pixels,
     opacity: f32,
     active: bool,
+    lifted: bool,
+}
+
+pub(super) struct RowArrangement<'a> {
+    pub count: usize,
+    pub position: &'a dyn Fn(usize) -> (Pixels, bool),
 }
 
 impl<T: Clone> RowReflow<T> {
@@ -227,8 +277,34 @@ impl<T: Clone> RowReflow<T> {
         reduced: bool,
         window: &Window,
     ) -> ReflowLayout<T> {
+        self.arrange(items, geometry, visible, reduced, window, None)
+    }
+
+    pub(super) fn row_top(&self, index: usize) -> Option<Pixels> {
+        self.rows
+            .values()
+            .find(|row| row.active && row.index == index)
+            .map(|row| px(row.position.sample()))
+    }
+
+    pub(super) fn arrive_at(&mut self, index: usize, top: Pixels) {
+        self.arrival = Some((index, top));
+    }
+
+    pub(super) fn arrange(
+        &mut self,
+        items: impl ExactSizeIterator<Item = (u64, T)>,
+        geometry: &RowGeometry,
+        visible: Option<Range<Pixels>>,
+        reduced: bool,
+        window: &Window,
+        arrangement: Option<RowArrangement<'_>>,
+    ) -> ReflowLayout<T> {
         let stride = geometry.height + geometry.gap;
-        let extent = f32::from((stride * items.len() - geometry.gap).max(px(0.)));
+        let count = arrangement
+            .as_ref()
+            .map_or_else(|| items.len(), |layout| layout.count);
+        let extent = f32::from((stride * count - geometry.gap).max(px(0.)));
         let mounted = self.height.is_some();
         let height = self
             .height
@@ -237,36 +313,55 @@ impl<T: Clone> RowReflow<T> {
         for row in self.rows.values_mut() {
             row.active = false;
         }
+        let arrival = self.arrival.take();
         for (index, (key, content)) in items.enumerate() {
             if let Some(row) = self.rows.get_mut(&key) {
                 row.content = content;
                 row.index = index;
                 row.active = true;
             } else {
-                self.rows.insert(key, ReflowRow {
-                    content,
-                    index,
-                    active: true,
-                    position: Tween::new(f32::from(stride * index)),
-                    opacity: Tween::new(f32::from(!mounted)),
-                });
+                let top = arrival
+                    .filter(|(row, _)| *row == index)
+                    .map_or(stride * index, |(_, top)| top);
+                self.rows.insert(
+                    key,
+                    ReflowRow {
+                        content,
+                        index,
+                        active: true,
+                        position: Tween::new(f32::from(top)),
+                        opacity: Tween::new(f32::from(!mounted)),
+                    },
+                );
             }
         }
         let mut moving = height != extent;
         let mut rows = Vec::new();
         self.rows.retain(|&key, row| {
             let target_opacity = f32::from(row.active);
-            let opacity = row.opacity.update(target_opacity, geometry.duration, reduced);
+            let opacity = row
+                .opacity
+                .update(target_opacity, geometry.duration, reduced);
             if !row.active && opacity == 0. {
                 return false;
             }
-            let target_top = f32::from(stride * row.index);
-            let top = row.position.update(target_top, geometry.duration, reduced);
+            let (position, lifted) = arrangement
+                .as_ref()
+                .filter(|_| row.active)
+                .map_or((stride * row.index, false), |layout| {
+                    (layout.position)(row.index)
+                });
+            let target_top = f32::from(position);
+            let top = row
+                .position
+                .update(target_top, geometry.duration, reduced || lifted);
             moving |= top != target_top || opacity != target_opacity;
             let top = px(top);
-            if visible.as_ref().is_none_or(|range| {
-                top < range.end && top + geometry.height > range.start
-            }) {
+            if lifted
+                || visible
+                    .as_ref()
+                    .is_none_or(|range| top < range.end && top + geometry.height > range.start)
+            {
                 rows.push(PlacedRow {
                     key,
                     content: row.content.clone(),
@@ -274,6 +369,7 @@ impl<T: Clone> RowReflow<T> {
                     top,
                     opacity,
                     active: row.active,
+                    lifted,
                 });
             }
             true
@@ -282,7 +378,10 @@ impl<T: Clone> RowReflow<T> {
             window.request_animation_frame();
         }
         rows.sort_by_key(|row| (row.active, row.index, row.key));
-        ReflowLayout { height: px(height), rows }
+        ReflowLayout {
+            height: px(height),
+            rows,
+        }
     }
 }
 
@@ -292,14 +391,15 @@ impl<T> ReflowLayout<T> {
     }
 
     pub fn render(self, mut contents: impl FnMut(u64, usize, T) -> AnyElement) -> Div {
+        let has_lifted_row = self.rows.iter().any(|row| row.lifted);
         gpui::div()
             .relative()
             .w_full()
             .h(self.height)
             .flex_shrink_0()
-            .overflow_hidden()
+            .when(!has_lifted_row, |el| el.overflow_hidden())
             .children(self.rows.into_iter().map(|row| {
-                gpui::div()
+                let element = gpui::div()
                     .id(("reflow-row", row.key))
                     .absolute()
                     .top(row.top)
@@ -308,8 +408,13 @@ impl<T> ReflowLayout<T> {
                     .opacity(row.opacity)
                     .child(pointer_events(
                         contents(row.key, row.index, row.content),
-                        row.active && row.opacity > 0.,
-                    ))
+                        row.active && row.opacity > 0. && !row.lifted,
+                    ));
+                if row.lifted {
+                    gpui::deferred(element).into_any_element()
+                } else {
+                    element.into_any_element()
+                }
             }))
     }
 }

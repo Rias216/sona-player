@@ -2238,6 +2238,8 @@ impl Desk {
         let controls = self.lyrics_settings_controls(false, Some(tab), cx);
         home::surface()
             .id("theater-appearance-panel")
+            .font_family(self.library.data.ui_font.family())
+            .text_color(rgb(palette().text))
             .absolute()
             .top(px(54.))
             .right(px(THEATER_SETTINGS_MARGIN))
@@ -2826,17 +2828,29 @@ impl Desk {
             let entry = track
                 .as_ref()
                 .and_then(|track| self.lyrics.entry(&track.id));
-            content = content.child(Self::theater_empty(
-                match entry {
-                    _ if track.is_none() => "Play a song to see lyrics",
-                    Some(entry) if entry.loading() => "Finding lyrics…",
-                    Some(entry) if entry.failed() => {
-                        "Lyrics couldn’t load. Use Refresh to try again."
-                    }
-                    _ => "No lyrics available for this track",
-                },
-                window,
-            ));
+            let failed = entry.is_some_and(|entry| entry.failed());
+            content = content.child(
+                Self::theater_empty(
+                    match entry {
+                        _ if track.is_none() => "Play a song to see lyrics",
+                        Some(entry) if entry.loading() => "Finding lyrics…",
+                        Some(entry) if entry.failed() => "Couldn’t load lyrics",
+                        _ => "No lyrics available for this track",
+                    },
+                    window,
+                )
+                .when(failed, |el| {
+                    el.child(theater_button(
+                        "retry-lyrics",
+                        "Retry",
+                        false,
+                        cx.listener(|s, _, _, cx| {
+                            s.ensure_lyrics(true);
+                            cx.notify();
+                        }),
+                    ))
+                }),
+            );
         }
         pane.child(motion::reveal_at(version_reveal, content))
             .child(controls)
@@ -3195,11 +3209,7 @@ impl Desk {
                             if s.theater.timing {
                                 s.theater.selected = Some(index);
                             } else {
-                                let target =
-                                    (time + timing_offset).clamp(0., s.state.duration.max(0.));
-                                s.state.position = target;
-                                s.updated = Instant::now();
-                                let _ = s.player.send(Message::SeekTo(target));
+                                s.seek_to(time + timing_offset);
                             }
                             cx.notify();
                         }))
