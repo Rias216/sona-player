@@ -134,6 +134,19 @@ impl WrappedLine {
         window: &mut Window,
         cx: &mut App,
     ) -> Result<()> {
+        self.paint_with_decoration(origin, line_height, align, bounds, None, window, cx)
+    }
+
+    pub(crate) fn paint_with_decoration(
+        &self,
+        origin: Point<Pixels>,
+        line_height: Pixels,
+        align: TextAlign,
+        bounds: Option<Bounds<Pixels>>,
+        decoration: Option<DecorationRun>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<()> {
         let align_width = match bounds {
             Some(bounds) => Some(bounds.size.width),
             None => self.layout.wrap_width,
@@ -145,7 +158,9 @@ impl WrappedLine {
             line_height,
             align,
             align_width,
-            &self.decoration_runs,
+            decoration
+                .as_ref()
+                .map_or(self.decoration_runs.as_slice(), std::slice::from_ref),
             &self.wrap_boundaries,
             window,
             cx,

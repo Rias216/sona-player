@@ -4,9 +4,9 @@ Sona is a desktop music player for Windows, built in Rust with GPUI. It plays
 streamed YouTube audio, downloaded/local files and a local library, with a
 GPU-rendered interface, lyrics, Discord presence and offline downloads.
 
-This repository produces a **portable, self-contained `sona.exe`**: no
-installer, application-side DLLs or Visual C++ Redistributable are required.
-Windows system DLLs, media components and display/audio drivers remain required.
+This repository produces a **portable, self-contained `sona.exe`**, with an
+optional Windows installer. Windows system DLLs, media components and
+display/audio drivers remain required.
 
 ## Requirements
 
@@ -29,8 +29,10 @@ certificate before public distribution.
 
 ## Run
 
-After building, run `target\x86_64-pc-windows-msvc\release\sona.exe`,
-or copy the executable to a folder of your choice.
+Double-click `build-and-run.bat` to build and launch Sona. The batch window
+prints the full path to `target\x86_64-pc-windows-msvc\release\sona.exe` and
+stays open while Sona runs. You can run that executable directly or copy it
+to a folder of your choice.
 
 The application stores its data in:
 
@@ -53,9 +55,10 @@ tracks. If entries will be skipped, review the count before saving. Select
 entries from Spotify’s public preview against YouTube Music.
 
 Set `SONA_DATA_DIR` to use a different directory. On first run, an existing
-`%LOCALAPPDATA%\MusicDesk\library.json` is migrated automatically. To uninstall,
-delete the application folder and `%LOCALAPPDATA%\Sona`; the portable version
-creates no installation registry entries or services.
+`%LOCALAPPDATA%\MusicDesk\library.json` is migrated automatically. Remove a
+portable copy by deleting its application folder, or remove an installed copy
+from Windows Settings. Delete `%LOCALAPPDATA%\Sona` separately if you also want
+to remove your library and downloads.
 
 ## Compatibility diagnostics
 
@@ -130,6 +133,17 @@ Build details:
 - GPUI's shader compiler is a build-time dependency only. If `fxc.exe` is not on
   PATH, set `GPUI_FXC_PATH` to the compiler from your installed Windows SDK.
   The published crate also checks SDK 10.0.26100.0's default installation path.
+
+## Building the installer and ZIP
+
+Install Inno Setup 6 and double-click `build-installer-and-zip.bat`. For a
+custom compiler location, set `ISCC_PATH` to the full path to `ISCC.exe`.
+The batch file builds the release and writes both packages to `dist\`, using
+the version in `Cargo.toml`.
+
+- `Sona-<version>-win64-setup.exe` installs Sona for the current user.
+- `Sona-<version>-win64.zip` contains `sona.exe` and its accompanying notices
+  and license files. Extract the ZIP to use the portable copy.
 
 ## Portability audit
 

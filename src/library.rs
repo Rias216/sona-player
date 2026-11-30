@@ -9,7 +9,7 @@ use std::{
     io::{BufWriter, Write},
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, OnceLock},
     thread::{self, JoinHandle},
     time::{Duration, SystemTime},
 };
@@ -263,6 +263,8 @@ pub struct ListenerProfile {
     pub banner_collage: ProfileImageBytes,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub banner_style: Option<ListenerBanner>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub overview_order: Vec<OverviewPanel>,
     pub tracks: Shared<std::collections::HashMap<String, Track>>,
     #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub recording_genres: Shared<std::collections::HashMap<String, Option<String>>>,
@@ -278,7 +280,34 @@ pub enum ListenerBanner {
     Collage,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverviewPanel {
+    Activity,
+    Habit,
+    Genres,
+    Tracks,
+    Artists,
+    History,
+}
+
 impl ListenerProfile {
+    pub fn overview_order(&self) -> Vec<OverviewPanel> {
+        use OverviewPanel::*;
+        let mut order = Vec::with_capacity(6);
+        for panel in self
+            .overview_order
+            .iter()
+            .copied()
+            .chain([Activity, Habit, Genres, Tracks, Artists, History])
+        {
+            if !order.contains(&panel) {
+                order.push(panel);
+            }
+        }
+        order
+    }
+
     pub fn active_banner(&self) -> ListenerBanner {
         match self.banner_style {
             None | Some(ListenerBanner::Uploaded) if !self.banner.is_empty() => {
@@ -653,6 +682,40 @@ pub struct Playlist {
     pub tracks: Shared<Vec<Track>>,
     #[serde(default)]
     pub favorite: bool,
+    #[serde(default, skip_serializing_if = "PlaylistCover::is_empty")]
+    pub cover: PlaylistCover,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PlaylistCover {
+    bytes: ProfileImageBytes,
+    #[serde(skip)]
+    image: Arc<OnceLock<Arc<gpui::Image>>>,
+}
+
+impl PlaylistCover {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes: bytes.into(),
+            ..Self::default()
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    pub fn image(&self) -> Option<&Arc<gpui::Image>> {
+        (!self.is_empty()).then(|| {
+            self.image.get_or_init(|| {
+                Arc::new(gpui::Image::from_bytes(
+                    gpui::ImageFormat::Jpeg,
+                    self.bytes.bytes().to_vec(),
+                ))
+            })
+        })
+    }
 }
 
 type FileStamp = Option<(SystemTime, u64)>;
@@ -871,6 +934,7 @@ impl Library {
             name: name.trim().into(),
             tracks: tracks.into_iter().collect::<Vec<_>>().into(),
             favorite: false,
+            cover: PlaylistCover::default(),
         });
         Ok(id)
     }

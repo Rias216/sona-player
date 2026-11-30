@@ -1,5 +1,5 @@
 @echo off
-setlocal
+setlocal DisableDelayedExpansion
 cd /d "%~dp0"
 if errorlevel 1 exit /b 1
 
@@ -21,6 +21,15 @@ if not exist "%SONA_EXE%" (
     exit /b 1
 )
 
+echo.
+echo Built: "%SONA_EXE%"
 echo Starting Sona...
-start "" "%SONA_EXE%" %*
-exit /b %errorlevel%
+start "" /wait "%SONA_EXE%" %*
+if errorlevel 1 (
+    echo.
+    echo Sona failed to start or exited with an error.
+    echo Log: "%LOCALAPPDATA%\Sona\logs\sona.log"
+    pause
+    exit /b 1
+)
+exit /b 0

@@ -116,6 +116,12 @@ pub(crate) struct ThemePicker {
     sample_failed: bool,
 }
 
+#[derive(Default)]
+pub(crate) struct ThemePickerMotion {
+    reveal: MeasuredReveal,
+    closing: Option<ThemePicker>,
+}
+
 impl ThemePicker {
     fn new(field: ThemeColor, color: u32) -> Self {
         let mut input = Input::default();
@@ -420,6 +426,14 @@ fn picker_track(track: PickerTrack, hsv: Hsv, cx: &mut Context<Desk>) -> Statefu
 }
 
 impl Desk {
+    pub(crate) fn close_theme_picker(&mut self) {
+        if let Some(mut picker) = self.theme_edit.take() {
+            picker.eyedropper = None;
+            let state = &mut self.theme_picker_motion[picker.field as usize];
+            state.closing = (!self.library.data.lyrics.reduce_motion).then_some(picker);
+        }
+    }
+
     pub(super) fn displayed_theme_colors(&self) -> (crate::library::CustomTheme, Option<u32>) {
         let mut custom = self.library.data.custom_theme;
         let mut dark = self.library.data.dark_accent;
@@ -522,7 +536,7 @@ impl Desk {
             })
             .is_some()
         {
-            self.theme_edit = None;
+            self.close_theme_picker();
         }
     }
 
@@ -565,6 +579,7 @@ impl Desk {
             .child(format!("#{:06X}", color & 0xffffff))
             .child(draw_icon(Icon::Edit, 13., rgb(palette().muted).into()))
             .on_click(cx.listener(move |s, _, window, cx| {
+                s.close_theme_picker();
                 s.theme_edit = (!open).then(|| ThemePicker::new(field, color));
                 window.focus(&s.focus);
                 cx.notify();
@@ -572,14 +587,25 @@ impl Desk {
     }
 
     pub(super) fn theme_color_picker(
-        &self,
+        &mut self,
         field: ThemeColor,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let picker = self
+        let active = self
             .theme_edit
             .as_ref()
-            .filter(|picker| picker.field == field)?;
+            .filter(|picker| picker.field == field);
+        let state = &mut self.theme_picker_motion[field as usize];
+        let reduced = self.library.data.lyrics.reduce_motion;
+        let Some(amount) = state.reveal.update(active.is_some(), reduced, window) else {
+            state.closing = None;
+            return None;
+        };
+        if active.is_some() {
+            state.closing = None;
+        }
+        let picker = active.or(state.closing.as_ref())?;
         let sampling = picker.eyedropper.is_some();
         let preview = picker.sample.unwrap_or_else(|| picker.hsv.rgb());
         let valid = hex_color(&picker.input.value).is_some();
@@ -592,138 +618,142 @@ impl Desk {
         } else {
             "Hold and drag the eyedropper to pick a screen color."
         };
-        Some(
-            div()
-                .p(px(14.))
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .max_w(px(360.))
-                        .w_full()
-                        .p(px(14.))
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(rgb(palette().outline))
-                        .bg(rgb(palette().modal))
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.))
-                        .child(picker_track(PickerTrack::Spectrum, picker.hsv, cx))
-                        .child(picker_track(PickerTrack::Hue, picker.hsv, cx))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .size(px(34.))
-                                        .rounded(px(6.))
-                                        .border_1()
-                                        .border_color(rgba(0xffffff44))
-                                        .bg(rgb(preview)),
-                                )
-                                .child(
-                                    div()
-                                        .id("theme-picker-hex")
-                                        .w(px(92.))
-                                        .h(px(34.))
-                                        .px_2()
-                                        .rounded(px(6.))
-                                        .border_1()
-                                        .border_color(rgb(if picker.hex_focused {
-                                            palette().accent
-                                        } else {
-                                            palette().outline
-                                        }))
-                                        .bg(rgb(palette().panel))
-                                        .cursor_text()
-                                        .flex()
-                                        .items_center()
-                                        .child(input_display(
-                                            &picker.input,
-                                            picker.hex_focused,
-                                            "#RRGGBB",
-                                        ))
-                                        .on_click(cx.listener(|s, _, window, cx| {
-                                            if let Some(picker) = &mut s.theme_edit {
-                                                picker.hex_focused = true;
-                                                picker.input.selected = true;
-                                            }
-                                            window.focus(&s.focus);
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .id("theme-eyedropper")
-                                        .h(px(34.))
-                                        .px_3()
-                                        .rounded(px(6.))
-                                        .bg(rgb(if sampling {
-                                            palette().active
-                                        } else {
-                                            palette().pill
-                                        }))
-                                        .border_1()
-                                        .border_color(rgb(palette().outline))
-                                        .cursor_crosshair()
-                                        .flex()
-                                        .items_center()
-                                        .hover(|style| style.bg(rgb(palette().hover)))
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(if sampling {
-                                            "Sampling…"
-                                        } else {
-                                            "Eyedropper"
-                                        })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|s, _, _, cx| {
-                                                s.begin_eyedropper(cx);
-                                                cx.notify();
-                                            }),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(palette().muted))
-                                .child(status),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .gap_2()
-                                .child(pill_btn(
-                                    "theme-picker-cancel",
-                                    "Cancel",
-                                    false,
-                                    cx.listener(|s, _, _, cx| {
-                                        s.theme_edit = None;
+        let card = div()
+            .p(px(14.))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .max_w(px(360.))
+                    .w_full()
+                    .p(px(14.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(palette().outline))
+                    .bg(rgb(palette().modal))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(picker_track(PickerTrack::Spectrum, picker.hsv, cx))
+                    .child(picker_track(PickerTrack::Hue, picker.hsv, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .size(px(34.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff44))
+                                    .bg(rgb(preview)),
+                            )
+                            .child(
+                                div()
+                                    .id("theme-picker-hex")
+                                    .w(px(92.))
+                                    .h(px(34.))
+                                    .px_2()
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(if picker.hex_focused {
+                                        palette().accent
+                                    } else {
+                                        palette().outline
+                                    }))
+                                    .bg(rgb(palette().panel))
+                                    .cursor_text()
+                                    .flex()
+                                    .items_center()
+                                    .child(input_display(
+                                        &picker.input,
+                                        picker.hex_focused,
+                                        "#RRGGBB",
+                                    ))
+                                    .on_click(cx.listener(|s, _, window, cx| {
+                                        if let Some(picker) = &mut s.theme_edit {
+                                            picker.hex_focused = true;
+                                            picker.input.selected = true;
+                                        }
+                                        window.focus(&s.focus);
                                         cx.notify();
-                                    }),
-                                ))
-                                .child(
-                                    pill_btn(
-                                        "theme-picker-apply",
-                                        "Apply",
-                                        valid && !sampling,
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("theme-eyedropper")
+                                    .h(px(34.))
+                                    .px_3()
+                                    .rounded(px(6.))
+                                    .bg(rgb(if sampling {
+                                        palette().active
+                                    } else {
+                                        palette().pill
+                                    }))
+                                    .border_1()
+                                    .border_color(rgb(palette().outline))
+                                    .cursor_crosshair()
+                                    .flex()
+                                    .items_center()
+                                    .hover(|style| style.bg(rgb(palette().hover)))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(if sampling {
+                                        "Sampling…"
+                                    } else {
+                                        "Eyedropper"
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
                                         cx.listener(|s, _, _, cx| {
-                                            s.save_theme_color();
+                                            s.begin_eyedropper(cx);
                                             cx.notify();
                                         }),
-                                    )
-                                    .when(!valid || sampling, |el| el.opacity(0.5)),
-                                ),
-                        ),
-                )
-                .into_any_element(),
-        )
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette().muted))
+                            .child(status),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(pill_btn(
+                                "theme-picker-cancel",
+                                "Cancel",
+                                false,
+                                cx.listener(|s, _, _, cx| {
+                                    s.close_theme_picker();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                pill_btn(
+                                    "theme-picker-apply",
+                                    "Apply",
+                                    valid && !sampling,
+                                    cx.listener(|s, _, _, cx| {
+                                        s.save_theme_color();
+                                        cx.notify();
+                                    }),
+                                )
+                                .when(!valid || sampling, |el| el.opacity(0.5)),
+                            ),
+                    ),
+            );
+        Some(state.reveal.render(
+            ("theme-picker-disclosure", field as usize),
+            card,
+            amount,
+            active.is_some(),
+            reduced,
+        ))
     }
 }

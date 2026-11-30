@@ -1,5 +1,5 @@
 use super::home::{
-    ART_PADDING, CARD_GAP, artwork_image, artwork_tile, home_play_badge, shelf, song_count,
+    ART_PADDING, CARD_GAP, artwork_tile, cover_artwork, home_play_badge, shelf, song_count,
     surface, tile_labels,
 };
 use super::*;
@@ -44,8 +44,8 @@ impl Desk {
                         cx.notify();
                     }))
             })
-            .child(draw_icon(
-                if is_playing { Icon::Pause } else { Icon::Play },
+            .child(playback_glyph(
+                is_playing,
                 21.,
                 rgb(palette().on_accent).into(),
             ));
@@ -135,14 +135,25 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let cover = match self.covers.get_url(&release.thumbnail, window, cx) {
-            Some(image) => artwork_image(image, size, 7.),
-            None => super::home::emblem(size, Icon::Note, palette().outline, palette().elevated),
+        let cover = cover_artwork(
+            self.covers.get_url(&release.thumbnail, window, cx),
+            size,
+            7.,
+            || super::home::emblem(size, Icon::Note, palette().outline, palette().elevated),
+        );
+        let identity = if release.browse_id.is_empty() {
+            &release.title
+        } else {
+            &release.browse_id
         };
-        let group: SharedString = format!("artist-rel-{slot}").into();
+        let group: SharedString = format!("artist-rel-{slot}-{identity}").into();
         let album_page = Page::Album(crate::key_hash(&release.browse_id));
         let active = self.context == album_page && self.state.track.is_some();
-        let badge = home_play_badge(Icon::Play, group.clone(), active);
+        let badge = home_play_badge(
+            draw_icon(Icon::Play, 18., rgb(palette().on_accent).into()),
+            group.clone(),
+            active,
+        );
         let subtitle = if release.subtitle.is_empty() {
             "Release".into()
         } else {
@@ -151,7 +162,7 @@ impl Desk {
         let hover_release = release.clone();
         let hover_artist = artist_name.clone();
         artwork_tile(
-            ("artist-release", slot),
+            group.clone(),
             group,
             release.title.clone(),
             subtitle,
@@ -178,23 +189,19 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let cover = self.covers.get_url(&artist.thumbnail, window, cx);
-        let avatar = div()
-            .size(px(size))
-            .rounded_full()
-            .bg(rgb(palette().active))
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .justify_center()
-            .map(|el| match cover {
-                Some(image) => el.child(
-                    img(image)
-                        .size_full()
-                        .rounded_full()
-                        .object_fit(ObjectFit::Cover),
-                ),
-                None => el.child(draw_icon(Icon::Person, size * 0.42, rgb(palette().muted).into())),
-            });
+        let avatar = cover_layers(
+            div()
+                .size(px(size))
+                .rounded_full()
+                .bg(rgb(palette().active))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center(),
+            cover,
+            size * 0.5,
+            || draw_icon(Icon::Person, size * 0.42, rgb(palette().muted).into()),
+        );
         let subtitle = if artist.subtitle.is_empty() {
             "Artist".into()
         } else {
@@ -240,6 +247,7 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         profile_scope!("render_artist");
+        let reduced = self.library.data.lyrics.reduce_motion;
         let width = f32::from(window.viewport_size().width) / UI_SCALE - side_width - 48.;
         let columns = ((width / 205.) as usize).clamp(3, 8);
         let card_size = ((width + CARD_GAP) / columns as f32 - CARD_GAP - ART_PADDING * 2. - 2.)
@@ -253,17 +261,19 @@ impl Desk {
             avatar_url,
             listeners,
             loading,
-            error,
+            error_layout,
             track_count,
             show_all_popular,
+            popular_amount,
             popular_tracks,
             discog_info,
             discography_changed,
+            profile_arrived,
             related,
             bio,
             bio_stats,
         ) = {
-            let Some(state) = self.artists.get(&key) else {
+            let Some(state) = self.artists.get_mut(&key) else {
                 return div()
                     .px_6()
                     .py_8()
@@ -273,7 +283,25 @@ impl Desk {
                     .into_any_element();
             };
 
+            if reduced
+                || state
+                    .profile_arrived
+                    .as_ref()
+                    .is_some_and(|(started, _)| started.elapsed() >= motion::SEQUENCE_DURATION)
+            {
+                state.profile_arrived = None;
+            }
+
             let profile = state.profile.as_ref();
+            let show_error = profile.is_none() && state.error.is_some();
+            if show_error {
+                state.shown_error.clone_from(&state.error);
+            }
+            let error_amount = state.error_motion.update(show_error, reduced, window);
+            if error_amount.is_none() {
+                state.shown_error = None;
+            }
+            let error_layout = state.shown_error.clone().zip(error_amount);
             let name = profile
                 .map(|p| &p.name)
                 .filter(|n| !n.is_empty())
@@ -293,7 +321,12 @@ impl Desk {
                 .map(|p| p.listeners.as_str())
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let max_shown = if state.show_all_popular {
+            let popular_amount = state.popular_motion.update(
+                state.show_all_popular && state.tracks.len() > 5,
+                reduced,
+                window,
+            );
+            let max_shown = if popular_amount.is_some() {
                 state.tracks.len().min(25)
             } else {
                 5
@@ -330,24 +363,35 @@ impl Desk {
                 avatar_url,
                 listeners,
                 state.loading,
-                profile.is_none().then(|| state.error.clone()).flatten(),
+                error_layout,
                 state.tracks.len(),
                 state.show_all_popular,
+                popular_amount,
                 popular_tracks,
                 discog_info,
                 state.discography_changed,
+                state.profile_arrived.clone(),
                 related,
                 bio,
                 bio_stats,
             )
         };
+        let profile_reveal = profile_arrived.as_ref().map(|(started, _)| *started);
+        let previous_tracks = profile_arrived
+            .as_ref()
+            .map_or(&[][..], |(_, tracks)| tracks.as_ref());
+        let remaining_movement = profile_reveal.map_or(0., |started| {
+            let t = (started.elapsed().as_secs_f32() / motion::SECTION_DURATION.as_secs_f32()).min(1.);
+            1. - motion::ease_out(t)
+        });
+        let mut sections = motion::SectionSequence::new(profile_reveal);
         let cover_hint = if avatar_url.is_empty() {
             banner_url.clone()
         } else {
             avatar_url.clone()
         };
         let banner_img = self.covers.get_url(&banner_url, window, cx);
-        let avatar_img = self.covers.get_url(&avatar_url, window, cx);
+        let avatar_amount = 1. - banner_img.as_ref().map_or(0., |banner| banner.visibility);
 
         let mut meta_parts = Vec::new();
         if let Some(listeners) = listeners {
@@ -378,9 +422,9 @@ impl Desk {
                 linear_color_stop(rgb(palette().home_glow), 0.),
                 linear_color_stop(rgb(palette().shell), 1.),
             ))
-            .when_some(banner_img.clone(), |el, image| {
+            .when_some(banner_img, |el, image| {
                 el.child(
-                    img(image)
+                    image.into_img()
                         .absolute()
                         .inset_0()
                         .size_full()
@@ -400,33 +444,32 @@ impl Desk {
                     .pb_5()
                     .flex()
                     .items_end()
-                    .gap_5()
-                    .when(banner_img.is_none(), |el| {
+                    .when(avatar_amount > 0., |el| {
+                        let size = if compact { 92. } else { 116. };
+                        let avatar_img = self.covers.get_url(&avatar_url, window, cx);
                         el.child(
                             div()
-                                .size(px(if compact { 92. } else { 116. }))
-                                .rounded_full()
-                                .bg(rgb(palette().active))
-                                .border_1()
-                                .border_color(rgba(0xffffff22))
-                                .overflow_hidden()
+                                .w(px(size + 20.) * avatar_amount)
                                 .flex_shrink_0()
                                 .flex()
-                                .items_center()
-                                .justify_center()
-                                .map(|box_el| match avatar_img {
-                                    Some(image) => box_el.child(
-                                        img(image)
-                                            .size_full()
-                                            .rounded_full()
-                                            .object_fit(ObjectFit::Cover),
-                                    ),
-                                    None => box_el.child(draw_icon(
-                                        Icon::Person,
-                                        44.,
-                                        rgb(palette().accent).into(),
-                                    )),
-                                }),
+                                .overflow_hidden()
+                                .opacity(avatar_amount)
+                                .child(cover_layers(
+                                    div()
+                                        .size(px(size))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(rgb(palette().active))
+                                        .border_1()
+                                        .border_color(rgba(0xffffff22))
+                                        .overflow_hidden()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center(),
+                                    avatar_img,
+                                    size * 0.5,
+                                    || draw_icon(Icon::Person, 44., rgb(palette().accent).into()),
+                                )),
                         )
                     })
                     .child(
@@ -459,13 +502,14 @@ impl Desk {
                                     .truncate()
                                     .child(name.clone()),
                             )
-                            .child(
+                            .child(motion::reveal_at(
+                                profile_reveal,
                                 div()
                                     .text_sm()
                                     .text_color(rgb(palette().muted))
                                     .truncate()
                                     .child(subtitle),
-                            ),
+                            )),
                     ),
             );
 
@@ -487,11 +531,10 @@ impl Desk {
 
         let mut body = div().flex().flex_col().pb_6().child(hero).child(actions);
 
-        if let Some(error) = error {
-            body = body.child(
+        if let Some((error, amount)) = error_layout {
+            let notice = div().pt_2().child(
                 surface()
                     .mx_6()
-                    .mt_2()
                     .px_4()
                     .py_3()
                     .text_xs()
@@ -500,6 +543,13 @@ impl Desk {
                         "Could not load full YouTube Music profile ({error}). Showing available tracks."
                     )),
             );
+            body = body.child(self.artists[&key].error_motion.render(
+                "artist-error",
+                notice,
+                amount,
+                false,
+                reduced,
+            ));
         }
 
         // Popular songs
@@ -515,7 +565,7 @@ impl Desk {
         );
 
         if popular_tracks.is_empty() {
-            body = body.child(
+            body = body.child(sections.next(
                 surface()
                     .mx_6()
                     .p_5()
@@ -526,10 +576,57 @@ impl Desk {
                     } else {
                         "No songs found for this artist."
                     }),
-            );
+            ));
         } else {
+            let extra_height = px(TRACK_ROW_HEIGHT) * popular_tracks.len().saturating_sub(5);
+            let mut extra_tracks = div().flex().flex_col();
+            let mut matched = [false; 25];
             for (i, track) in popular_tracks.into_iter().enumerate() {
-                body = body.child(self.render_track_row(i, track, compact, window, cx));
+                let previous = previous_tracks.iter().enumerate().position(|(j, before)| {
+                    (i < 5) == (j < 5) && !matched[j] && before.id == track.id
+                });
+                let row = self.render_track_row(i, track, compact, window, cx);
+                let row = if let Some(previous) = previous {
+                    matched[previous] = true;
+                    let offset = (previous as f32 - i as f32) * remaining_movement;
+                    if offset != 0. {
+                        window.request_animation_frame();
+                        div()
+                            .relative()
+                            .top(px(TRACK_ROW_HEIGHT * offset))
+                            .child(row)
+                            .into_any_element()
+                    } else {
+                        row
+                    }
+                } else {
+                    sections.next(row)
+                };
+                if i < 5 {
+                    body = body.child(row);
+                } else {
+                    extra_tracks = extra_tracks.child(row);
+                }
+            }
+            if let Some(amount) = popular_amount {
+                body = body.child(
+                    div()
+                        .id("artist-extra-tracks")
+                        .relative()
+                        .h(extra_height * amount)
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .child(motion::pointer_events(
+                            extra_tracks
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .top_0()
+                                .h(extra_height)
+                                .opacity(amount),
+                            show_all_popular,
+                        )),
+                );
             }
             if track_count > 5 {
                 let expanded = show_all_popular;
@@ -565,11 +662,11 @@ impl Desk {
                         "Albums",
                         tab == 0,
                         cx.listener(move |s, _, _, cx| {
-                            if let Some(entry) = s.artists.get_mut(&key)
+                            if tab != 0 && let Some(entry) = s.artists.get_mut(&key)
                                 && entry.discography_tab != 0
                             {
                                 entry.discography_tab = 0;
-                                entry.discography_changed = Some((std::time::Instant::now(), -1));
+                                entry.discography_changed = Some(std::time::Instant::now());
                                 cx.notify();
                             }
                         }),
@@ -581,49 +678,45 @@ impl Desk {
                         "Singles & EPs",
                         tab == 1,
                         cx.listener(move |s, _, _, cx| {
-                            if let Some(entry) = s.artists.get_mut(&key)
+                            if tab != 1 && let Some(entry) = s.artists.get_mut(&key)
                                 && entry.discography_tab != 1
                             {
                                 entry.discography_tab = 1;
-                                entry.discography_changed = Some((std::time::Instant::now(), 1));
+                                entry.discography_changed = Some(std::time::Instant::now());
                                 cx.notify();
                             }
                         }),
                     ));
                 }
+                let tabs = if has_albums && has_singles {
+                    motion::tab_rail(tabs, "discography-tab-marker", tab, rgb(palette().accent).into())
+                } else {
+                    tabs
+                };
+                let mut started = discography_changed;
+                let reveal = motion::active_reveal(&mut started, motion::SEQUENCE_DURATION, reduced);
+                if let Some(entry) = self.artists.get_mut(&key) {
+                    entry.discography_changed = started;
+                }
+                let mut sequence = motion::SectionSequence::new(reveal);
                 let cards: Vec<_> = releases
                     .into_iter()
                     .enumerate()
                     .map(|(slot, release)| {
-                        self.render_artist_release_card(
+                        sequence.next(self.render_artist_release_card(
                             slot,
                             release,
                             name.clone(),
                             card_size,
                             window,
                             cx,
-                        )
+                        ))
                     })
                     .collect();
 
-                let mut discog_shelf = div().relative().child(shelf(cards, columns, CARD_GAP));
-                if let Some((started, dir)) = discography_changed {
-                    let elapsed = started.elapsed().as_secs_f32();
-                    const TAB_ANIM_SECS: f32 = 0.20;
-                    if elapsed < TAB_ANIM_SECS && !self.library.data.lyrics.reduce_motion {
-                        window.request_animation_frame();
-                        self.raf_requested = true;
-                        let t = (elapsed / TAB_ANIM_SECS).clamp(0., 1.);
-                        let ease = 1. - (1. - t).powi(3);
-                        discog_shelf = discog_shelf
-                            .opacity(0.25 + 0.75 * ease)
-                            .left(px((1. - ease) * (dir as f32) * 14.));
-                    } else if let Some(entry) = self.artists.get_mut(&key) {
-                        entry.discography_changed = None;
-                    }
-                }
+                let discog_shelf = shelf(cards, columns, CARD_GAP);
 
-                body = body.child(
+                body = body.child(sections.next(
                     div()
                         .px_6()
                         .pt_6()
@@ -645,7 +738,7 @@ impl Desk {
                                 .child(tabs),
                         )
                         .child(discog_shelf),
-                );
+                ));
         }
 
         if !related.is_empty() {
@@ -656,7 +749,7 @@ impl Desk {
                         self.render_related_artist_card(slot, rel, card_size, window, cx)
                     })
                     .collect();
-                body = body.child(
+                body = body.child(sections.next(
                     div()
                         .px_6()
                         .pt_6()
@@ -671,11 +764,11 @@ impl Desk {
                                 .child("Fans might also like"),
                         )
                         .child(shelf(cards, columns, CARD_GAP)),
-                );
+                ));
         }
 
         if !bio.is_empty() {
-                body = body.child(
+                body = body.child(sections.next(
                     surface()
                         .mx_6()
                         .mt_6()
@@ -711,7 +804,7 @@ impl Desk {
                                 .text_color(rgb(palette().muted))
                                 .child(bio),
                         ),
-                );
+                ));
         }
 
         body.into_any_element()
@@ -725,8 +818,9 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         profile_scope!("render_album");
-        let (cover_url, title, subtitle, loading, error, count, artist_links_el, artist_empty) = {
-            let Some(state) = self.albums.get(&key) else {
+        let reduced = self.library.data.lyrics.reduce_motion;
+        let (cover_url, title, subtitle, loading, error, count, artist_links_el, artist_empty, reveal) = {
+            let Some(state) = self.albums.get_mut(&key) else {
                 return div()
                     .px_6()
                     .py_8()
@@ -757,6 +851,7 @@ impl Desk {
                 state.tracks.len(),
                 artist_links_el,
                 state.artist.is_empty(),
+                motion::active_reveal(&mut state.details_arrived, motion::SEQUENCE_DURATION, reduced),
             )
         };
 
@@ -823,9 +918,12 @@ impl Desk {
                                     .truncate()
                                     .child(title),
                             )
-                            .child(
+                            .child(motion::reveal_at(
+                                reveal,
                                 div()
                                     .flex()
+                                    .h(px(24.))
+                                    .line_height(px(24.))
                                     .items_center()
                                     .gap_2()
                                     .when_some(artist_links_el, |el, links| {
@@ -850,7 +948,7 @@ impl Desk {
                                                 }),
                                         )
                                     }),
-                            ),
+                            )),
                     ),
             )
             .child(
@@ -881,8 +979,8 @@ impl Desk {
                                         cx.notify();
                                     }))
                             })
-                            .child(draw_icon(
-                                if is_playing { Icon::Pause } else { Icon::Play },
+                            .child(playback_glyph(
+                                is_playing,
                                 21.,
                                 rgb(palette().on_accent).into(),
                             )),
@@ -914,9 +1012,11 @@ impl Desk {
                     ),
             );
 
-        let mut body = div().flex().flex_col().pb_6().child(hero);
+        let body = div().flex().flex_col().pb_6().child(hero);
+        let mut tracks = div().flex().flex_col();
         if count == 0 {
-            body = body.child(
+            tracks = tracks.child(motion::reveal_at(
+                reveal,
                 surface()
                     .mx_6()
                     .p_6()
@@ -929,11 +1029,11 @@ impl Desk {
                     } else {
                         "No tracks found for this album.".into()
                     }),
-            );
+            ));
         } else {
-            body = body.child(self.render_table_header(compact));
-            body = body.child(self.render_collection_rows(0..count, compact, window, cx));
+            tracks = tracks.child(motion::reveal_at(reveal, self.render_table_header(compact)));
+            tracks = tracks.child(self.render_collection_rows(0..count, compact, reveal, window, cx));
         }
-        body.into_any_element()
+        body.child(tracks).into_any_element()
     }
 }

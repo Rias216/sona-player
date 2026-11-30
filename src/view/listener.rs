@@ -1,11 +1,12 @@
 use super::*;
-use crate::library::{Library, Listen, ListenerBanner, unix_time};
+use crate::library::{Library, Listen, ListenerBanner, OverviewPanel, PlaylistCover, unix_time};
 use chrono::{DateTime, Datelike, Local, Timelike};
 use gpui::{Background, BorderStyle, EntityId, Point, Task, size, transparent_black};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     f32::consts::TAU,
+    hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
     io::Read,
     path::Path,
     rc::Rc,
@@ -16,6 +17,9 @@ use unicode_segmentation::UnicodeSegmentation;
 const DAY: u64 = 86_400;
 const HISTORY_PAGE: usize = 8;
 const PROFILE_PREVIEW_ROWS: usize = 3;
+const PROFILE_ROW_HEIGHT: f32 = 44.;
+const PROFILE_ROW_GAP: f32 = 4.;
+const PROFILE_REFLOW_DURATION: f32 = 0.24;
 const ACTIVITY_BUCKETS: usize = 12;
 const PROFILE_ROW_ART: f32 = 30.;
 const BANNER_CENTER: [f32; 2] = [0.5, 0.5];
@@ -76,6 +80,37 @@ impl ProfileTab {
     }
 }
 
+#[derive(Clone, Copy)]
+struct OverviewDrag(OverviewPanel);
+
+impl OverviewPanel {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Activity => "Echo activity",
+            Self::Habit => "Listening habit",
+            Self::Genres => "Genre spread",
+            Self::Tracks => "Top tracks",
+            Self::Artists => "Top artists",
+            Self::History => "Echo history",
+        }
+    }
+}
+
+impl Render for OverviewDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        home::surface()
+            .border_color(rgba(accent_rgba(0x9a)))
+            .shadow_lg()
+            .ml(px(12.))
+            .mt(px(17.))
+            .px(px(11.))
+            .py(px(6.))
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
+            .child(self.0.title())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ProfileImage {
     Avatar,
@@ -85,6 +120,7 @@ pub(super) enum ProfileImage {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ImageWork {
     Pick(ProfileImage),
+    PlaylistCover(u64),
     Collage,
 }
 
@@ -288,7 +324,7 @@ impl BannerCrop {
 }
 
 enum PickedProfileImage {
-    Avatar(Vec<u8>),
+    Square(Vec<u8>),
     Banner {
         bytes: Vec<u8>,
         format: gpui::ImageFormat,
@@ -352,19 +388,27 @@ impl BannerPicture {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct ChartHover {
     index: usize,
     anchor: Point<Pixels>,
 }
 
+const GENRE_HOVER_GRACE: Duration = Duration::from_millis(105);
+
 struct GenrePreview {
     selected: String,
     source: Bounds<Pixels>,
-    opened: Instant,
+    reveal: Reveal,
     leaving: Option<Instant>,
     source_hovered: bool,
     popout_hovered: bool,
+}
+
+impl GenrePreview {
+    fn is_open(&self) -> bool {
+        self.leaving.is_none_or(|at| at.elapsed() < GENRE_HOVER_GRACE)
+    }
 }
 
 impl ProfileImage {
@@ -380,11 +424,17 @@ impl ProfileImage {
 pub(crate) struct ListenerView {
     period: Period,
     tab: ProfileTab,
-    transition: Option<Instant>,
+    tab_motion: NavigationMotion,
+    overview_reordered: Option<Instant>,
     show_time: bool,
     history_page: usize,
-    stats: Option<(u64, Rc<Stats>)>,
+    stats: Option<StatsSnapshot>,
+    stats_revision: u64,
     stats_work: Option<Task<()>>,
+    ranked_tracks: motion::RowReflow<(Track, usize)>,
+    ranked_artists: motion::RowReflow<(crate::catalog::ArtistCredit, usize)>,
+    history_rows: motion::RowReflow<(Track, u64)>,
+    history_rows_page: Option<usize>,
     avatar: Option<Arc<gpui::Image>>,
     banner: Option<BannerSource>,
     retired_images: Vec<BannerPicture>,
@@ -394,20 +444,83 @@ pub(crate) struct ListenerView {
     genre_requests: HashSet<String>,
 }
 
+struct StatsSnapshot {
+    at: u64,
+    period: Period,
+    history_page: usize,
+    revision: u64,
+    stats: Rc<Stats>,
+}
+
+fn profile_row_geometry() -> motion::RowGeometry {
+    motion::RowGeometry {
+        height: px(PROFILE_ROW_HEIGHT),
+        gap: px(PROFILE_ROW_GAP),
+        duration: PROFILE_REFLOW_DURATION,
+    }
+}
+
 impl ListenerView {
+    pub(crate) fn stop_tab_transition(&mut self) {
+        self.tab_motion.begin(false);
+    }
+
     pub(super) fn minute_changed(&self) -> bool {
-        self.stats_work.is_none()
-            && self.stats.as_ref().is_some_and(|(at, _)| unix_time() / 60 != *at / 60)
+        self.tab != ProfileTab::Collections
+            && self.stats_work.is_none()
+            && self.stats.as_ref().is_some_and(|snapshot| unix_time() / 60 != snapshot.at / 60)
     }
 
     pub(crate) fn reset_genre_preview(&mut self) {
         self.genre_preview = None;
     }
 
+    pub(crate) fn reset_hover(&mut self) {
+        self.activity_hover = Default::default();
+        self.reset_genre_preview();
+    }
+
+    pub(crate) fn reset_list_motion(&mut self) {
+        self.ranked_tracks = Default::default();
+        self.ranked_artists = Default::default();
+        self.history_rows = Default::default();
+        self.history_rows_page = None;
+    }
+
     pub(crate) fn invalidate(&mut self) {
-        self.stats = None;
+        self.stats_revision = self.stats_revision.wrapping_add(1);
         self.stats_work = None;
-        self.activity_hover = None;
+        self.activity_hover = Default::default();
+    }
+
+    fn publish_stats(
+        &mut self,
+        stats: Stats,
+        period: Period,
+        at: u64,
+        history_page: usize,
+    ) {
+        if self
+            .stats
+            .as_ref()
+            .is_some_and(|previous| previous.period != period)
+        {
+            self.activity_hover = Default::default();
+        }
+        if self.stats.as_ref().is_none_or(|previous| {
+            (previous.stats.count == 0) != (stats.count == 0)
+        }) {
+            self.reset_list_motion();
+        }
+        self.history_page = history_page;
+        self.stats = Some(StatsSnapshot {
+            at,
+            period,
+            history_page,
+            revision: self.stats_revision,
+            stats: Rc::new(stats),
+        });
+        self.stats_work = None;
     }
 }
 
@@ -430,6 +543,7 @@ struct Stats {
     artists: Vec<(crate::catalog::ArtistCredit, usize)>,
     genres: Vec<(String, GenreTotals)>,
     history: Vec<(Track, u64)>,
+    latest_history: Vec<(Track, u64)>,
 }
 
 struct TrackHighlight {
@@ -601,6 +715,9 @@ impl Stats {
             if stats.count > history_page * HISTORY_PAGE && stats.history.len() < HISTORY_PAGE {
                 stats.history.push((track.clone(), item.played_at));
             }
+            if history_page > 0 && stats.latest_history.len() < PROFILE_PREVIEW_ROWS {
+                stats.latest_history.push((track.clone(), item.played_at));
+            }
         }
         stats.unique_tracks = tracks.len();
         let mut albums = HashMap::new();
@@ -752,7 +869,12 @@ fn count_label(n: usize) -> String {
     displayed
 }
 
-fn read_profile_image(path: &Path, kind: ProfileImage) -> anyhow::Result<PickedProfileImage> {
+enum ImageShape {
+    Square(u32),
+    Banner,
+}
+
+fn read_profile_image(path: &Path, shape: ImageShape) -> anyhow::Result<PickedProfileImage> {
     use anyhow::{Context as _, ensure};
     use image::{AnimationDecoder, ImageDecoder};
     const MAX_BYTES: u64 = 20 * 1024 * 1024;
@@ -764,7 +886,7 @@ fn read_profile_image(path: &Path, kind: ProfileImage) -> anyhow::Result<PickedP
         input.len() as u64 <= MAX_BYTES,
         "Choose an image smaller than 20 MB"
     );
-    if kind == ProfileImage::Banner && input.starts_with(b"GIF8") {
+    if matches!(shape, ImageShape::Banner) && input.starts_with(b"GIF8") {
         let mut decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&input))?;
         let dimensions @ (width, height) = decoder.dimensions();
         let mut limits = image::Limits::default();
@@ -807,8 +929,8 @@ fn read_profile_image(path: &Path, kind: ProfileImage) -> anyhow::Result<PickedP
         photo.apply_orientation(orientation);
     }
     let filter = image::imageops::FilterType::Triangle;
-    let output = match kind {
-        ProfileImage::Avatar => {
+    let output = match shape {
+        ImageShape::Square(output_size) => {
             let side = photo.width().min(photo.height());
             photo
                 .crop_imm(
@@ -817,20 +939,20 @@ fn read_profile_image(path: &Path, kind: ProfileImage) -> anyhow::Result<PickedP
                     side,
                     side,
                 )
-                .resize_exact(192, 192, filter)
+                .resize_exact(output_size, output_size, filter)
         }
-        ProfileImage::Banner if photo.width().max(photo.height()) > 1920 => {
+        ImageShape::Banner if photo.width().max(photo.height()) > 1920 => {
             photo.resize(1920, 1920, filter)
         }
-        ProfileImage::Banner => photo,
+        ImageShape::Banner => photo,
     }
     .into_rgb8();
     let dimensions = output.dimensions();
     let mut bytes = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 88).encode_image(&output)?;
-    Ok(match kind {
-        ProfileImage::Avatar => PickedProfileImage::Avatar(bytes),
-        ProfileImage::Banner => PickedProfileImage::Banner {
+    Ok(match shape {
+        ImageShape::Square(_) => PickedProfileImage::Square(bytes),
+        ImageShape::Banner => PickedProfileImage::Banner {
             bytes,
             format: gpui::ImageFormat::Jpeg,
             dimensions,
@@ -904,8 +1026,14 @@ fn section_heading(
         )
 }
 
-fn section(title: &'static str, subtitle: impl Into<SharedString>) -> Div {
-    section_heading(title, subtitle, None)
+fn profile_actions(action: Option<AnyElement>, grip: Option<AnyElement>) -> Option<AnyElement> {
+    match (action, grip) {
+        (Some(action), Some(grip)) => Some(
+            div().flex().items_center().gap(px(4.)).flex_shrink_0()
+                .child(action).child(grip).into_any_element(),
+        ),
+        (action, grip) => action.or(grip),
+    }
 }
 
 fn profile_inset() -> Div {
@@ -1104,7 +1232,7 @@ fn chart_readout(
     deferred(
         anchored()
             .position(anchor + point(px(13.), px(16.)))
-            .child(panel),
+            .child(motion::pointer_events(panel, false)),
     )
     .with_priority(1)
 }
@@ -1179,15 +1307,10 @@ fn chart_dot(
     ));
 }
 
-fn trace_chart(path: &mut gpui::PathBuilder, points: &[Point<Pixels>]) {
-    path.move_to(points[0]);
-    let slopes: Vec<_> = points
-        .windows(2)
-        .map(|pair| f32::from(pair[1].y - pair[0].y))
-        .collect();
-    let tangent = |i| match i {
+fn chart_tangent(slopes: &[f32], i: usize) -> f32 {
+    match i {
         0 => slopes[0],
-        i if i == points.len() - 1 => slopes[i - 1],
+        i if i == slopes.len() => slopes[i - 1],
         i => {
             let previous = slopes[i - 1];
             let next = slopes[i];
@@ -1197,17 +1320,43 @@ fn trace_chart(path: &mut gpui::PathBuilder, points: &[Point<Pixels>]) {
                 2. * previous * next / (previous + next)
             }
         }
-    };
+    }
+}
+
+fn trace_chart(path: &mut gpui::PathBuilder, points: &[Point<Pixels>]) {
+    path.move_to(points[0]);
+    let slopes: Vec<_> = points
+        .windows(2)
+        .map(|pair| f32::from(pair[1].y - pair[0].y))
+        .collect();
     // Monotone cubic segments preserve peaks and flat runs without overshooting.
     for (i, pair) in points.windows(2).enumerate() {
         let [a, b] = [pair[0], pair[1]];
         let dx = (b.x - a.x) / 3.;
         path.cubic_bezier_to(
             b,
-            point(a.x + dx, a.y + gpui::px(tangent(i) / 3.)),
-            point(b.x - dx, b.y - gpui::px(tangent(i + 1) / 3.)),
+            point(a.x + dx, a.y + gpui::px(chart_tangent(&slopes, i) / 3.)),
+            point(b.x - dx, b.y - gpui::px(chart_tangent(&slopes, i + 1) / 3.)),
         );
     }
+}
+
+const CHART_DURATION: f32 = 0.24;
+const ACTIVITY_AXIS_WIDTH: f32 = 54.;
+const ACTIVITY_AXIS_GAP: f32 = 6.;
+const ACTIVITY_PLOT_INSET_X: f32 = 5.;
+const ACTIVITY_PLOT_INSET_Y: f32 = 8.;
+
+fn chart_plot_bounds(bounds: Bounds<Pixels>, main_chart: bool) -> Bounds<Pixels> {
+    let x = px(if main_chart { ACTIVITY_PLOT_INSET_X } else { 4. });
+    let y = px(if main_chart { ACTIVITY_PLOT_INSET_Y } else { 5. });
+    Bounds::new(
+        bounds.origin + point(x, y),
+        size(
+            (bounds.size.width - x * 2.).max(px(0.)),
+            (bounds.size.height - y * 2.).max(px(0.)),
+        ),
+    )
 }
 
 fn line_chart(
@@ -1216,7 +1365,34 @@ fn line_chart(
     main_chart: bool,
     active: Option<usize>,
 ) -> impl IntoElement {
-    let values = values.to_vec();
+    interpolate_series(values, ceiling, move |series| {
+        paint_line_chart(series.to_vec(), main_chart, active).into_any_element()
+    })
+}
+
+fn interpolate_series(
+    values: &[usize],
+    ceiling: usize,
+    draw: impl FnOnce(&[f32]) -> AnyElement + 'static,
+) -> impl IntoElement {
+    let buckets = values.len();
+    let target: [f32; ACTIVITY_BUCKETS] = std::array::from_fn(|i| {
+        values.get(i).map_or(0., |&value| value as f32 / ceiling.max(1) as f32)
+    });
+    motion::animate_values(
+        ("profile-series", buckets),
+        target,
+        CHART_DURATION,
+        false,
+        move |shown| draw(&shown[..buckets]),
+    )
+}
+
+fn paint_line_chart(
+    values: Vec<f32>,
+    main_chart: bool,
+    active: Option<usize>,
+) -> impl IntoElement {
     let accent = palette().accent;
     let panel = palette().panel;
     let ink = palette().text;
@@ -1224,22 +1400,20 @@ fn line_chart(
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
-            let inset_x = px(if main_chart { 5. } else { 4. });
-            let inset_y = px(if main_chart { 5. } else { 5. });
-            let width = (bounds.size.width - inset_x * 2.).max(px(0.));
-            let height = (bounds.size.height - inset_y * 2.).max(px(0.));
+            let plot = chart_plot_bounds(bounds, main_chart);
+            let gpui::Size { width, height } = plot.size;
             if width <= px(0.) || height <= px(0.) || values.len() < 2 {
                 return;
             }
-            let origin = bounds.origin + point(inset_x, inset_y);
-            let bottom = origin.y + height;
+            let origin = plot.origin;
+            let bottom = plot.bottom();
             let points: Vec<_> = values
                 .iter()
                 .enumerate()
                 .map(|(i, &value)| {
                     point(
                         origin.x + width * (i as f32 / (values.len() - 1) as f32),
-                        bottom - height * (value as f32 / ceiling.max(1) as f32).clamp(0., 1.),
+                        bottom - height * value,
                     )
                 })
                 .collect();
@@ -1255,16 +1429,14 @@ fn line_chart(
                     ));
                 }
             }
-            if values.iter().all(|&value| value == 0) {
-                if !main_chart {
-                    window.paint_quad(gpui::fill(
-                        Bounds {
-                            origin: point(origin.x, bottom),
-                            size: size(width, gpui::px(1.)),
-                        },
-                        rgba((accent << 8) | 0x32),
-                    ));
-                }
+            if !main_chart && values.iter().all(|&value| value == 0.) {
+                window.paint_quad(gpui::fill(
+                    Bounds {
+                        origin: point(origin.x, bottom),
+                        size: size(width, gpui::px(1.)),
+                    },
+                    rgba((accent << 8) | 0x32),
+                ));
                 return;
             }
 
@@ -1287,7 +1459,7 @@ fn line_chart(
                 );
             }
 
-            let selected = active.and_then(|index| points.get(index).copied());
+            let selected = active.and_then(|index| points.get(index)).copied();
             if let Some(point) = selected {
                 window.paint_quad(gpui::fill(
                     Bounds {
@@ -1314,17 +1486,18 @@ fn line_chart(
                     ),
                 );
             }
-            if let Some(point) = selected {
-                chart_dot(window, point, 8., rgba((accent << 8) | 0x35));
-                chart_dot(window, point, 4.8, rgb(panel));
-                chart_dot(window, point, 3.1, rgb(ink));
-            } else {
+            if selected.is_none() {
                 chart_dot(
                     window,
                     *points.last().unwrap(),
                     if main_chart { 2.4 } else { 2.1 },
                     rgb(accent),
                 );
+            }
+            if let Some(point) = selected {
+                chart_dot(window, point, 8., rgba((accent << 8) | 0x35));
+                chart_dot(window, point, 4.8, rgb(panel));
+                chart_dot(window, point, 3.1, rgb(ink));
             }
         },
     )
@@ -1357,24 +1530,8 @@ fn activity_graph(
     };
     let buckets = &series[..period.activity_buckets()];
     let peak = buckets.iter().copied().max().unwrap_or(0);
-    if show_time && peak == 0 {
-        return section_heading("Echo activity", "Estimated listening time", Some(toggle)).child(
-            empty_panel(
-                Icon::Clock,
-                "No track lengths available",
-                "Switch to Echoes to see activity for this period.",
-            ),
-        );
-    }
     let unit = if show_time { 60 } else { 1 };
     let step = chart_step(peak.div_ceil(unit)) * unit;
-    let axis_width = if show_time && step >= 900 {
-        62.
-    } else if show_time {
-        38.
-    } else {
-        30.
-    };
     let labels: Vec<_> = match period {
         Period::Week => {
             let today = local_time(now).map(|time| time.date_naive());
@@ -1387,20 +1544,91 @@ fn activity_graph(
                 })
                 .collect()
         }
-        Period::Month => ["30 days ago", "20 days ago", "10 days ago", "Now"]
+        Period::Month => ["30d ago", "20d", "10d", "Now"]
             .map(str::to_owned)
             .into(),
         Period::All => ["First echo", "Now"].map(str::to_owned).into(),
     };
-    let active = hovered
-        .map(|hover| hover.index)
-        .filter(|&index| index < buckets.len());
+    let hovered = hovered.filter(|hover| hover.index < buckets.len());
+    let bounds = Rc::new(Cell::new(None));
+    let measured = bounds.clone();
+    let bucket_count = buckets.len();
+    let update_hover = move |s: &mut Desk, position: Option<Point<Pixels>>, cx: &mut Context<Desk>| {
+        let next = position.and_then(|position| {
+            let plot = chart_plot_bounds(bounds.get()?, true);
+            if plot.size.width <= px(0.) {
+                return None;
+            }
+            let steps = (bucket_count - 1) as f32;
+            let fraction = ((position.x - plot.left()) / plot.size.width).clamp(0., 1.);
+            let index = (fraction * steps).round() as usize;
+            Some(ChartHover {
+                index,
+                anchor: point(plot.left() + plot.size.width * (index as f32 / steps), plot.center().y),
+            })
+        });
+        if s.listener_view.activity_hover != next {
+            s.listener_view.activity_hover = next;
+            cx.notify();
+        }
+    };
+    let move_hover = update_hover.clone();
+    let y_axis = div()
+        .relative()
+        .w(px(ACTIVITY_AXIS_WIDTH))
+        .flex_shrink_0()
+        .text_right()
+        .text_size(text_px(11.))
+        .text_color(rgb(palette().muted))
+        .child(
+            div()
+                .absolute()
+                .top(px(ACTIVITY_PLOT_INSET_Y))
+                .bottom(px(ACTIVITY_PLOT_INSET_Y))
+                .left_0()
+                .right_0()
+                .children((0..=4).map(|tick| {
+                    let value = (4 - tick) * step;
+                    let label = if show_time && value >= 3600 && value % 3600 == 0 {
+                        format!("{}h", value / 3600)
+                    } else if show_time {
+                        format!("{}m", value / 60)
+                    } else {
+                        count_label(value)
+                    };
+                    div()
+                        .absolute()
+                        .right_0()
+                        .top(relative(tick as f32 / 4.))
+                        .mt(px(-7.))
+                        .line_height(px(14.))
+                        .child(label)
+                })),
+        );
+    let last_label = labels.len() - 1;
+    let x_axis = div()
+        .flex()
+        .pl(px(ACTIVITY_AXIS_WIDTH + ACTIVITY_AXIS_GAP + ACTIVITY_PLOT_INSET_X))
+        .pr(px(ACTIVITY_PLOT_INSET_X))
+        .text_size(text_px(11.))
+        .line_height(px(14.))
+        .text_color(rgb(palette().muted))
+        .children(labels.into_iter().enumerate().map(|(i, label)| {
+            let edge = i == 0 || i == last_label;
+            div()
+                .w(relative(if edge { 0.5 } else { 1. } / last_label as f32))
+                .min_w_0()
+                .whitespace_nowrap()
+                .when(i == last_label, |el| el.text_right())
+                .when(!edge, |el| el.text_center())
+                .child(label)
+        }));
     section_heading(
         "Echo activity",
         if show_time {
-            "Estimated from track lengths"
+            "Estimated time"
         } else {
-            "Echoes recorded over time"
+            "Recorded echoes"
         },
         Some(toggle),
     )
@@ -1409,74 +1637,41 @@ fn activity_graph(
         div()
             .flex()
             .flex_1()
-            .gap(px(6.))
-            .child(
-                div()
-                    .w(px(axis_width))
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .justify_between()
-                    .py(px(1.))
-                    .text_right()
-                    .text_size(text_px(11.))
-                    .text_color(rgb(palette().muted))
-                    .children((0..=4).rev().map(|tick| {
-                        let value = tick * step;
-                        div().line_height(px(15.)).child(if show_time {
-                            duration_label(value as u64)
-                        } else {
-                            count_label(value)
-                        })
-                    })),
-            )
+            .gap(px(ACTIVITY_AXIS_GAP))
+            .child(y_axis)
             .child(
                 div()
                     .relative()
+                    .min_w_0()
                     .flex_1()
                     .min_h(px(113.))
-                    .child(line_chart(buckets, step * 4, true, active))
-                    .when(stats.count > 0, |el| {
-                        el.child(div().absolute().inset_0().mx(px(5.)).flex().children(
-                            (0..buckets.len()).map(|bucket| {
-                                let endpoint = bucket == 0 || bucket + 1 == buckets.len();
-                                let width = relative(
-                                    if endpoint { 0.5 } else { 1. } / (buckets.len() - 1) as f32,
-                                );
-                                div()
-                                    .id(("profile-activity-bucket", bucket))
-                                    .w(width)
-                                    .h_full()
-                                    .on_hover(cx.listener(move |s, entered: &bool, window, cx| {
-                                        let state = &mut s.listener_view.activity_hover;
-                                        if *entered {
-                                            *state = Some(ChartHover {
-                                                index: bucket,
-                                                anchor: window.mouse_position(),
-                                            });
-                                            cx.notify();
-                                        } else if state.is_some_and(|hover| hover.index == bucket) {
-                                            *state = None;
-                                            cx.notify();
-                                        }
-                                    }))
-                            }),
-                        ))
+                    .on_children_prepainted(move |children, _, _| measured.set(children.first().copied()))
+                    .id("profile-activity-plot")
+                    .on_mouse_move(cx.listener(move |s, event: &gpui::MouseMoveEvent, _, cx| {
+                        move_hover(s, Some(event.position), cx);
+                    }))
+                    .on_hover(cx.listener(move |s, entered: &bool, window, cx| {
+                        update_hover(s, entered.then(|| window.mouse_position()), cx);
+                    }))
+                    .child(line_chart(buckets, step * 4, true, hovered.map(|hover| hover.index)))
+                    .when(show_time && peak == 0 && hovered.is_none(), |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(rgb(palette().muted))
+                                .child("No track lengths available"),
+                        )
                     }),
             ),
     )
-    .child(
-        div()
-            .flex()
-            .justify_between()
-            .pl(px(axis_width + 7.))
-            .pr(px(3.))
-            .text_size(text_px(11.))
-            .line_height(px(14.))
-            .text_color(rgb(palette().muted))
-            .children(labels.into_iter().map(|label| div().child(label))),
-    )
-    .when_some(hovered.zip(active), |el, (hover, index)| {
+    .child(x_axis)
+    .when_some(hovered, |el, hover| {
+        let index = hover.index;
         let echoes = stats.activity[index];
         let known = stats.activity_known_lengths[index];
         let estimate = if known == 0 && echoes > 0 {
@@ -1517,7 +1712,7 @@ fn habit_color(echoes: usize, peak: usize) -> gpui::Rgba {
     rgba(accent_rgba(alpha))
 }
 
-fn listening_habit(stats: &Stats, period: Period, now: u64) -> Div {
+fn listening_habit(stats: &Stats, period: Period, now: u64, grip: Option<AnyElement>) -> Div {
     let days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     let subtitle = if period == Period::Week {
         "Last 7 days · local time"
@@ -1531,7 +1726,7 @@ fn listening_habit(stats: &Stats, period: Period, now: u64) -> Div {
         .zip(local_time(now))
         .filter(|_| peak > 0)
     else {
-        return section("Listening habit", subtitle).child(empty_panel(
+        return section_heading("Listening habit", subtitle, grip).child(empty_panel(
             Icon::Clock,
             "No hourly activity",
             "Listening patterns appear as echoes are recorded.",
@@ -1612,7 +1807,7 @@ fn listening_habit(stats: &Stats, period: Period, now: u64) -> Div {
     let label_column = || div().w(px(29.)).flex_shrink_0();
     let grid_row = || div().flex().items_center().gap(px(4.));
     let band = || div().flex_1().min_w_0().flex().gap(px(2.));
-    section_heading("Listening habit", subtitle, Some(scale)).child(
+    section_heading("Listening habit", subtitle, profile_actions(Some(scale), grip)).child(
         profile_inset()
             .flex_1()
             .flex()
@@ -1681,6 +1876,7 @@ fn listening_habit(stats: &Stats, period: Period, now: u64) -> Div {
                     .children((0..4).map(|group| {
                         band().children((group * 6..group * 6 + 6).map(|hour| {
                             let cell = div()
+                                .id(("profile-hour", day * 24 + hour))
                                 .flex_1()
                                 .min_w_0()
                                 .h(px(if sparse { 20. } else { 12. }))
@@ -1700,8 +1896,7 @@ fn listening_habit(stats: &Stats, period: Period, now: u64) -> Div {
                                 echo_count(count),
                                 if current { " so far" } else { "" }
                             );
-                            cell.id(("profile-hour", day * 24 + hour))
-                                .bg(habit_color(count, peak))
+                            cell.bg(habit_color(count, peak))
                                 .when(current, |el| {
                                     el.border_1().border_color(rgba(accent_rgba(0x74)))
                                 })
@@ -1842,92 +2037,111 @@ fn sector_hit(
         && (start..start + sweep).contains(&angle)
 }
 
+fn genre_arcs(sweeps: impl IntoIterator<Item = f32>) -> impl Iterator<Item = (f32, f32)> {
+    sweeps.into_iter().scan(0., |start, sweep| {
+        let arc = (*start, sweep);
+        *start += sweep;
+        Some(arc)
+    })
+}
+
 fn genre_visual(
     stats: &Stats,
     diameter: f32,
     total: usize,
     selected: Option<usize>,
-    expansion: Option<f32>,
+    expanded: bool,
     cx: &Context<Desk>,
 ) -> Stateful<Div> {
-    let expanded = expansion.is_some();
     let colors = genre_colors();
-    let mut start = 0.;
-    let rings: Rc<[(f32, f32)]> = stats
-        .genres
-        .iter()
-        .map(|(_, genre)| {
-            let sweep = TAU * (genre.echoes as f32 / total as f32);
-            let arc = (start, sweep);
-            start += sweep;
-            arc
-        })
-        .collect();
+    let targets: [f32; 12] = std::array::from_fn(|i| {
+        if i < 6 {
+            stats.genres.get(i).map_or(0., |(_, genre)| {
+                TAU * genre.echoes as f32 / total.max(1) as f32
+            })
+        } else if selected.is_some_and(|index| index != i - 6) {
+            if expanded { 0.33 } else { 0.58 }
+        } else {
+            0.
+        }
+    });
+    let genre_count = stats.genres.len();
+    let sweeps = Rc::new(Cell::new([0.; 6]));
+    let rendered_sweeps = sweeps.clone();
     let bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
     let canvas_bounds = bounds.clone();
     let pick_bounds = bounds.clone();
-    let painted_rings = rings.clone();
     let outline = palette().outline;
     let panel = palette().panel;
     let width = if expanded { 17. } else { 12. };
     let radius_ratio = 0.404;
-    let artwork = canvas(
-        move |bounds, _, _| canvas_bounds.set(Some(bounds)),
-        move |bounds, _, window, _| {
-            let center = bounds.center();
-            let radius = bounds.size.width.min(bounds.size.height) * radius_ratio;
-            chart_dot(
-                window,
-                center,
-                f32::from(radius / UI_SCALE) - width * 0.65,
-                rgb(panel),
-            );
-            paint_genre_ring(
-                window,
-                center,
-                radius,
-                px(width),
-                0.,
-                TAU,
-                rgba((outline << 8) | 0x68),
-            );
-            for (i, &(start, sweep)) in painted_rings.iter().enumerate() {
-                let color = if selected.is_some_and(|index| index != i) {
-                    theme::mix_color(colors[i], panel, if expanded { 0.33 } else { 0.58 })
-                } else {
-                    colors[i]
-                };
-                paint_genre_ring(
-                    window,
-                    center,
-                    radius,
-                    px(width),
-                    start,
-                    sweep,
-                    linear_gradient(
-                        140.,
-                        linear_color_stop(
-                            rgb(theme::mix_color(
-                                color,
-                                0xffffff,
-                                if selected == Some(i) { 0.16 } else { 0.05 },
-                            )),
-                            0.,
-                        ),
-                        linear_color_stop(rgb(theme::mix_color(color, panel, 0.13)), 1.),
-                    ),
-                );
-            }
+    let artwork = motion::animate_values(
+        "genre-ring-shape",
+        targets,
+        CHART_DURATION,
+        false,
+        move |shown| {
+            let (sweeps, dimming) = shown.split_at(6);
+            let sweeps: [f32; 6] = std::array::from_fn(|i| sweeps[i]);
+            let colors: [u32; 6] =
+                std::array::from_fn(|i| theme::mix_color(colors[i], panel, dimming[i]));
+            rendered_sweeps.set(sweeps);
+            canvas(
+                move |bounds, _, _| canvas_bounds.set(Some(bounds)),
+                move |bounds, _, window, _| {
+                    let center = bounds.center();
+                    let radius = bounds.size.width.min(bounds.size.height) * radius_ratio;
+                    chart_dot(
+                        window,
+                        center,
+                        f32::from(radius / UI_SCALE) - width * 0.65,
+                        rgb(panel),
+                    );
+                    paint_genre_ring(
+                        window,
+                        center,
+                        radius,
+                        px(width),
+                        0.,
+                        TAU,
+                        rgba((outline << 8) | 0x68),
+                    );
+                    for (i, (start, sweep)) in genre_arcs(sweeps).enumerate() {
+                        if sweep <= 0. {
+                            continue;
+                        }
+                        let color = colors[i];
+                        let highlight = if selected == Some(i) { 0.16 } else { 0.05 };
+                        paint_genre_ring(
+                            window,
+                            center,
+                            radius,
+                            px(width),
+                            start,
+                            sweep,
+                            linear_gradient(
+                                140.,
+                                linear_color_stop(
+                                    rgb(theme::mix_color(color, 0xffffff, highlight)),
+                                    0.,
+                                ),
+                                linear_color_stop(rgb(theme::mix_color(color, panel, 0.13)), 1.),
+                            ),
+                        );
+                    }
+                },
+            )
+            .size_full()
+            .into_any_element()
         },
-    )
-    .size_full();
+    );
     let pick = move |position: Point<Pixels>| {
         let bounds = pick_bounds.get()?;
         let center = bounds.center();
         let radius = bounds.size.width.min(bounds.size.height) * radius_ratio;
-        rings.iter().position(|&(start, sweep)| {
-            sector_hit(position, center, radius, px(width), start, sweep)
-        })
+        genre_arcs(sweeps.get())
+            .take(genre_count)
+            .position(|(start, sweep)| sector_hit(position, center, radius, px(width), start, sweep))
     };
     let legend_bounds = bounds.clone();
     let (center_value, center_caption) = selected.map_or_else(
@@ -1948,14 +2162,15 @@ fn genre_visual(
         .children(stats.genres.iter().enumerate().map(|(i, (name, genre))| {
             let tint = colors[i];
             let bounds = legend_bounds.clone();
-            div()
+            let key = crate::key_hash(name);
+            let row = div()
                 .id((
                     if expanded {
                         "genre-popout-legend"
                     } else {
                         "profile-genre"
                     },
-                    i,
+                    key,
                 ))
                 .flex()
                 .items_center()
@@ -1965,6 +2180,7 @@ fn genre_visual(
                 .rounded(px(5.))
                 .text_size(text_px(if expanded { 13. } else { 12. }))
                 .when(selected == Some(i), |el| el.bg(rgba((tint << 8) | 0x1d)))
+                .hover(|el| el.bg(rgba((tint << 8) | 0x24)))
                 .child(
                     div()
                         .w(px(3.))
@@ -1994,9 +2210,22 @@ fn genre_visual(
                     if *entered {
                         s.preview_profile_genre(i, if expanded { None } else { bounds.get() }, cx);
                     }
-                }))
+                }));
+            motion::animate_values(
+                ("genre-legend-position", key),
+                [i as f32],
+                CHART_DURATION,
+                false,
+                move |[shown]| {
+                    let stride = if expanded { 30. } else { 26. };
+                    div()
+                        .relative()
+                        .top(px((shown - i as f32) * stride))
+                        .child(row)
+                        .into_any_element()
+                },
+            )
         }));
-    let art_size = diameter * expansion.map_or(1., |t| 0.77 + t * 0.23);
     let chart = div()
         .id(if expanded {
             "genre-popout-ring"
@@ -2004,7 +2233,7 @@ fn genre_visual(
             "profile-genre-chart"
         })
         .relative()
-        .size(px(art_size))
+        .size(px(diameter))
         .flex_shrink_0()
         .on_mouse_move(cx.listener(move |s, event: &gpui::MouseMoveEvent, _, cx| {
             if let Some(index) = pick(event.position).or((!expanded).then(|| selected.unwrap_or(0)))
@@ -2023,13 +2252,7 @@ fn genre_visual(
                 .justify_center()
                 .child(
                     div()
-                        .text_size(text_px(if expanded {
-                            31.
-                        } else if selected.is_some() {
-                            22.
-                        } else {
-                            28.
-                        }))
+                        .text_size(text_px(if expanded { 31. } else { 24. }))
                         .line_height(px(if expanded { 36. } else { 29. }))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(center_value),
@@ -2052,7 +2275,7 @@ fn genre_visual(
         })
         .flex()
         .flex_1()
-        .flex_wrap()
+        .when(!expanded, |el| el.flex_wrap())
         .items_center()
         .gap(px(if expanded { 12. } else { 10. }))
         .when(!expanded, |el| {
@@ -2060,19 +2283,17 @@ fn genre_visual(
                 s.keep_genre_preview(false, *entered, cx);
             }))
         })
-        .child(
-            div()
-                .size(px(diameter))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(chart),
-        )
+        .child(chart)
         .child(legend)
 }
 
-fn genre_graph(stats: &Stats, narrow: bool, selected: Option<usize>, cx: &Context<Desk>) -> Div {
+fn genre_graph(
+    stats: &Stats,
+    narrow: bool,
+    selected: Option<usize>,
+    grip: Option<AnyElement>,
+    cx: &Context<Desk>,
+) -> Div {
     let total: usize = stats.genres.iter().map(|(_, genre)| genre.echoes).sum();
     let description = if stats.count == total || total == 0 {
         "Share of echoes by genre".to_owned()
@@ -2083,23 +2304,19 @@ fn genre_graph(stats: &Stats, narrow: bool, selected: Option<usize>, cx: &Contex
             count_label(stats.count)
         )
     };
-    if total == 0 {
-        return section("Genre spread", description).child(empty_panel(
+    let content = if total == 0 {
+        empty_panel(
             Icon::Grid,
             "No genre data yet",
             "Tracks with known genres will appear here.",
-        ));
-    }
-    section("Genre spread", description)
+        ).into_any_element()
+    } else {
+        genre_visual(stats, if narrow { 112. } else { 132. }, total, selected, false, cx)
+            .into_any_element()
+    };
+    section_heading("Genre spread", description, grip)
         .min_h(px(202.))
-        .child(genre_visual(
-            stats,
-            if narrow { 112. } else { 132. },
-            total,
-            selected,
-            None,
-            cx,
-        ))
+        .child(content)
 }
 
 fn metric(
@@ -2161,63 +2378,71 @@ fn metric(
                     .w(relative(0.29))
                     .h(px(30.))
                     .when(bars, |el| {
-                        el.flex().items_end().gap(px(2.)).pb(px(4.)).children(
-                            values.iter().enumerate().map(|(i, &value)| {
-                                let current = i + 1 == values.len() && value > 0;
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .rounded(px(2.))
-                                    .h(px(2. + 21. * value as f32 / peak as f32))
-                                    .bg(linear_gradient(
-                                        180.,
-                                        linear_color_stop(
-                                            rgba(accent_rgba(if current {
-                                                0xf4
-                                            } else if value == 0 {
-                                                0x36
-                                            } else {
-                                                0xaa
-                                            })),
-                                            0.,
-                                        ),
-                                        linear_color_stop(
-                                            rgba(accent_rgba(if value == 0 { 0x28 } else { 0x53 })),
-                                            1.,
-                                        ),
-                                    ))
-                            }),
-                        )
+                        el.child(interpolate_series(values, peak, metric_bars))
                     })
                     .when(!bars, |el| el.child(line_chart(values, peak, false, None))),
             )
         })
 }
 
+fn metric_bars(series: &[f32]) -> AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .items_end()
+        .gap(px(2.))
+        .pb(px(4.))
+        .children(series.iter().enumerate().map(|(i, &value)| {
+            let current = i + 1 == series.len() && value > 0.;
+            let top = if current {
+                0xf4
+            } else if value == 0. {
+                0x36
+            } else {
+                0xaa
+            };
+            let bottom = if value == 0. { 0x28 } else { 0x53 };
+            div()
+                .flex_1()
+                .min_w_0()
+                .rounded(px(2.))
+                .h(px(2. + 21. * value))
+                .bg(linear_gradient(
+                    180.,
+                    linear_color_stop(rgba(accent_rgba(top)), 0.),
+                    linear_color_stop(rgba(accent_rgba(bottom)), 1.),
+                ))
+        }))
+        .into_any_element()
+}
+
 fn rank_bar(count: usize, max: usize) -> Div {
+    let share = (count as f32 / max.max(1) as f32).min(1.);
     div()
         .w_full()
         .h(px(2.))
         .rounded_full()
         .bg(rgba(accent_rgba(0x18)))
-        .child(
+        .child(motion::animate_value("profile-rank-fill", share, false, |shown| {
             div()
                 .h_full()
-                .w(relative(count as f32 / max.max(1) as f32))
+                .w(relative(shown))
                 .rounded_full()
-                .bg(rgba(accent_rgba(0xb0))),
-        )
+                .bg(rgba(accent_rgba(0xb0)))
+                .into_any_element()
+        }))
 }
 
-fn profile_list_row(kind: &'static str, index: usize) -> Stateful<Div> {
+fn profile_list_row(kind: &'static str, key: u64) -> Stateful<Div> {
     profile_inset()
-        .id((kind, index))
-        .h(px(44.))
+        .id((kind, key))
+        .h(px(PROFILE_ROW_HEIGHT))
         .px(px(8.))
         .flex()
         .items_center()
         .gap(px(9.))
         .cursor_pointer()
+        .block_mouse_except_scroll()
         .hover(|el| {
             el.bg(rgb(palette().hover))
                 .border_color(rgba(accent_rgba(0x3d)))
@@ -2303,7 +2528,7 @@ impl Desk {
             .listener_view
             .stats
             .as_ref()
-            .and_then(|(_, stats)| stats.genres.get(index))
+            .and_then(|snapshot| snapshot.stats.genres.get(index))
         else {
             return;
         };
@@ -2323,7 +2548,7 @@ impl Desk {
             self.listener_view.genre_preview = Some(GenrePreview {
                 selected: name.clone(),
                 source,
-                opened: Instant::now(),
+                reveal: Default::default(),
                 leaving: None,
                 source_hovered: true,
                 popout_hovered: false,
@@ -2361,8 +2586,8 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let preview = self.listener_view.genre_preview.as_ref()?;
-        let stats = Rc::clone(&self.listener_view.stats.as_ref()?.1);
+        let preview = self.listener_view.genre_preview.as_mut()?;
+        let stats = Rc::clone(&self.listener_view.stats.as_ref()?.stats);
         let Some(selected) = stats
             .genres
             .iter()
@@ -2372,27 +2597,15 @@ impl Desk {
             return None;
         };
         let reduced = self.library.data.lyrics.reduce_motion;
-        let opening = if reduced {
-            1.
-        } else {
-            (preview.opened.elapsed().as_secs_f32() / 0.19).min(1.)
-        };
-        let leaving = preview.leaving.map(|at| at.elapsed().as_secs_f32());
-        if leaving.is_some_and(|elapsed| elapsed >= 0.26) {
+        let open = preview.is_open();
+        let Some(amount) = preview.reveal.update(open, reduced, window) else {
             self.listener_view.genre_preview = None;
             window.request_animation_frame();
             return None;
-        }
-        if opening < 1. || leaving.is_some() {
-            window.request_animation_frame();
-            self.raf_requested = true;
-        }
-        let reveal = 1. - (1. - opening).powi(3);
-        let fade = if reduced {
-            1.
-        } else {
-            1. - leaving.map_or(0., |elapsed| ((elapsed - 0.17) / 0.09).clamp(0., 1.))
         };
+        if open && preview.leaving.is_some() {
+            window.request_animation_frame();
+        }
         let viewport = window.viewport_size();
         let width = px(452.).min(viewport.width - px(28.));
         let source = preview.source;
@@ -2419,6 +2632,7 @@ impl Desk {
                     .items_center()
                     .justify_between()
                     .gap(px(7.))
+                    .h(px(21.))
                     .child(
                         div()
                             .flex()
@@ -2443,6 +2657,8 @@ impl Desk {
                     .child(
                         div()
                             .text_xs()
+                            .max_w(relative(0.68))
+                            .truncate()
                             .text_color(rgb(palette().muted))
                             .child(genre_share(genre, tagged, stats.count)),
                     ),
@@ -2476,10 +2692,24 @@ impl Desk {
                 },
             )));
 
-        let mut songs = div().flex().flex_col();
+        // Reserve the same chart and detail geometry for every hovered genre.
+        let song_slots = stats
+            .genres
+            .iter()
+            .map(|(_, genre)| genre.top_tracks.len())
+            .max()
+            .unwrap_or(0);
+        let song_height = px(PROFILE_ROW_HEIGHT) * song_slots
+            + px(PROFILE_ROW_GAP) * song_slots.saturating_sub(1);
+        let mut songs = div()
+            .flex()
+            .flex_col()
+            .gap(px(PROFILE_ROW_GAP))
+            .min_h(song_height);
         let peak = genre.top_tracks.first().map_or(1, |(_, count)| *count);
         for (i, (track, count)) in genre.top_tracks.iter().enumerate() {
             songs = songs.child(self.listener_track_row(
+                crate::key_hash(&track.id),
                 i,
                 Some((*count, peak)),
                 track,
@@ -2490,7 +2720,7 @@ impl Desk {
             ));
         }
         let top_artists = ranking(genre.artists.values().cloned().collect());
-        let artists = div().flex().flex_wrap().gap(px(5.)).children(
+        let artists = div().flex().h(px(28.)).gap(px(5.)).children(
             top_artists
                 .into_iter()
                 .take(3)
@@ -2500,13 +2730,16 @@ impl Desk {
                     div()
                         .id(("genre-popout-artist", i))
                         .rounded(px(5.))
+                        .flex_1()
+                        .min_w_0()
                         .px(px(7.))
-                        .py(px(4.))
+                        .flex()
+                        .items_center()
                         .bg(rgb(palette().panel))
                         .text_xs()
                         .cursor_pointer()
                         .hover(|el| el.bg(rgb(palette().hover)))
-                        .child(format!("{name} · {count}"))
+                        .child(div().min_w_0().truncate().child(format!("{name} · {count}")))
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.open_artist(artist.clone(), None, None, cx)
                         }))
@@ -2530,6 +2763,7 @@ impl Desk {
                     .child(self.listener_view.period.label()),
             );
         let panel = div()
+            .opacity(amount)
             .id("genre-popout")
             .w(width)
             .max_h(viewport.height - px(118.))
@@ -2539,8 +2773,9 @@ impl Desk {
             .border_1()
             .border_color(rgba((tint << 8) | 0x52))
             .bg(rgb(palette().modal))
+            .font_family(self.library.data.ui_font.family())
+            .text_color(rgb(palette().text))
             .shadow_2xl()
-            .opacity(reveal * fade)
             .on_hover(
                 cx.listener(|s, entered: &bool, _, cx| s.keep_genre_preview(true, *entered, cx)),
             )
@@ -2556,7 +2791,7 @@ impl Desk {
                         chart_diameter,
                         tagged,
                         Some(selected),
-                        Some(reveal),
+                        true,
                         cx,
                     ))
                     .child(summary)
@@ -2599,10 +2834,6 @@ impl Desk {
                         gpui::Corner::TopRight
                     })
                     .position(anchor)
-                    .offset(point(
-                        px((if on_right { -21. } else { 21. }) * (1. - reveal)),
-                        px(0.),
-                    ))
                     .snap_to_window_with_margin(gpui::Edges::all(px(12.)))
                     .child(panel),
             )
@@ -2647,24 +2878,20 @@ impl Desk {
         let image = avatar_url
             .as_deref()
             .and_then(|url| self.covers.get_url(url, window, cx));
-        let tile = div()
-            .size(px(PROFILE_ROW_ART))
-            .flex_shrink_0()
-            .rounded_full()
-            .overflow_hidden()
-            .bg(rgb(palette().active))
-            .flex()
-            .items_center()
-            .justify_center()
-            .map(|el| match image {
-                Some(image) => el.child(
-                    img(image)
-                        .size_full()
-                        .rounded_full()
-                        .object_fit(ObjectFit::Cover),
-                ),
-                None => el.child(draw_icon(Icon::Person, 14., rgb(palette().muted).into())),
-            });
+        let tile = cover_layers(
+            div()
+                .size(px(PROFILE_ROW_ART))
+                .flex_shrink_0()
+                .rounded_full()
+                .overflow_hidden()
+                .bg(rgb(palette().active))
+                .flex()
+                .items_center()
+                .justify_center(),
+            image,
+            PROFILE_ROW_ART * 0.5,
+            || draw_icon(Icon::Person, 14., rgb(palette().muted).into()),
+        );
         (tile, browse_id, avatar_url)
     }
 
@@ -2978,15 +3205,33 @@ impl Desk {
     }
 
     pub(super) fn choose_listener_image(&mut self, kind: ProfileImage, cx: &mut Context<Self>) {
+        let shape = match kind {
+            ProfileImage::Avatar => ImageShape::Square(192),
+            ProfileImage::Banner => ImageShape::Banner,
+        };
+        self.choose_image(ImageWork::Pick(kind), kind.label(), shape, cx);
+    }
+
+    pub(super) fn choose_playlist_cover(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.choose_image(ImageWork::PlaylistCover(id), "playlist cover", ImageShape::Square(384), cx);
+    }
+
+    fn choose_image(
+        &mut self,
+        work: ImageWork,
+        label: &'static str,
+        shape: ImageShape,
+        cx: &mut Context<Self>,
+    ) {
         if self.listener_view.image_work.is_some() {
             return;
         }
-        self.listener_view.image_work = Some(ImageWork::Pick(kind));
+        self.listener_view.image_work = Some(work);
         let reply = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(format!("Choose a {}", kind.label()).into()),
+            prompt: Some(format!("Choose a {label}").into()),
         });
         cx.spawn(async move |weak, cx| {
             let selected = match reply.await {
@@ -2997,7 +3242,7 @@ impl Desk {
             let photo = match selected {
                 Some(Ok(path)) => Some(
                     cx.background_executor()
-                        .spawn(async move { read_profile_image(&path, kind) })
+                        .spawn(async move { read_profile_image(&path, shape) })
                         .await,
                 ),
                 Some(Err(error)) => Some(Err(error)),
@@ -3006,8 +3251,15 @@ impl Desk {
             let _ = weak.update(cx, move |s, cx| {
                 s.listener_view.image_work = None;
                 match photo {
-                    Some(Ok(PickedProfileImage::Avatar(bytes))) => {
-                        if s.edit(|library| {
+                    Some(Ok(PickedProfileImage::Square(bytes))) => {
+                        if let ImageWork::PlaylistCover(id) = work {
+                            if let Some(old_cover) = s.edit(|library| {
+                                let playlist = library.playlist_mut(id)?;
+                                Ok(std::mem::replace(&mut playlist.cover, PlaylistCover::new(bytes)))
+                            }) && let Some(image) = old_cover.image() {
+                                image.clone().remove_asset(cx);
+                            }
+                        } else if s.edit(|library| {
                             Arc::make_mut(&mut library.listener).avatar = bytes.into();
                             Ok(())
                         })
@@ -3028,7 +3280,7 @@ impl Desk {
                         }
                     }
                     Some(Err(error)) => {
-                        s.add_notification(format!("Could not set {}: {error:#}", kind.label()));
+                        s.add_notification(format!("Could not set {label}: {error:#}"));
                     }
                     None => {}
                 }
@@ -3344,6 +3596,7 @@ impl Desk {
 
     fn listener_track_row(
         &mut self,
+        key: u64,
         index: usize,
         rank: Option<(usize, usize)>,
         track: &Track,
@@ -3359,7 +3612,7 @@ impl Desk {
             "profile-history-track"
         };
         let track_to_play = track.clone();
-        profile_list_row(kind, index)
+        profile_list_row(kind, key)
             .on_click(cx.listener(move |s, _, _, cx| {
                 s.play(track_to_play.clone());
                 cx.notify();
@@ -3396,10 +3649,12 @@ impl Desk {
     fn switch_profile_tab(&mut self, tab: ProfileTab) {
         if self.listener_view.tab != tab {
             self.listener_view.tab = tab;
-            self.listener_view.transition =
-                (!self.library.data.lyrics.reduce_motion).then(Instant::now);
-            self.listener_view.activity_hover = None;
-            self.listener_view.reset_genre_preview();
+            self.listener_view
+                .tab_motion
+                .begin(!self.library.data.lyrics.reduce_motion);
+            self.listener_view.overview_reordered = None;
+            self.listener_view.reset_hover();
+            self.listener_view.reset_list_motion();
             if self.listener_view.history_page != 0 {
                 self.listener_view.history_page = 0;
                 self.listener_view.invalidate();
@@ -3408,14 +3663,115 @@ impl Desk {
         }
     }
 
+    fn reorder_overview(&mut self, from: OverviewPanel, to: OverviewPanel) {
+        if self.listener_view.tab != ProfileTab::Overview || from == to {
+            return;
+        }
+        if self.edit(|library| {
+            let mut order = library.listener.overview_order();
+            let from_index = order.iter().position(|&panel| panel == from).unwrap();
+            let to_index = order.iter().position(|&panel| panel == to).unwrap();
+            order.remove(from_index);
+            order.insert(to_index, from);
+            Arc::make_mut(&mut library.listener).overview_order = order;
+            Ok(())
+        }).is_some() {
+            self.listener_view.overview_reordered =
+                (!self.library.data.lyrics.reduce_motion).then(Instant::now);
+            self.listener_view.reset_hover();
+        }
+    }
+
+    fn overview_grip(panel: OverviewPanel, cx: &Context<Self>) -> AnyElement {
+        let tooltip = format!("Drag to move {} · or focus and use arrow keys", panel.title());
+        div()
+            .id(("overview-grip", panel as usize))
+            .tab_index(0)
+            .size(px(23.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.))
+            .cursor(gpui::CursorStyle::OpenHand)
+            .hover(|el| el.bg(rgb(palette().hover)))
+            .focus(|el| el.bg(rgba(accent_rgba(0x38))))
+            .child(div().flex().flex_col().gap(px(2.5)).children((0..3).map(|_| {
+                div().flex().gap(px(2.5)).children((0..2).map(|_| {
+                    div().size(px(2.5)).rounded_full().bg(rgb(palette().muted))
+                }))
+            })))
+            .tooltip(move |_, cx| {
+                cx.new(|_| settings::SidebarTooltip(tooltip.clone())).into()
+            })
+            .on_drag(OverviewDrag(panel), |drag, _, _, cx| cx.new(|_| *drag))
+            .on_key_down(cx.listener(move |s, event: &gpui::KeyDownEvent, window, cx| {
+                let delta = match event.keystroke.key.as_str() {
+                    "left" | "up" => -1,
+                    "right" | "down" => 1,
+                    _ => return,
+                };
+                if event.keystroke.modifiers != gpui::Modifiers::default() {
+                    return;
+                }
+                let order = s.library.data.listener.overview_order();
+                if let Some(index) = order.iter().position(|&item| item == panel)
+                    && let Some(target) = index.checked_add_signed(delta).and_then(|i| order.get(i))
+                {
+                    s.reorder_overview(panel, *target);
+                    cx.notify();
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            }))
+            .into_any_element()
+    }
+
+    fn overview_grid(
+        &self,
+        mut cards: HashMap<OverviewPanel, Div>,
+        wide: bool,
+        paired: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let groups: &[usize] = if wide { &[3, 3] } else if paired { &[1, 2, 2, 1] } else { &[1; 6] };
+        let mut order = self.library.data.listener.overview_order().into_iter();
+        div().flex().flex_col().gap(px(11.)).children(groups.iter().enumerate().map(|(row, &count)| {
+            div().flex().gap(px(10.)).children(order.by_ref().take(count).enumerate().map(|(column, panel)| {
+                let card = cards.remove(&panel).expect("every overview panel is rendered");
+                let tile = div()
+                    .id(("overview-drop", panel as usize))
+                    .flex()
+                    .min_w_0()
+                    .rounded(px(13.))
+                    .p(px(1.))
+                    .border_1()
+                    .border_color(transparent_black())
+                    .when(wide && row == 0 && column == 0, |el| el.w(relative(0.42)))
+                    .when(!(wide && row == 0 && column == 0), |el| el.flex_1())
+                    .drag_over(move |style, drag: &OverviewDrag, _, _| {
+                        if drag.0 == panel {
+                            style
+                        } else {
+                            style.border_color(rgba(accent_rgba(0xbb))).bg(rgba(accent_rgba(0x20)))
+                        }
+                    })
+                    .on_drop(cx.listener(move |s, drag: &OverviewDrag, _, cx| {
+                        s.reorder_overview(drag.0, panel);
+                        cx.notify();
+                    }))
+                    .child(card.flex_1());
+                motion::snap_tile(("overview-panel", panel as usize), self.listener_view.overview_reordered, tile)
+            }))
+        }))
+    }
+
     fn set_profile_period(&mut self, period: Period) {
         if self.listener_view.period != period {
             self.listener_view.period = period;
             self.listener_view.history_page = 0;
             self.listener_view.invalidate();
             self.listener_view.reset_genre_preview();
-            self.listener_view.transition =
-                (!self.library.data.lyrics.reduce_motion).then(Instant::now);
             self.backfill_listener_genres();
         }
     }
@@ -3472,6 +3828,7 @@ impl Desk {
                     .child(self.profile_avatar(34., palette().accent))
                     .child(
                         div()
+                            .id("profile-avatar-hover")
                             .absolute()
                             .inset_0()
                             .flex()
@@ -3615,6 +3972,7 @@ impl Desk {
                     .text_size(text_px(if narrow { 13. } else { 14. }))
                 }),
             );
+        let tabs = motion::tab_rail(tabs, "profile-tab-marker", tab as usize, rgb(palette().accent).into());
         let period = self.listener_view.period;
         let filters = div()
             .flex()
@@ -3652,6 +4010,7 @@ impl Desk {
                             }))
                     }),
             );
+        let filters = motion::tab_rail(filters, "profile-period-marker", period as usize, rgb(palette().accent).into());
         let banner_style = self.library.data.listener.active_banner();
         let banner = self.profile_banner();
         let banner_art = if banner_style == ListenerBanner::Uploaded {
@@ -3850,12 +4209,7 @@ impl Desk {
                 cx,
             ));
             for playlist in &self.library.data.playlists {
-                let covers = playlist
-                    .tracks
-                    .iter()
-                    .take(4)
-                    .map(|track| self.covers.get(track, window, cx))
-                    .collect();
+                let art = playlist_artwork(playlist, 44., 6., &mut self.covers, window, cx);
                 cards.push(
                     home::surface()
                         .h(px(74.))
@@ -3866,7 +4220,7 @@ impl Desk {
                             ("profile-playlist", playlist.id),
                             playlist.name.clone(),
                             format!("{} tracks", count_label(playlist.tracks.len())).into(),
-                            playlist_mosaic(covers, 44., 6.),
+                            art,
                             Page::Playlist(playlist.id),
                             1.,
                             false,
@@ -3970,7 +4324,9 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> Div {
         let now = unix_time();
-        let period = self.listener_view.period;
+        let requested_period = self.listener_view.period;
+        let reduced = self.library.data.lyrics.reduce_motion;
+        let tab_motion = self.listener_view.tab_motion.clone();
         let width = f32::from(window.viewport_size().width) / UI_SCALE - side_width;
         let wide = width >= 1120.;
         let paired = width >= 665.;
@@ -3983,8 +4339,10 @@ impl Desk {
         };
         let tab = self.listener_view.tab;
         let overview = tab == ProfileTab::Overview;
+        let grip = |panel, cx: &Context<Self>| overview.then(|| Self::overview_grip(panel, cx));
         let heading = self.profile_heading(width, inset, cx);
         let dashboard = div().flex().flex_col().child(heading);
+        let finish = |body| dashboard.child(tab_motion.render(body, reduced));
         let mut body = div()
             .relative()
             .px(px(inset))
@@ -3993,57 +4351,55 @@ impl Desk {
             .flex()
             .flex_col()
             .gap(px(13.));
-        if let Some(started) = self.listener_view.transition {
-            let t = started.elapsed().as_secs_f32() / 0.18;
-            if t < 1. && !self.library.data.lyrics.reduce_motion {
-                window.request_animation_frame();
-                self.raf_requested = true;
-                let remaining = (1. - t).powi(3);
-                body = body.top(px(5. * remaining)).opacity(1. - 0.32 * remaining);
-            } else {
-                self.listener_view.transition = None;
-            }
-        }
-        if tab == ProfileTab::Collections {
-            return dashboard
-                .child(body.child(self.profile_shortcuts(tab, compact, wide, window, cx)));
-        }
-        let stale = self.listener_view.stats.as_ref().is_none_or(|(at, _)| now / 60 != *at / 60);
-        if stale && self.listener_view.stats_work.is_none() {
+        let revision = self.listener_view.stats_revision;
+        let stale = self.listener_view.stats.as_ref().is_none_or(|snapshot| {
+            snapshot.revision != revision || now / 60 != snapshot.at / 60
+        });
+        if tab != ProfileTab::Collections && stale && self.listener_view.stats_work.is_none() {
             let page = self.listener_view.history_page;
             if self.library.data.listener.listens.len() > 4096 {
                 let library = self.library.data.clone();
                 self.listener_view.stats_work = Some(cx.spawn(async move |weak, cx| {
                     let (stats, page) = cx.background_executor()
-                        .spawn(async move { listener_stats(&library, period, now, page) })
+                        .spawn(async move { listener_stats(&library, requested_period, now, page) })
                         .await;
                     let _ = weak.update(cx, |desk, cx| {
-                        desk.listener_view.history_page = page;
-                        desk.listener_view.stats = Some((now, Rc::new(stats)));
-                        desk.listener_view.stats_work = None;
+                        if desk.listener_view.stats_revision != revision {
+                            return;
+                        }
+                        desk.listener_view.publish_stats(
+                            stats,
+                            requested_period,
+                            now,
+                            page,
+                        );
                         cx.notify();
                     });
                 }));
             } else {
-                let (stats, page) = listener_stats(&self.library.data, period, now, page);
-                self.listener_view.history_page = page;
-                self.listener_view.stats = Some((now, Rc::new(stats)));
+                let (stats, page) = listener_stats(&self.library.data, requested_period, now, page);
+                self.listener_view.publish_stats(stats, requested_period, now, page);
             }
         }
-        let Some((_, stats)) = &self.listener_view.stats else {
-            return dashboard.child(body.child(empty_panel(
-                Icon::Clock,
-                "Loading listening stats…",
-                "Reading your echo history.",
+        if tab == ProfileTab::Collections {
+            return finish(body.child(self.profile_shortcuts(tab, compact, wide, window, cx)));
+        }
+        let Some(snapshot) = &self.listener_view.stats else {
+            return finish(body.child(empty_panel(
+                    Icon::Clock,
+                    "Loading listening stats…",
+                    "Reading your echo history.",
             )));
         };
-        let stats = Rc::clone(stats);
+        let stats = Rc::clone(&snapshot.stats);
+        let period = snapshot.period;
+        let chart_time = snapshot.at;
+        let history_page = snapshot.history_page;
         if stats.count == 0 {
             if tab == ProfileTab::Library {
                 body = body.child(self.profile_shortcuts(tab, compact, wide, window, cx));
             }
-            return dashboard
-                .child(body.child(self.profile_empty(stats.observed_from.is_some(), cx)));
+            return finish(body.child(self.profile_empty(stats.observed_from.is_some(), cx)));
         }
         let bucket_count = period.activity_buckets();
         let pair = |left: AnyElement, right: AnyElement| {
@@ -4113,231 +4469,272 @@ impl Desk {
                         })
                     })
                 });
-            for _ in 0..if paired { 1 } else { 2 } {
+            let columns = if paired { 4 } else { 2 };
+            for _ in 0..4 / columns {
                 let mut row = div().flex().gap(px(12.));
-                for card in cards.by_ref().take(if paired { 4 } else { 2 }) {
+                for card in cards.by_ref().take(columns) {
                     row = row.child(card);
                 }
                 body = body.child(row);
             }
         }
         let show_time = self.listener_view.show_time;
-        let toggle =
-            || {
-                div()
+        let toggle = || {
+            let switch = div()
+                .flex_shrink_0()
+                .p(px(2.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(palette().border))
+                .bg(rgb(palette().panel))
+                .child(div()
+                    .relative()
                     .flex()
-                    .flex_shrink_0()
-                    .p(px(2.))
-                    .gap(px(2.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgb(palette().border))
+                    .child(motion::animate_value(
+                        "activity-mode-fill",
+                        if show_time { 48. } else { 0. },
+                        false,
+                        |left| div()
+                            .absolute()
+                            .left(px(left))
+                            .top_0()
+                            .bottom_0()
+                            .w(px(48.))
+                            .rounded(px(5.))
+                            .bg(rgba(accent_rgba(0x32)))
+                            .border_1()
+                            .border_color(rgba(accent_rgba(0x58)))
+                            .into_any_element(),
+                    ))
                     .children([(false, "Echoes"), (true, "Time")].into_iter().map(
                         |(time, label)| {
                             div()
                                 .id(("profile-graph-mode", usize::from(time)))
-                                .px(px(9.))
-                                .py(px(4.))
+                                .relative()
+                                .w(px(48.))
+                                .h(px(25.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .rounded(px(5.))
                                 .cursor_pointer()
                                 .text_size(text_px(11.))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(if time == show_time {
                                     palette().text
                                 } else {
                                     palette().muted
                                 }))
-                                .when(time == show_time, |el| el.bg(rgba(accent_rgba(0x34))))
-                                .hover(|el| el.bg(rgba(accent_rgba(0x42))))
+                                .hover(|el| el.text_color(rgb(palette().text)))
                                 .child(label)
                                 .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.listener_view.show_time = time;
-                                    s.listener_view.activity_hover = None;
-                                    cx.notify();
+                                    if s.listener_view.show_time != time {
+                                        s.listener_view.show_time = time;
+                                        cx.notify();
+                                    }
                                 }))
                         },
-                    ))
-                    .into_any_element()
-            };
+                    )))
+                .into_any_element();
+            profile_actions(Some(switch), grip(OverviewPanel::Activity, cx)).unwrap()
+        };
+        let activity_hover = self.listener_view.activity_hover;
+        let mut overview_cards = HashMap::new();
         if overview || tab == ProfileTab::Insights {
             let activity = activity_graph(
                 &stats,
                 period,
                 show_time,
-                now,
+                chart_time,
                 toggle(),
                 cx,
-                self.listener_view.activity_hover,
+                activity_hover,
             );
             let selected_genre = self
                 .listener_view
                 .genre_preview
                 .as_ref()
+                .filter(|preview| preview.is_open())
                 .and_then(|preview| {
                     stats
                         .genres
                         .iter()
                         .position(|(name, _)| *name == preview.selected)
                 });
-            let genres = genre_graph(&stats, width < 1260. && wide, selected_genre, cx);
-            let habit = listening_habit(&stats, period, now);
-            body = if wide && overview {
-                body.child(
-                    div()
-                        .flex()
-                        .gap(px(12.))
-                        .child(activity.w(relative(0.42)))
-                        .child(habit.flex_1())
-                        .child(genres.flex_1()),
-                )
+            let genres = genre_graph(&stats, width < 1260. && wide, selected_genre, grip(OverviewPanel::Genres, cx), cx);
+            let habit = listening_habit(&stats, period, chart_time, grip(OverviewPanel::Habit, cx));
+            if overview {
+                overview_cards.extend([
+                    (OverviewPanel::Activity, activity),
+                    (OverviewPanel::Habit, habit),
+                    (OverviewPanel::Genres, genres),
+                ]);
             } else if paired {
-                body.child(activity).child(pair(
-                    habit.flex_1().into_any_element(),
-                    genres.flex_1().into_any_element(),
-                ))
+                body = body.child(activity).child(pair(habit.flex_1().into_any_element(), genres.flex_1().into_any_element()));
             } else {
-                body.child(habit).child(activity).child(genres)
-            };
+                body = body.child(habit).child(activity).child(genres);
+            }
         } else if tab == ProfileTab::Activity {
-            body = body.child(activity_graph(
-                &stats,
-                period,
-                show_time,
-                now,
-                toggle(),
-                cx,
-                self.listener_view.activity_hover,
-            ));
+            body = body.child(activity_graph(&stats, period, show_time, chart_time, toggle(), cx, activity_hover));
         } else {
             body = body.child(self.profile_shortcuts(tab, compact, wide, window, cx));
         }
         if overview || matches!(tab, ProfileTab::Library | ProfileTab::Insights) {
             let row_limit = if overview { PROFILE_PREVIEW_ROWS } else { 6 };
             let peak = stats.tracks.first().map_or(1, |row| row.1);
-            let mut track_rows = div().flex().flex_col().gap(px(4.));
-            for (i, (track, count)) in stats.tracks.iter().take(row_limit).enumerate() {
-                track_rows = track_rows.child(self.listener_track_row(
+            let track_rows = self.listener_view.ranked_tracks.update(
+                stats.tracks.iter().take(row_limit).map(|(track, count)| {
+                    (crate::key_hash(&track.id), (track.clone(), *count))
+                }),
+                &profile_row_geometry(),
+                None,
+                reduced,
+                window,
+            );
+            let track_rows = track_rows.render(|key, i, (track, count)| {
+                self.listener_track_row(
+                    key,
                     i,
-                    Some((*count, peak)),
-                    track,
-                    count_label(*count),
+                    Some((count, peak)),
+                    &track,
+                    count_label(count),
                     width >= 540.,
                     window,
                     cx,
-                ));
-            }
+                )
+            }).id("profile-ranked-tracks");
             let tracks = section_heading(
                 "Top tracks",
                 "Echoes per song",
-                (overview && stats.tracks.len() > row_limit)
-                    .then(|| self.profile_more(ProfileTab::Library, "profile-more-tracks", cx)),
+                profile_actions(
+                    (overview && stats.tracks.len() > row_limit)
+                        .then(|| self.profile_more(ProfileTab::Library, "profile-more-tracks", cx)),
+                    grip(OverviewPanel::Tracks, cx),
+                ),
             )
             .flex_1()
             .child(track_rows);
             let peak = stats.artists.first().map_or(1, |row| row.1);
-            let row_limit = if overview { PROFILE_PREVIEW_ROWS } else { 6 };
+            let artist_rows = self.listener_view.ranked_artists.update(
+                stats.artists.iter().take(row_limit).map(|(artist, count)| {
+                    let key = crate::key_hash(&crate::mixes::identity(&artist.name));
+                    (key, (artist.clone(), *count))
+                }),
+                &profile_row_geometry(),
+                None,
+                reduced,
+                window,
+            );
+            let artist_rows = artist_rows.render(|key, i, (artist, count)| {
+                let name = artist.name.clone();
+                let (photo, browse_id, avatar_url) = self.ranked_artist_avatar(&artist, window, cx);
+                profile_list_row("profile-top-artist", key)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.open_artist(name.clone(), browse_id.clone(), avatar_url.clone(), cx);
+                    }))
+                    .child(profile_list_position(i))
+                    .child(photo)
+                    .child(profile_list_title(artist.name.clone(), None))
+                    .child(profile_list_meta(
+                        count_label(count),
+                        (width >= 540.).then_some((count, peak)),
+                    ))
+                    .into_any_element()
+            }).id("profile-ranked-artists");
             let artists = section_heading(
                 "Top artists",
                 "Includes credited collaborators",
-                (overview && stats.artists.len() > row_limit)
-                    .then(|| self.profile_more(ProfileTab::Insights, "profile-more-artists", cx)),
+                profile_actions(
+                    (overview && stats.artists.len() > row_limit)
+                        .then(|| self.profile_more(ProfileTab::Insights, "profile-more-artists", cx)),
+                    grip(OverviewPanel::Artists, cx),
+                ),
             )
             .flex_1()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .children(stats.artists.iter().take(row_limit).enumerate().map(
-                        |(i, (artist, count))| {
-                            let name = artist.name.clone();
-                            let (photo, browse_id, avatar_url) =
-                                self.ranked_artist_avatar(artist, window, cx);
-                            profile_list_row("profile-top-artist", i)
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.open_artist(
-                                        name.clone(),
-                                        browse_id.clone(),
-                                        avatar_url.clone(),
-                                        cx,
-                                    );
-                                }))
-                                .child(profile_list_position(i))
-                                .child(photo)
-                                .child(profile_list_title(artist.name.clone(), None))
-                                .child(profile_list_meta(
-                                    count_label(*count),
-                                    (width >= 540.).then_some((*count, peak)),
-                                ))
-                        },
-                    ))
-                    .when(stats.artists.is_empty(), |el| {
-                        el.child(empty_panel(
-                            Icon::Person,
-                            "No credited artists",
-                            "Echoes with artist credits will appear here.",
-                        ))
-                    }),
-            );
-            if overview && wide {
-                let history = self.profile_history(&stats, overview, now, window, cx);
-                return dashboard.child(
-                    body.child(
-                        div()
-                            .flex()
-                            .gap(px(12.))
-                            .child(tracks)
-                            .child(artists)
-                            .child(history.flex_1()),
-                    ),
-                );
+            .child(artist_rows)
+            .when(stats.artists.is_empty(), |el| {
+                el.child(empty_panel(
+                    Icon::Person,
+                    "No credited artists",
+                    "Echoes with artist credits will appear here.",
+                ))
+            });
+            if overview {
+                overview_cards.extend([(OverviewPanel::Tracks, tracks), (OverviewPanel::Artists, artists)]);
+            } else {
+                body = body.child(pair(tracks.into_any_element(), artists.into_any_element()));
             }
-            body = body.child(pair(tracks.into_any_element(), artists.into_any_element()));
         }
         if overview || tab == ProfileTab::Activity {
-            body = body.child(self.profile_history(&stats, overview, now, window, cx));
+            let history = self.profile_history(&stats, history_page, overview, now, window, cx);
+            if overview {
+                overview_cards.insert(OverviewPanel::History, history);
+                body = body.child(self.overview_grid(overview_cards, wide, paired, cx));
+            } else {
+                body = body.child(history);
+            }
         }
-        dashboard.child(body)
+        finish(body)
     }
 
     fn profile_history(
         &mut self,
         stats: &Stats,
+        page: usize,
         overview: bool,
         now: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut rows = div().flex().flex_col().gap(px(4.));
-        for (index, (track, at)) in stats
-            .history
-            .iter()
-            .take(if overview {
-                PROFILE_PREVIEW_ROWS
-            } else {
-                HISTORY_PAGE
-            })
-            .enumerate()
-        {
-            rows = rows.child(self.listener_track_row(
+        let shown_page = if overview { 0 } else { page };
+        if self.listener_view.history_rows_page != Some(shown_page) {
+            self.listener_view.history_rows = Default::default();
+            self.listener_view.history_rows_page = Some(shown_page);
+        }
+        let entries = if overview && page > 0 {
+            &stats.latest_history
+        } else {
+            &stats.history
+        };
+        let mut occurrences = HashMap::new();
+        let rows = self.listener_view.history_rows.update(
+            entries.iter().take(if overview { PROFILE_PREVIEW_ROWS } else { HISTORY_PAGE })
+                .map(|(track, at)| {
+                    let occurrence = occurrences.entry((track.id.as_str(), *at)).or_insert(0_usize);
+                    let key = BuildHasherDefault::<DefaultHasher>::default()
+                        .hash_one((track.id.as_str(), *at, *occurrence));
+                    *occurrence += 1;
+                    (key, (track.clone(), *at))
+                }),
+            &profile_row_geometry(),
+            None,
+            self.library.data.lyrics.reduce_motion,
+            window,
+        );
+        let rows = rows.render(|key, index, (track, at)| {
+            self.listener_track_row(
+                key,
                 index,
                 None,
-                track,
-                elapsed_label(now.saturating_sub(*at)),
+                &track,
+                elapsed_label(now.saturating_sub(at)),
                 false,
                 window,
                 cx,
-            ));
-        }
+            )
+        }).id("profile-history-rows");
         let mut history = section_heading(
             "Echo history",
             "Most recent first",
-            (overview && stats.count > PROFILE_PREVIEW_ROWS)
-                .then(|| self.profile_more(ProfileTab::Activity, "profile-more-history", cx)),
+            profile_actions(
+                (overview && stats.count > PROFILE_PREVIEW_ROWS)
+                    .then(|| self.profile_more(ProfileTab::Activity, "profile-more-history", cx)),
+                overview.then(|| Self::overview_grip(OverviewPanel::History, cx)),
+            ),
         )
         .child(rows);
         let history_pages = stats.count.div_ceil(HISTORY_PAGE);
         if !overview && history_pages > 1 {
-            let page = self.listener_view.history_page;
             let step = |id, icon, enabled: bool, older| {
                 icon_btn(
                     id,
@@ -4346,9 +4743,12 @@ impl Desk {
                     palette().muted,
                     cx.listener(move |s, _, _, cx| {
                         if enabled {
-                            s.listener_view.history_page = if older { page + 1 } else { page - 1 };
-                            s.listener_view.invalidate();
-                            cx.notify();
+                            let next = if older { page + 1 } else { page - 1 };
+                            if s.listener_view.history_page != next {
+                                s.listener_view.history_page = next;
+                                s.listener_view.invalidate();
+                                cx.notify();
+                            }
                         }
                     }),
                 )

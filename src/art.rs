@@ -1,13 +1,14 @@
 use crate::catalog::Track;
 use crate::lyrics::Blur;
 use gpui::{
-    App, Asset, AssetSource, Image, ImageFormat, RenderImage, SharedString, Window,
+    App, Asset, AssetSource, Image, ImageFormat, RenderImage, SharedString, Styled, Window,
 };
 use std::{
     borrow::Cow,
     cell::Cell,
     collections::HashMap,
     sync::{Arc, LazyLock},
+    time::Instant,
 };
 
 pub struct EmbeddedAssets;
@@ -414,19 +415,52 @@ pub struct Covers {
     decoded_bytes: usize,
 }
 
+#[derive(Clone)]
+pub(crate) struct CoverArt {
+    pub(crate) image: Arc<RenderImage>,
+    pub(crate) visibility: f32,
+}
+
+impl CoverArt {
+    pub(crate) fn into_img(self) -> gpui::Img {
+        gpui::img(self.image).opacity(self.visibility)
+    }
+}
+
 struct CoverEntry {
     used: Cell<u64>,
     // None means the GPUI asset task has yet to return a result.
     loaded: Option<Option<Arc<RenderImage>>>,
+    appeared: Cell<Option<Instant>>,
+}
+
+impl CoverEntry {
+    fn present(&self, window: &Window) -> Option<Option<CoverArt>> {
+        let Some(image) = self.loaded.as_ref()? else {
+            return Some(None);
+        };
+        let appeared = self
+            .appeared
+            .get()
+            .filter(|_| window.interactive_style_animations_enabled());
+        let visibility = appeared.map_or(1., |start| {
+            let t = (start.elapsed().as_secs_f32() / 0.20).min(1.);
+            t * t * (3. - 2. * t)
+        });
+        if visibility < 1. {
+            window.request_animation_frame();
+        } else {
+            self.appeared.set(None);
+        }
+        Some(Some(CoverArt {
+            image: image.clone(),
+            visibility,
+        }))
+    }
 }
 
 impl Covers {
-    pub fn get(
-        &mut self,
-        t: &Track,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<Arc<RenderImage>> {
+    pub fn get(&mut self, t: &Track, window: &mut Window, cx: &mut App) -> Option<CoverArt> {
         self.lookup(t, window, cx).flatten()
     }
 
@@ -436,7 +470,7 @@ impl Covers {
         t: &Track,
         window: &mut Window,
         cx: &mut App,
-    ) -> Option<Option<Arc<RenderImage>>> {
+    ) -> Option<Option<CoverArt>> {
         if t.thumbnail.is_empty() {
             return self.fetch(&t.id, window, cx);
         }
@@ -451,7 +485,7 @@ impl Covers {
         url: &str,
         window: &mut Window,
         cx: &mut App,
-    ) -> Option<Arc<RenderImage>> {
+    ) -> Option<CoverArt> {
         if url.is_empty() {
             return None;
         }
@@ -463,31 +497,39 @@ impl Covers {
         key: &str,
         window: &mut Window,
         cx: &mut App,
-    ) -> Option<Option<Arc<RenderImage>>> {
+    ) -> Option<Option<CoverArt>> {
         let stamp = self.tick;
         self.tick = self.tick.wrapping_add(1);
-        let key = if let Some((existing, entry)) = self.entries.get_key_value(key) {
+        let (key, pending) = if let Some((existing, entry)) = self.entries.get_key_value(key) {
             entry.used.set(stamp);
-            if let Some(loaded) = &entry.loaded {
-                return Some(loaded.clone());
+            if let Some(cover) = entry.present(window) {
+                return Some(cover);
             }
-            existing.clone()
+            (existing.clone(), true)
         } else {
             let key: Arc<str> = Arc::from(key);
             self.entries.insert(
                 key.clone(),
-                CoverEntry { used: Cell::new(stamp), loaded: None },
+                CoverEntry {
+                    used: Cell::new(stamp),
+                    loaded: None,
+                    appeared: Cell::new(None),
+                },
             );
-            key
+            (key, false)
         };
-        let loaded = window.use_asset::<Cover>(&key, cx);
-        if let Some(image) = &loaded {
+        let presented = window.use_asset::<Cover>(&key, cx).map(|image| {
             self.decoded_bytes += image.as_ref().map_or(0, |image| cover_bytes(image));
             // A ready asset no longer needs a shared task lookup on every redraw.
-            self.entries.get_mut(&key).expect("cover is cached").loaded = loaded.clone();
-        }
+            let entry = self.entries.get_mut(&key).expect("cover is cached");
+            entry
+                .appeared
+                .set((pending && image.is_some()).then(Instant::now));
+            entry.loaded = Some(image);
+            entry.present(window).expect("cover load has finished")
+        });
         self.trim(window, cx);
-        loaded
+        presented
     }
 
     fn trim(&mut self, window: &mut Window, cx: &mut App) {

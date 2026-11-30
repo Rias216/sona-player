@@ -741,7 +741,7 @@ impl Render for TheaterTooltip {
             .ceil()
             .min(text_width_limit);
         let body = tooltip_lines(self.1, width, measure_body).join("\n");
-        div()
+        let tooltip = div()
             .w(width + horizontal_inset)
             .p(padding)
             .rounded(gpui::px(8.))
@@ -770,7 +770,12 @@ impl Render for TheaterTooltip {
                     .font_weight(FontWeight::NORMAL)
                     .text_color(rgb(palette().muted))
                     .child(body),
-            )
+            );
+        motion::reveal(
+            "theater-tooltip",
+            tooltip,
+            !window.interactive_style_animations_enabled(),
+        )
     }
 }
 
@@ -1012,6 +1017,7 @@ fn set_number(
     (suffix, units_per_value): (&'static str, i32),
     set: impl Fn(&mut Desk, i32) + Clone + 'static,
     number_edit: Option<&TheaterNumberEdit>,
+    dragging: bool,
     cx: &mut Context<Desk>,
 ) -> Stateful<Div> {
     let (min, max) = range.into_inner();
@@ -1081,9 +1087,10 @@ fn set_number(
             )
     };
     let clear_drag = || {
-        cx.listener(move |s, _, _, _| {
-            if s.theater.settings_drag == Some(label) {
-                s.theater.settings_drag = None;
+        cx.listener(move |s, _, _, cx| {
+            if s.settings_slider_drag == Some(label) {
+                s.settings_slider_drag = None;
+                cx.notify();
             }
         })
     };
@@ -1179,19 +1186,20 @@ fn set_number(
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
-                                s.theater.settings_drag = Some(label);
+                                s.settings_slider_drag = Some(label);
                                 apply_x(s, event.position.x, &bounds_down, &set_down);
                                 cx.notify();
                             }),
                         )
                         .on_mouse_move(cx.listener(
                             move |s, event: &gpui::MouseMoveEvent, _, cx| {
-                                if s.theater.settings_drag == Some(label) {
+                                if s.settings_slider_drag == Some(label) {
                                     if event.dragging() {
                                         apply_x(s, event.position.x, &bounds_move, &set_move);
                                         cx.notify();
                                     } else {
-                                        s.theater.settings_drag = None;
+                                        s.settings_slider_drag = None;
+                                        cx.notify();
                                     }
                                 }
                             },
@@ -1206,32 +1214,38 @@ fn set_number(
                             .absolute()
                             .inset_0(),
                         )
-                        .child(
-                            div()
-                                .relative()
-                                .w_full()
-                                .h(gpui::px(2.))
-                                .rounded_full()
-                                .bg(rgb(palette().outline))
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(fraction))
-                                        .rounded_full()
-                                        .bg(rgb(palette().accent)),
-                                )
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left(relative(fraction))
-                                        .top(gpui::px(-3.))
-                                        .ml(gpui::px(-4.))
-                                        .size(gpui::px(8.))
-                                        .rounded_full()
-                                        .bg(rgb(palette().accent))
-                                        .shadow_xs(),
-                                ),
-                        ),
+                        .child(motion::animate_value(
+                            "slider-position",
+                            fraction,
+                            dragging,
+                            |fraction| {
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .h(gpui::px(2.))
+                                    .rounded_full()
+                                    .bg(rgb(palette().outline))
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(fraction))
+                                            .rounded_full()
+                                            .bg(rgb(palette().accent)),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left(relative(fraction))
+                                            .top(gpui::px(-3.))
+                                            .ml(gpui::px(-4.))
+                                            .size(gpui::px(8.))
+                                            .rounded_full()
+                                            .bg(rgb(palette().accent))
+                                            .shadow_xs(),
+                                    )
+                                    .into_any_element()
+                            },
+                        )),
                 )
                 .child(
                     div()
@@ -1373,7 +1387,7 @@ impl Desk {
             .child(
                 settings_row(
                     "Reduce motion",
-                    "Turn off animated artwork and lyric transitions.",
+                    "Turn off interface animations, including animated artwork and lyric transitions.",
                 )
                 .child(switch_pill(
                     "setting-lyric-motion",
@@ -1401,6 +1415,7 @@ impl Desk {
                     });
                 },
                 self.theater.number_edit.as_ref(),
+                self.settings_slider_drag == Some("Default timing offset"),
                 cx,
             ))
             .when(!in_theater, |el| {
@@ -1610,6 +1625,7 @@ impl Desk {
                     s.edit_lyric_look(|look| *field(look) = value as u16);
                 },
                 self.theater.number_edit.as_ref(),
+                self.settings_slider_drag == Some(label),
                 cx,
             )
         };
@@ -2194,7 +2210,7 @@ fn backdrop(
 impl Desk {
     pub(crate) fn toggle_lyrics_settings(&mut self) {
         self.theater.settings_open = !self.theater.settings_open;
-        self.theater.settings_drag = None;
+        self.settings_slider_drag = None;
         self.theater.number_edit = None;
         self.theater.versions_open = false;
         if self.theater.settings_open {
@@ -2271,7 +2287,7 @@ impl Desk {
                         .size(px(28.)),
                     ),
             )
-            .child(
+            .child(motion::tab_rail(
                 home::inset_surface()
                     .mx_2p5()
                     .mt_1p5()
@@ -2294,7 +2310,7 @@ impl Desk {
                                 cx.listener(move |s, _, _, cx| {
                                     if s.theater.settings_tab != choice {
                                         s.theater.settings_tab = choice;
-                                        s.theater.settings_drag = None;
+                                        s.settings_slider_drag = None;
                                         s.theater.settings_scroll.set_offset(point(px(0.), px(0.)));
                                         cx.notify();
                                     }
@@ -2308,7 +2324,10 @@ impl Desk {
                             .truncate()
                         }),
                     ),
-            )
+                "theater-tab-marker",
+                tab as usize,
+                rgb(palette().accent).into(),
+            ))
             .child(
                 div()
                     .id("theater-appearance-scroll")
@@ -2317,7 +2336,11 @@ impl Desk {
                     .min_h_0()
                     .overflow_y_scroll()
                     .p_2p5()
-                    .child(controls),
+                    .child(motion::reveal(
+                        ("theater-settings-content", tab as usize),
+                        controls,
+                        self.library.data.lyrics.reduce_motion,
+                    )),
             )
             .child(
                 div()
@@ -2435,13 +2458,15 @@ impl Desk {
                                 .flex_col()
                                 .gap(gpui::px(4.))
                                 .font_family("Roboto")
-                                .child(
+                                .child(motion::reveal(
+                                    ("mini-lyric-line", crate::key_hash(&line)),
                                     div()
                                         .text_size(gpui::px(14.))
                                         .font_weight(FontWeight::BOLD)
                                         .truncate()
                                         .child(line),
-                                )
+                                    self.library.data.lyrics.reduce_motion,
+                                ))
                                 .child(
                                     div()
                                         .text_size(gpui::px(9.))
@@ -2469,6 +2494,12 @@ impl Desk {
         let version = track.as_ref().and_then(|track| self.lyrics_version(track));
         let version_id = version.as_ref().map_or("", |version| version.id.as_str());
         let track_changed = self.theater.track_id != id;
+        let version_changed = self.theater.version != version_id;
+        if reduced || track_changed {
+            self.theater.version_changed_at = None;
+        } else if version_changed && !self.theater.version.is_empty() && !version_id.is_empty() {
+            self.theater.version_changed_at = Some(now);
+        }
         if reduced {
             self.theater.lyric_loading = None;
             self.theater.lyric_reveal = None;
@@ -2484,7 +2515,7 @@ impl Desk {
             self.theater.lyric_loading = (!reduced && track.is_some()).then_some(now);
             self.theater.lyric_reveal = None;
         }
-        if track_changed || self.theater.version != version_id {
+        if track_changed || version_changed {
             self.theater.track_id = id.into();
             self.theater.version = version_id.into();
             self.theater.active = None;
@@ -2500,6 +2531,7 @@ impl Desk {
                 self.theater.phase = 0.;
                 self.theater.offset_input = None;
                 self.theater.versions_open = false;
+                self.theater_versions_motion = Default::default();
             }
         }
         let animate_artwork =
@@ -2513,7 +2545,8 @@ impl Desk {
         }
         let cover = track
             .as_ref()
-            .and_then(|track| self.covers.get(track, window, cx));
+            .and_then(|track| self.covers.get(track, window, cx))
+            .map(|cover| cover.image);
         let artwork_key = cover
             .as_ref()
             .map(|cover| (cover.id, look.blur, look.artwork_blur.min(160)));
@@ -2677,8 +2710,14 @@ impl Desk {
                         cx.notify();
                     }),
                 ));
-            if self.theater.versions_open {
-                pane = pane.child(deferred(self.lyrics_versions_menu(track, cx)));
+            if let Some(amount) =
+                self.theater_versions_motion
+                    .update(self.theater.versions_open, reduced, window)
+            {
+                pane = pane.child(deferred(motion::pointer_events(
+                    motion::panel_fade(self.lyrics_versions_menu(track, cx), amount),
+                    self.theater.versions_open,
+                )));
             }
         }
         let controls = div()
@@ -2722,6 +2761,9 @@ impl Desk {
                         }),
                     )),
             );
+        let settings_amount =
+            self.theater_settings_motion
+                .update(self.theater.settings_open, reduced, window);
         let mut content = div()
             .relative()
             .size_full()
@@ -2729,6 +2771,11 @@ impl Desk {
             .pr(self.theater_settings_inset(window))
             .flex()
             .flex_col();
+        let version_reveal = motion::active_reveal(
+            &mut self.theater.version_changed_at,
+            motion::SECTION_DURATION,
+            reduced,
+        );
         let loading = track
             .as_ref()
             .and_then(|track| self.lyrics.entry(&track.id))
@@ -2765,7 +2812,11 @@ impl Desk {
                 content = content.child(Self::theater_empty("Instrumental track", window));
             } else {
                 if self.theater.timing && version.synced() {
-                    content = content.child(self.lyrics_timing_toolbar(track, &version, cx));
+                    content = content.child(motion::reveal(
+                        "theater-timing-controls",
+                        self.lyrics_timing_toolbar(track, &version, cx),
+                        reduced,
+                    ));
                 }
                 content = content.child(
                     self.theater_lines(track, &version, look, reduced, entrance, window, cx),
@@ -2787,10 +2838,13 @@ impl Desk {
                 window,
             ));
         }
-        pane.child(content)
+        pane.child(motion::reveal_at(version_reveal, content))
             .child(controls)
-            .when(self.theater.settings_open, |el| {
-                el.child(deferred(self.theater_settings_panel(cx)))
+            .when_some(settings_amount, |el, amount| {
+                el.child(deferred(motion::pointer_events(
+                    motion::panel_fade(self.theater_settings_panel(cx), amount),
+                    self.theater.settings_open,
+                )))
             })
             .into_any_element()
     }
@@ -2823,11 +2877,15 @@ impl Desk {
     }
 
     fn theater_settings_inset(&self, window: &Window) -> Pixels {
-        if self.theater.settings_open && self.theater_pane_width(window) >= f32::from(px(940.)) {
-            px(THEATER_SETTINGS_WIDTH + 2. * THEATER_SETTINGS_MARGIN)
-        } else {
-            px(0.)
+        if self.theater_pane_width(window) < f32::from(px(940.)) {
+            return px(0.);
         }
+        let amount = if self.library.data.lyrics.reduce_motion {
+            f32::from(self.theater.settings_open)
+        } else {
+            self.theater_settings_motion.progress()
+        };
+        px(THEATER_SETTINGS_WIDTH + 2. * THEATER_SETTINGS_MARGIN) * amount
     }
 
     fn theater_lyric_loader(&self, reduced: bool, window: &Window) -> Div {

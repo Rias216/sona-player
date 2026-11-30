@@ -8,7 +8,7 @@ use std::{
     time::Instant,
 };
 
-const HOME_REFLOW_SECS: f32 = 0.26;
+const HOME_REFLOW_SECS: f32 = motion::TILE_REFLOW_DURATION.as_secs_f32();
 const HOME_EXIT_SECS: f32 = 0.20;
 const LIBRARY_CARD_HEIGHT: f32 = 74.;
 const LIBRARY_CARD_GAP: f32 = 16.;
@@ -202,12 +202,7 @@ pub(super) enum HomeTileKind {
     LikedShortcut {
         subtitle: String,
     },
-    PlaylistShortcut {
-        id: u64,
-        name: String,
-        track_count: usize,
-        tracks: Vec<Track>,
-    },
+    PlaylistShortcut(crate::library::Playlist),
     NightDriveShortcut,
     DownloadsShortcut,
     QuickTrack {
@@ -251,6 +246,7 @@ struct ShelfTransition {
 struct ShelfMotion {
     columns: usize,
     last_art: f32,
+    last_tile_w: f32,
     last_shelf_h: f32,
     measured_h: Rc<Cell<f32>>,
     measured_for_art: f32,
@@ -263,6 +259,7 @@ impl ShelfMotion {
         Self {
             columns: 0,
             last_art: 0.,
+            last_tile_w: 0.,
             last_shelf_h: 0.,
             measured_h: Rc::new(Cell::new(0.)),
             measured_for_art: 0.,
@@ -274,7 +271,7 @@ impl ShelfMotion {
     fn current_poses(&self, now: Instant) -> (f32, HashMap<String, TileSlot>) {
         if let Some(tr) = &self.transition {
             let t = (now.duration_since(tr.started).as_secs_f32() / HOME_REFLOW_SECS).clamp(0., 1.);
-            let ease = 1. - (1. - t).powi(3);
+            let ease = motion::ease_out(t);
             let h = tr.from_shelf_h + (self.last_shelf_h - tr.from_shelf_h) * ease;
             let mut map = HashMap::with_capacity(self.tiles.len());
             for tile in &self.tiles {
@@ -456,6 +453,24 @@ pub(super) fn artwork_image(source: impl Into<gpui::ImageSource>, height: f32, r
         )
 }
 
+pub(super) fn cover_artwork(
+    cover: Option<art::CoverArt>,
+    height: f32,
+    radius: f32,
+    placeholder: impl FnOnce() -> Div,
+) -> Div {
+    cover_layers(
+        div()
+            .w_full()
+            .h(px(height))
+            .rounded(px(radius))
+            .overflow_hidden(),
+        cover,
+        radius,
+        placeholder,
+    )
+}
+
 pub(super) fn emblem(height: f32, icon: Icon, light: u32, dark: u32) -> Div {
     div()
         .w_full()
@@ -488,7 +503,7 @@ fn quick_tile(
     title: impl Into<SharedString>,
     subtitle: impl IntoElement,
     cover: Div,
-    icon: Icon,
+    icon: impl IntoElement,
 ) -> Stateful<Div> {
     surface()
         .id(id)
@@ -501,7 +516,7 @@ fn quick_tile(
         .hover(|s| s.bg(rgb(palette().active)))
         .child(cover.w(px(QUICK_ART)).flex_shrink_0())
         .child(labeled_tile(title, subtitle))
-        .child(draw_icon(icon, 17., rgb(palette().muted).into()))
+        .child(icon)
 }
 
 pub(super) fn artwork_tile(
@@ -525,7 +540,11 @@ pub(super) fn artwork_tile(
         .child(tile_labels(title, subtitle, Some(px(art_size))))
 }
 
-pub(super) fn home_play_badge(icon: Icon, group: impl Into<SharedString>, visible: bool) -> Div {
+pub(super) fn home_play_badge(
+    icon: impl IntoElement,
+    group: impl Into<SharedString>,
+    visible: bool,
+) -> Div {
     div()
         .absolute()
         .bottom(px(7.))
@@ -540,7 +559,7 @@ pub(super) fn home_play_badge(icon: Icon, group: impl Into<SharedString>, visibl
         .when(!visible, |el| {
             el.opacity(0.).group_hover(group, |s| s.opacity(1.))
         })
-        .child(draw_icon(icon, 18., rgb(palette().on_accent).into()))
+        .child(icon)
 }
 
 impl Desk {
@@ -720,28 +739,20 @@ impl Desk {
 
             if loaded.len() >= 4 {
                 playlist_mosaic(loaded, size, radius)
-            } else if let Some(first) = loaded.into_iter().next().flatten() {
-                div()
-                    .size(px(size))
-                    .rounded(px(radius))
-                    .overflow_hidden()
-                    .flex_shrink_0()
-                    .child(
-                        img(first)
-                            .size_full()
-                            .rounded(px(radius))
-                            .object_fit(ObjectFit::Cover),
-                    )
             } else {
-                let (light, dark) = if index == 1 {
-                    (palette().outline, palette().elevated)
-                } else {
-                    (
-                        mix_color(palette().elevated, palette().home_line, 0.35),
-                        palette().home_glow,
-                    )
-                };
-                emblem(size, Icon::Radio, light, dark).w(px(size))
+                cover_artwork(loaded.into_iter().next().flatten(), size, radius, || {
+                    let (light, dark) = if index == 1 {
+                        (palette().outline, palette().elevated)
+                    } else {
+                        (
+                            mix_color(palette().elevated, palette().home_line, 0.35),
+                            palette().home_glow,
+                        )
+                    };
+                    emblem(size, Icon::Radio, light, dark)
+                })
+                .w(px(size))
+                .flex_shrink_0()
             }
         };
         if size >= 90. {
@@ -825,12 +836,12 @@ impl Desk {
     }
 
     fn home_header(&self, cx: &mut Context<Self>) -> Div {
-        let (label, icon) = if self.state.playing {
-            ("Pause", Icon::Pause)
+        let label = if self.state.playing {
+            "Pause"
         } else if self.state.track.is_some() || !self.library.data.recent.is_empty() {
-            ("Resume", Icon::Play)
+            "Resume"
         } else {
-            ("Play", Icon::Play)
+            "Play"
         };
         div()
             .flex()
@@ -865,8 +876,29 @@ impl Desk {
                             .justify_center()
                             .gap(px(5.))
                             .cursor_pointer()
-                            .child(draw_icon(icon, 17., rgb(palette().on_accent).into()))
-                            .child(label)
+                            .child(playback_glyph(
+                                self.state.playing,
+                                17.,
+                                rgb(palette().on_accent).into(),
+                            ))
+                            .child(
+                                div()
+                                    .relative()
+                                    .child(div().invisible().child("Resume"))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(motion::reveal(
+                                                ("home-resume-label", crate::key_hash(label)),
+                                                label,
+                                                self.library.data.lyrics.reduce_motion,
+                                            )),
+                                    ),
+                            )
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.resume_home();
                                 cx.notify();
@@ -915,7 +947,13 @@ impl Desk {
         page: Page,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        quick_tile(id, title, subtitle.into(), cover, Icon::Forward)
+        quick_tile(
+            id,
+            title,
+            subtitle.into(),
+            cover,
+            draw_icon(Icon::Forward, 17., rgb(palette().muted).into()),
+        )
             .on_click(cx.listener(move |s, _, _, cx| {
                 s.navigate(page);
                 cx.notify();
@@ -942,32 +980,18 @@ impl Desk {
             },
         )];
 
-        let playlists: Vec<_> = self
+        let playlists = self
             .library
             .data
             .playlists
             .iter()
             .filter(|p| p.favorite)
             .chain(self.library.data.playlists.iter().filter(|p| !p.favorite))
-            .take(3)
-            .map(|p| {
-                (
-                    p.id,
-                    p.name.clone(),
-                    p.tracks.len(),
-                    p.tracks.iter().take(4).cloned().collect::<Vec<_>>(),
-                )
-            })
-            .collect();
-        for (id, name, track_count, tracks) in playlists {
+            .take(3);
+        for playlist in playlists {
             cards.push((
-                format!("shortcut-pl:{id}"),
-                HomeTileKind::PlaylistShortcut {
-                    id,
-                    name,
-                    track_count,
-                    tracks,
-                },
+                format!("shortcut-pl:{}", playlist.id),
+                HomeTileKind::PlaylistShortcut(playlist.clone()),
             ));
         }
 
@@ -1054,16 +1078,11 @@ impl Desk {
             .track
             .as_ref()
             .is_some_and(|active| active.id == track.id);
-        let icon = if current && self.state.playing {
-            Icon::Pause
-        } else {
-            Icon::Play
-        };
+        let playing = current && self.state.playing;
         let height = art_size.unwrap_or(QUICK_ART);
-        let cover = match self.covers.get(&track, window, cx) {
-            Some(image) => artwork_image(image, height, 7.),
-            None => emblem(height, Icon::Note, palette().outline, palette().elevated),
-        };
+        let cover = cover_artwork(self.covers.get(&track, window, cx), height, 7., || {
+            emblem(height, Icon::Note, palette().outline, palette().elevated)
+        });
         let menu_track = track.clone();
         let menu_id = track.id.clone();
         let group: SharedString = format!("home-track-{}", track.id).into();
@@ -1076,7 +1095,11 @@ impl Desk {
                 artists,
                 cover
                     .relative()
-                    .child(home_play_badge(icon, group, current)),
+                    .child(home_play_badge(
+                        playback_glyph(playing, 18., rgb(palette().on_accent).into()),
+                        group,
+                        current,
+                    )),
                 height,
             )
         } else {
@@ -1085,7 +1108,7 @@ impl Desk {
                 track.title.clone(),
                 artists,
                 cover,
-                icon,
+                playback_glyph(playing, 17., rgb(palette().muted).into()),
             )
         };
         card.when(current, |el| el.border_color(rgba(accent_rgba(0x66))))
@@ -1165,9 +1188,12 @@ impl Desk {
         };
         let active = self.context == page && self.state.track.is_some();
         let playing = self.context == page && self.state.playing;
-        let icon = if playing { Icon::Pause } else { Icon::Play };
         let group: SharedString = format!("home-collection-{slot}").into();
-        let play = home_play_badge(icon, group.clone(), active)
+        let play = home_play_badge(
+            playback_glyph(playing, 18., rgb(palette().on_accent).into()),
+            group.clone(),
+            active,
+        )
             .id(("home-collection-play", slot))
             .hover(|s| s.bg(rgb(palette().accent_hover)))
             .on_click(cx.listener(move |s, _, _, cx| {
@@ -1207,23 +1233,14 @@ impl Desk {
                 Page::Liked,
                 cx,
             ),
-            HomeTileKind::PlaylistShortcut {
-                id,
-                name,
-                track_count,
-                tracks,
-            } => {
-                let covers = tracks
-                    .iter()
-                    .take(4)
-                    .map(|track| self.covers.get(track, window, cx))
-                    .collect();
+            HomeTileKind::PlaylistShortcut(playlist) => {
+                let art = playlist_artwork(&playlist, QUICK_ART, 7., &mut self.covers, window, cx);
                 self.home_shortcut(
-                    ("shortcut-playlist", id),
-                    name,
-                    song_count(track_count),
-                    playlist_mosaic(covers, QUICK_ART, 7.),
-                    Page::Playlist(id),
+                    ("shortcut-playlist", playlist.id),
+                    playlist.name,
+                    song_count(playlist.tracks.len()),
+                    art,
+                    Page::Playlist(playlist.id),
                     cx,
                 )
             }
@@ -1290,28 +1307,11 @@ impl Desk {
                 } else {
                     Icon::Person
                 };
-                let image = cover.map_or_else(
-                    || {
-                        let placeholder =
-                            emblem(art_size, icon, palette().outline, palette().elevated);
-                        if release.is_some() {
-                            placeholder
-                        } else {
-                            placeholder.rounded_full().overflow_hidden()
-                        }
-                    },
-                    |cover| {
-                        artwork_image(
-                            cover,
-                            art_size,
-                            if release.is_some() {
-                                7.
-                            } else {
-                                art_size * 0.5
-                            },
-                        )
-                    },
-                );
+                let radius = if release.is_some() { 7. } else { art_size * 0.5 };
+                let image = cover_artwork(cover, art_size, radius, || {
+                    emblem(art_size, icon, palette().outline, palette().elevated)
+                        .rounded(px(radius))
+                });
                 let label = if release.is_some() {
                     Self::artist_links("continue-album-artists", &track.credits_cow(), cx)
                 } else {
@@ -1369,6 +1369,7 @@ impl Desk {
             w: f32,
             art: f32,
             alpha: f32,
+            exiting: bool,
             kind: HomeTileKind,
         }
 
@@ -1385,6 +1386,9 @@ impl Desk {
                 .shelves
                 .entry(shelf_id)
                 .or_insert_with(ShelfMotion::new);
+            if reduced {
+                motion.transition = None;
+            }
             let measured = motion.measured_h.get();
             let row_h = if is_quick {
                 if measured > 20. {
@@ -1411,6 +1415,7 @@ impl Desk {
                 && motion.columns == columns
                 && keys_same
                 && (motion.last_art - target_art).abs() < 0.01
+                && (motion.last_tile_w - tile_w).abs() < 0.01
                 && (motion.last_shelf_h - target_h).abs() < 0.01
             {
                 motion.measured_for_art = target_art;
@@ -1460,6 +1465,7 @@ impl Desk {
 
                 motion.columns = columns;
                 motion.last_art = target_art;
+                motion.last_tile_w = tile_w;
                 motion.last_shelf_h = target_h;
                 motion.tiles = target_slots.clone();
                 if motion.transition.is_none() {
@@ -1471,7 +1477,7 @@ impl Desk {
                     let elapsed = now.duration_since(tr.started).as_secs_f32();
                     if elapsed < HOME_REFLOW_SECS {
                         let t = (elapsed / HOME_REFLOW_SECS).clamp(0., 1.);
-                        let ease = 1. - (1. - t).powi(3);
+                        let ease = super::motion::ease_out(t);
                         let cur_h = tr.from_shelf_h + (target_h - tr.from_shelf_h) * ease;
                         let mut list = Vec::with_capacity(tr.exiting.len() + target_slots.len());
                         if elapsed < HOME_EXIT_SECS {
@@ -1484,6 +1490,7 @@ impl Desk {
                                     w: ex.w,
                                     art: ex.art,
                                     alpha: fade,
+                                    exiting: true,
                                     kind: ex.kind.clone(),
                                 });
                             }
@@ -1496,17 +1503,19 @@ impl Desk {
                                     w: prev.w + (slot.w - prev.w) * ease,
                                     art: prev.art + (slot.art - prev.art) * ease,
                                     alpha: 1.,
+                                    exiting: false,
                                     kind: slot.kind.clone(),
                                 });
                             } else {
                                 let enter_t = ((t - 0.10) / 0.90).clamp(0., 1.);
-                                let enter_ease = 1. - (1. - enter_t).powi(3);
+                                let enter_ease = super::motion::ease_out(enter_t);
                                 list.push(DrawTile {
                                     x: slot.x,
                                     y: slot.y + (1. - enter_ease) * 10.,
                                     w: slot.w,
                                     art: slot.art,
                                     alpha: enter_ease,
+                                    exiting: false,
                                     kind: slot.kind.clone(),
                                 });
                             }
@@ -1544,7 +1553,7 @@ impl Desk {
                         .top(px(item.y))
                         .w(px(item.w))
                         .when(item.alpha < 0.999, |el| el.opacity(item.alpha))
-                        .child(card),
+                        .child(motion::pointer_events(card, !item.exiting)),
                 );
             }
             return layer;
@@ -1656,8 +1665,8 @@ impl Desk {
                             .items_center()
                             .justify_center()
                             .hover(|s| s.bg(rgb(palette().active)))
-                            .child(draw_icon(
-                                if playing { Icon::Pause } else { Icon::Play },
+                            .child(playback_glyph(
+                                playing,
                                 17.,
                                 rgb(palette().text).into(),
                             ))
@@ -1851,14 +1860,6 @@ impl Desk {
         let listening =
             self.home_listening_shelves(width, track_columns, card_size(track_columns), window, cx);
         let geometry = self.home_motion.wave_bounds.clone();
-        // The transition fades the whole page together. Once it settles, the
-        // backdrop can repaint behind the cached, transparent content pane.
-        let transitioning = self.page_transition.is_some_and(|(started, _)| {
-            started.elapsed().as_secs_f32() < 0.20 && !self.library.data.lyrics.reduce_motion
-        });
-        let pending = self.home_motion.wave_frame_pending.clone();
-        let animated = !self.library.data.lyrics.reduce_motion
-            && (!self.benchmark || self.benchmark_foreground);
         let sections = div()
             .px(px(inset))
             .pt(px(10.))
@@ -1885,14 +1886,17 @@ impl Desk {
                     .px(px(inset))
                     .pt(px(14.))
                     .pb(px(17.))
-                    .when(transitioning, |el| el.bg(home_gradient()))
-                    .child(canvas(move |bounds, window, _| {
-                        geometry.set((!transitioning).then(|| (bounds, window.content_mask().bounds)));
-                    }, move |bounds, _, window, cx| {
-                        if transitioning {
-                            paint_home_wave(bounds, animated, &pending, window.current_view(), window, cx);
-                        }
-                    }).absolute().inset_0().size_full())
+                    .child(
+                        canvas(
+                            move |bounds, window, _| {
+                                geometry.set(Some((bounds, window.content_mask().bounds)));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    )
                     .child(
                         div()
                             .relative()
@@ -1973,19 +1977,14 @@ impl Desk {
                         ),
                     );
                     for playlist in &self.library.data.playlists {
-                        let covers = playlist
-                            .tracks
-                            .iter()
-                            .take(4)
-                            .map(|t| self.covers.get(t, window, cx))
-                            .collect();
+                        let art = playlist_artwork(playlist, 44., 6., &mut self.covers, window, cx);
                         cards.push(
                             surface()
                                 .child(self.sidebar_playlist(
                                     ("playlist-index", playlist.id),
                                     playlist.name.clone(),
                                     song_count(playlist.tracks.len()),
-                                    playlist_mosaic(covers, 44., 6.),
+                                    art,
                                     Page::Playlist(playlist.id),
                                     1.0,
                                     false,
@@ -2121,28 +2120,26 @@ impl Desk {
                                         .as_ref()
                                         .and_then(|t| desk.covers.get(t, window, cx))
                                 });
-                            let avatar = div()
-                                .size(px(52.))
-                                .rounded_full()
-                                .bg(rgb(palette().active))
-                                .overflow_hidden()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .map(|el| match img_src {
-                                    Some(c) => el.child(
-                                        img(c)
-                                            .size_full()
-                                            .rounded_full()
-                                            .object_fit(ObjectFit::Cover),
-                                    ),
-                                    None => el.child(draw_icon(
+                            let avatar = cover_layers(
+                                div()
+                                    .size(px(52.))
+                                    .rounded_full()
+                                    .bg(rgb(palette().active))
+                                    .overflow_hidden()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center(),
+                                img_src,
+                                26.,
+                                || {
+                                    draw_icon(
                                         Icon::Person,
                                         22.,
                                         rgb(palette().dim).into(),
-                                    )),
-                                });
+                                    )
+                                },
+                            );
                             let subtitle = if item.followed {
                                 "Following · Artist"
                             } else {
@@ -2242,28 +2239,74 @@ impl Desk {
         body.into_any_element()
     }
 
-    pub(super) fn render_download_status(&self) -> Div {
+    pub(super) fn render_download_status(&mut self, window: &Window) -> Div {
+        let reduced = self.library.data.lyrics.reduce_motion;
+        let mounted = self.download_motion.statuses.is_some();
+        let statuses = self.download_motion.statuses.get_or_insert_default();
+        for track in &self.pending_downloads {
+            if !statuses.iter().any(|status| status.track.id == track.id) {
+                statuses.push(DownloadStatusRow {
+                    track: track.clone(),
+                    visibility: Tween::new(f32::from(!mounted)),
+                });
+            }
+        }
+        let mut visible = Vec::with_capacity(statuses.len());
+        let mut bottom_spacing = 0_f32;
+        let height = px(56.);
+        let gap = px(8.);
+        statuses.retain_mut(|status| {
+            let track = &status.track;
+            let active = self
+                .pending_downloads
+                .iter()
+                .any(|pending| pending.id == track.id);
+            let target = f32::from(active);
+            let duration = if active { 0.18 } else { motion::VALUE_DURATION };
+            let amount = status.visibility.update(target, duration, reduced);
+            if amount != target {
+                window.request_animation_frame();
+            } else if !active {
+                return false;
+            }
+            bottom_spacing = bottom_spacing.max(amount);
+            visible.push(
+                div()
+                    .id(("download-status", crate::key_hash(&track.id)))
+                    .relative()
+                    .h((height + gap) * amount)
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .child(
+                        surface()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(height)
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(draw_icon(Icon::Download, 16., rgb(palette().accent).into()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .child(format!("Downloading {}...", track.title)),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+            true
+        });
         div()
             .mx_6()
             .flex()
             .flex_col()
-            .gap_2()
-            .when(!self.pending_downloads.is_empty(), |el| el.mb_4())
-            .children(self.pending_downloads.iter().map(|track| {
-                surface()
-                    .p_3()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(draw_icon(Icon::Download, 16., rgb(palette().accent).into()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .child(format!("Downloading {}...", track.title)),
-                    )
-            }))
+            .children(visible)
+            .child(div().h(gap * bottom_spacing).flex_shrink_0())
     }
 }

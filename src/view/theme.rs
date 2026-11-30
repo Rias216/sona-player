@@ -2,12 +2,13 @@ use crate::library::{CustomTheme, Theme};
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::Cell;
+use std::time::Instant;
 use windows::Win32::{
     Foundation::{COLORREF, HWND},
     Graphics::Dwm::{DWMWA_BORDER_COLOR, DwmSetWindowAttribute},
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Palette {
     pub shell: u32,
     pub panel: u32,
@@ -30,6 +31,35 @@ pub(super) struct Palette {
     pub heading: u32,
     pub home_glow: u32,
     pub home_line: u32,
+}
+
+impl Palette {
+    fn blend(self, to: Self, amount: f32) -> Self {
+        let mix = |from, to| mix_color(from, to, amount);
+        Self {
+            shell: mix(self.shell, to.shell),
+            panel: mix(self.panel, to.panel),
+            sidebar: mix(self.sidebar, to.sidebar),
+            chrome: mix(self.chrome, to.chrome),
+            elevated: mix(self.elevated, to.elevated),
+            hover: mix(self.hover, to.hover),
+            active: mix(self.active, to.active),
+            pill: mix(self.pill, to.pill),
+            modal: mix(self.modal, to.modal),
+            card: std::array::from_fn(|index| mix(self.card[index], to.card[index])),
+            border: mix(self.border, to.border),
+            outline: mix(self.outline, to.outline),
+            accent: mix(self.accent, to.accent),
+            accent_hover: mix(self.accent_hover, to.accent_hover),
+            on_accent: mix(self.on_accent, to.on_accent),
+            text: mix(self.text, to.text),
+            muted: mix(self.muted, to.muted),
+            dim: mix(self.dim, to.dim),
+            heading: mix(self.heading, to.heading),
+            home_glow: mix(self.home_glow, to.home_glow),
+            home_line: mix(self.home_line, to.home_line),
+        }
+    }
 }
 
 const SONA: Palette = Palette {
@@ -182,18 +212,76 @@ impl Theme {
 
 thread_local! {
     // The player and its popovers share one UI window and one theme preference.
-    static PALETTE: Cell<(Option<(Theme, CustomTheme, Option<u32>)>, Palette)> = const { Cell::new((None, SONA)) };
+    static PALETTE: Cell<Palette> = const { Cell::new(SONA) };
 }
 
-pub(super) fn set_theme(theme: Theme, custom: CustomTheme, dark_accent: Option<u32>) {
-    let selection = Some((theme, custom, dark_accent));
-    if PALETTE.get().0 != selection {
-        PALETTE.set((selection, theme.palette(custom, dark_accent)));
+pub(crate) struct ThemeMotion {
+    selection: Option<(Theme, CustomTheme, Option<u32>)>,
+    shown: Palette,
+    target: Palette,
+    previous_theme: Theme,
+    transition: Option<(Palette, Instant)>,
+}
+
+impl Default for ThemeMotion {
+    fn default() -> Self {
+        Self {
+            selection: None,
+            shown: SONA,
+            target: SONA,
+            previous_theme: Theme::Sona,
+            transition: None,
+        }
+    }
+}
+
+impl ThemeMotion {
+    pub(super) fn display(
+        &mut self,
+        theme: Theme,
+        custom: CustomTheme,
+        dark_accent: Option<u32>,
+        immediate: bool,
+        window: &Window,
+    ) -> bool {
+        let selection = Some((theme, custom, dark_accent));
+        let now = Instant::now();
+        if self.selection != selection {
+            if let Some((former, _, _)) = self.selection
+                && former != theme
+            {
+                self.previous_theme = former;
+            }
+            self.target = theme.palette(custom, dark_accent);
+            self.transition = (self.selection.is_some() && self.shown != self.target)
+                .then_some((self.shown, now));
+            self.selection = selection;
+        }
+        let sync_colors = immediate || self.transition.is_some();
+        if immediate {
+            self.transition = None;
+        }
+        self.shown = self.target;
+        if let Some((from, started)) = self.transition {
+            let t = now.duration_since(started).as_secs_f32() / 0.18;
+            if t < 1. {
+                self.shown = from.blend(self.target, super::motion::ease_out(t));
+                window.request_animation_frame();
+            } else {
+                self.transition = None;
+            }
+        }
+        PALETTE.set(self.shown);
+        sync_colors
+    }
+
+    pub(super) fn previous_theme(&self) -> Theme {
+        self.previous_theme
     }
 }
 
 pub(super) fn palette() -> Palette {
-    PALETTE.get().1
+    PALETTE.get()
 }
 
 pub(super) fn sync_window_border(window: &Window, last_color: &mut Option<u32>) {

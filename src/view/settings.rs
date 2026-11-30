@@ -72,6 +72,21 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
+fn sidebar_item_key(item: SidebarItem) -> u64 {
+    std::hash::BuildHasher::hash_one(
+        &std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default(),
+        item,
+    )
+}
+
+pub(super) fn sidebar_row_height(open: f32, artwork: bool) -> f32 {
+    if artwork {
+        lerp(44., 52., open)
+    } else {
+        lerp(41., 44., open)
+    }
+}
+
 fn keycap(label: &'static str) -> Div {
     div()
         .px_2()
@@ -179,7 +194,7 @@ impl Desk {
         };
         if let Some((from, started)) = self.sidebar_motion {
             let time = (started.elapsed().as_secs_f32() / SIDEBAR_DURATION.as_secs_f32()).min(1.);
-            from + (target - from) * (1. - (1. - time).powi(3))
+            from + (target - from) * motion::ease_out(time)
         } else {
             target
         }
@@ -204,7 +219,7 @@ impl Desk {
 
     pub(super) fn update_sidebar_motion(&mut self, window: &Window) {
         if let Some((_, started)) = self.sidebar_motion {
-            if started.elapsed() >= SIDEBAR_DURATION {
+            if self.library.data.lyrics.reduce_motion || started.elapsed() >= SIDEBAR_DURATION {
                 self.sidebar_motion = None;
             } else {
                 window.request_animation_frame();
@@ -236,8 +251,9 @@ impl Desk {
         window: &Window,
     ) {
         let delta = f32::from(x - start) / UI_SCALE;
-        self.sidebar_drag_width =
-            (delta.abs() >= 1.).then(|| Self::clamp_sidebar_width(width + delta, window));
+        if delta.abs() >= 1. || self.sidebar_drag_width.is_some() {
+            self.sidebar_drag_width = Some(Self::clamp_sidebar_width(width + delta, window));
+        }
     }
 
     pub(super) fn sidebar_toggle(&self, cx: &Context<Self>) -> Stateful<Div> {
@@ -356,7 +372,10 @@ impl Desk {
                 .collect()
         };
 
-        let mut list = div().flex().flex_col().gap_1();
+        let gap = window.rem_size() * 0.25;
+        let mut list = div().flex().flex_col().gap(gap);
+        let mut row_top = gpui::px(0.);
+        let resizing = self.sidebar_motion.is_some() || self.sidebar_drag_width.is_some();
         for (index, item) in items_to_show.into_iter().enumerate() {
             let page = item.page();
             let hidden = self.library.data.sidebar.hidden_items.contains(&item);
@@ -396,17 +415,12 @@ impl Desk {
                     else {
                         continue;
                     };
-                    let covers = playlist
-                        .tracks
-                        .iter()
-                        .take(4)
-                        .map(|track| self.covers.get(track, window, cx))
-                        .collect();
+                    let art = playlist_artwork(playlist, 36., 5., &mut self.covers, window, cx);
                     self.sidebar_playlist(
                         ("lib-playlist", id),
                         playlist.name.clone(),
                         song_count(playlist.tracks.len()),
-                        playlist_mosaic(covers, 36., 5.),
+                        art,
                         page,
                         open_t,
                         hidden,
@@ -453,26 +467,40 @@ impl Desk {
             let name = self.page_title(page);
             let tooltip = name.clone();
             let drag = SidebarDrag { item, name };
-            list = list.child(
-                self.sidebar_drag_target(
-                    row.on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
-                            s.close_search();
-                            s.dialog = Some(Dialog::Sidebar(item, event.position));
-                            cx.notify();
-                        }),
-                    )
-                    .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
-                    .when(rail, |row| {
-                        row.tooltip(move |_, cx| {
-                            cx.new(|_| SidebarTooltip(tooltip.clone())).into()
-                        })
+            let target = self.sidebar_drag_target(
+                row.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
+                        s.close_search();
+                        s.dialog = Some(Dialog::Sidebar(item, event.position));
+                        cx.notify();
                     }),
-                    item,
-                    cx,
-                ),
+                )
+                .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                .when(rail, |row| {
+                    row.tooltip(move |_, cx| cx.new(|_| SidebarTooltip(tooltip.clone())).into())
+                }),
+                item,
+                cx,
             );
+            let top = f32::from(row_top);
+            let height = px(sidebar_row_height(
+                open_t,
+                matches!(item, Liked | NightDrive | Playlist(_)),
+            ));
+            row_top += height + gap;
+            let key = sidebar_item_key(item);
+            list = list.child(motion::animate_value(
+                ("sidebar-row-position", key),
+                top,
+                resizing,
+                move |shown| {
+                    target
+                        .relative()
+                        .top(gpui::px(shown - top))
+                        .into_any_element()
+                },
+            ));
         }
 
         let full_px = if expanded_w < 210. { 8. } else { 13. };
@@ -639,13 +667,28 @@ impl Desk {
                                 start: e.position.x,
                                 width,
                             });
-                            s.sidebar_motion = None;
+                            if s.sidebar_motion.take().is_some() {
+                                s.sidebar_drag_width = Some(width);
+                            }
                             cx.stop_propagation();
                             cx.notify();
                         }),
                     ),
             )
             .into_any_element()
+    }
+
+    pub(crate) fn select_settings_section(&mut self, section: SettingsSection) {
+        if self.settings_section == section {
+            return;
+        }
+        self.theme_edit = None;
+        self.theme_picker_motion = Default::default();
+        self.settings_slider_drag = None;
+        self.settings_section = section;
+        self.settings_tab_changed = (!self.library.data.lyrics.reduce_motion)
+            .then(std::time::Instant::now);
+        self.scroll.set_offset(point(px(0.), px(0.)));
     }
 
     pub(super) fn render_settings(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -702,8 +745,8 @@ impl Desk {
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .children(sections.into_iter().enumerate().map(
-                    |(idx, (section, id, title, desc, icon))| {
+                .children(sections.into_iter().map(
+                    |(section, id, title, desc, icon)| {
                         let selected = active_section == section;
                         div()
                             .id(SharedString::from(format!("settings-nav-{id}")))
@@ -734,23 +777,8 @@ impl Desk {
                                 }
                             })
                             .on_click(cx.listener(move |s, _, _, cx| {
-                                if s.settings_section != section {
-                                    let prev_idx = match s.settings_section {
-                                        SettingsSection::Audio => 0,
-                                        SettingsSection::Appearance => 1,
-                                        SettingsSection::Lyrics => 2,
-                                        SettingsSection::Integrations => 3,
-                                        SettingsSection::Shortcuts => 4,
-                                    };
-                                    s.theme_edit = None;
-                                    s.settings_section = section;
-                                    s.settings_tab_changed = Some((
-                                        std::time::Instant::now(),
-                                        if idx > prev_idx { 1 } else { -1 },
-                                    ));
-                                    s.scroll.set_offset(point(px(0.), px(0.)));
-                                    cx.notify();
-                                }
+                                s.select_settings_section(section);
+                                cx.notify();
                             }))
                             .when(selected, |el| {
                                 el.child(
@@ -828,8 +856,8 @@ impl Desk {
                 .flex()
                 .flex_wrap()
                 .gap(px(6.))
-                .children(sections.into_iter().enumerate().map(
-                    |(idx, (section, id, title, _, icon))| {
+                .children(sections.into_iter().map(
+                    |(section, id, title, _, icon)| {
                         let selected = active_section == section;
                         div()
                             .id(SharedString::from(format!("settings-pill-{id}")))
@@ -859,23 +887,8 @@ impl Desk {
                                 palette().muted
                             }))
                             .on_click(cx.listener(move |s, _, _, cx| {
-                                if s.settings_section != section {
-                                    let prev_idx = match s.settings_section {
-                                        SettingsSection::Audio => 0,
-                                        SettingsSection::Appearance => 1,
-                                        SettingsSection::Lyrics => 2,
-                                        SettingsSection::Integrations => 3,
-                                        SettingsSection::Shortcuts => 4,
-                                    };
-                                    s.theme_edit = None;
-                                    s.settings_section = section;
-                                    s.settings_tab_changed = Some((
-                                        std::time::Instant::now(),
-                                        if idx > prev_idx { 1 } else { -1 },
-                                    ));
-                                    s.scroll.set_offset(point(px(0.), px(0.)));
-                                    cx.notify();
-                                }
+                                s.select_settings_section(section);
+                                cx.notify();
                             }))
                             .child(draw_icon(
                                 icon,
@@ -892,33 +905,29 @@ impl Desk {
                 ))
         };
 
-        let mut panel = div()
+        let nav_rail = if split_layout {
+            nav_rail
+        } else {
+            motion::tab_rail(nav_rail, "settings-tab-marker", active_section as usize, rgb(palette().accent).into())
+        };
+        let panel = div()
             .relative()
             .flex_1()
             .min_w_0()
             .child(match active_section {
                 SettingsSection::Audio => self.render_audio_settings(cx),
-                SettingsSection::Appearance => self.render_appearance_settings(cx),
+                SettingsSection::Appearance => self.render_appearance_settings(window, cx),
                 SettingsSection::Lyrics => self.render_lyrics_settings_modern(wide_inner, cx),
                 SettingsSection::Integrations => self.render_integrations_settings(cx),
                 SettingsSection::Shortcuts => self.render_shortcuts_settings(),
             });
 
-        if let Some((started, dir)) = self.settings_tab_changed {
-            let elapsed = started.elapsed().as_secs_f32();
-            const TAB_ANIM_SECS: f32 = 0.18;
-            if elapsed < TAB_ANIM_SECS && !self.library.data.lyrics.reduce_motion {
-                window.request_animation_frame();
-                self.raf_requested = true;
-                let t = (elapsed / TAB_ANIM_SECS).clamp(0., 1.);
-                let ease = 1. - (1. - t).powi(3);
-                panel = panel
-                    .opacity(0.25 + 0.75 * ease)
-                    .left(px((1. - ease) * (dir as f32) * 14.));
-            } else {
-                self.settings_tab_changed = None;
-            }
-        }
+        let reveal = motion::active_reveal(
+            &mut self.settings_tab_changed,
+            motion::SECTION_DURATION,
+            self.library.data.lyrics.reduce_motion,
+        );
+        let panel = motion::reveal_at(reveal, panel);
 
         let header = div()
             .mx_6()
@@ -952,7 +961,7 @@ impl Desk {
                 .items_start()
                 .gap_6()
                 .child(nav_rail)
-                .child(div().flex_1().min_w_0().max_w(px(820.)).child(panel))
+                .child(panel)
         } else {
             div()
                 .mx_6()
@@ -1183,7 +1192,7 @@ impl Desk {
                     .into_any_element(),
                     div()
                         .when(!norm_enabled, |el| el.opacity(0.42))
-                        .child(Self::inline_slider(
+                        .child(self.inline_slider(
                             "Target loudness",
                             "Set the reference loudness ceiling (-14 LUFS matches YouTube).",
                             norm_target,
@@ -1223,7 +1232,7 @@ impl Desk {
             .child(Self::settings_group(
                 "PLAYBACK DEFAULTS",
                 vec![
-                    Self::inline_slider(
+                    self.inline_slider(
                         "Song Blend",
                         "Overlap songs and hand off the bass during a quieter moment. Higher settings allow longer blends.",
                         i32::from(blend),
@@ -1254,12 +1263,8 @@ impl Desk {
             ))
     }
 
-    fn render_equalizer_studio(&self, cx: &mut Context<Self>) -> Div {
-        let eq = self.library.data.playback.equalizer;
-        let preamp_tenths = (eq.preamp_db * 2.0).round() as i32;
-        let is_default = eq == EqualizerPreferences::default();
-
-        let curve = gpui::canvas(
+    fn equalizer_curve(eq: EqualizerPreferences, activation: f32) -> impl IntoElement {
+        gpui::canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
                 if bounds.size.width <= gpui::px(20.) || bounds.size.height <= gpui::px(20.) {
@@ -1323,11 +1328,10 @@ impl Desk {
                 if let Ok(path) = fill_path.build() {
                     window.paint_path(
                         path,
-                        rgba(if eq.enabled {
-                            accent_rgba(0x1c)
-                        } else {
-                            0xffffff09
-                        }),
+                        rgba(
+                            (mix_color(0xffffff, palette().accent, activation) << 8)
+                                | (9. + 19. * activation).round() as u32,
+                        ),
                     );
                 }
 
@@ -1342,22 +1346,14 @@ impl Desk {
                 if let Ok(path) = stroke_path.build() {
                     window.paint_path(
                         path,
-                        rgb(if eq.enabled {
-                            palette().accent
-                        } else {
-                            palette().outline
-                        }),
+                        rgb(mix_color(palette().outline, palette().accent, activation)),
                     );
                 }
 
                 // Band handle dots along the curve
                 for (band, &freq) in EQ_FREQS.iter().enumerate() {
                     let x = x_for_freq(freq);
-                    let db = if eq.enabled {
-                        (eq.bands[band] + eq.preamp_db).clamp(-15.0, 15.0)
-                    } else {
-                        0.0
-                    };
+                    let db = (eq.bands[band] + eq.preamp_db).clamp(-15.0, 15.0);
                     let norm_y = (0.5 - db / 26.0).clamp(0.04, 0.96);
                     let y = top + plot_h * norm_y;
                     let dot = gpui::px(7.);
@@ -1367,20 +1363,47 @@ impl Desk {
                             gpui::size(dot, dot),
                         ),
                         gpui::Corners::all(dot * 0.5),
-                        rgb(if eq.enabled { palette().text } else { palette().dim }),
+                        rgb(mix_color(palette().dim, palette().text, activation)),
                         gpui::Edges::all(gpui::px(1.5)),
-                        rgb(if eq.enabled {
-                            palette().accent
-                        } else {
-                            palette().border
-                        }),
+                        rgb(mix_color(palette().border, palette().accent, activation)),
                         gpui::BorderStyle::default(),
                     ));
                 }
             },
         )
         .w_full()
-        .h(px(142.));
+        .h(px(142.))
+    }
+
+    fn render_equalizer_studio(&self, cx: &mut Context<Self>) -> Div {
+        let eq = self.library.data.playback.equalizer;
+        let preamp_tenths = (eq.preamp_db * 2.0).round() as i32;
+        let is_default = eq == EqualizerPreferences::default();
+
+        let mut curve_target = [0.; EQ_FREQS.len() + 2];
+        if eq.enabled {
+            let (bands, controls) = curve_target.split_at_mut(EQ_FREQS.len());
+            bands.copy_from_slice(&eq.bands);
+            controls.copy_from_slice(&[eq.preamp_db, 1.]);
+        }
+        let curve = motion::animate_values(
+            "equalizer-curve",
+            curve_target,
+            motion::VALUE_DURATION,
+            self.settings_slider_drag.is_some(),
+            move |[bands @ .., preamp_db, activation]| {
+                Self::equalizer_curve(
+                    EqualizerPreferences {
+                        enabled: activation > 0.,
+                        bands,
+                        preamp_db,
+                        ..eq
+                    },
+                    activation,
+                )
+                .into_any_element()
+            },
+        );
 
         let mut faders = div().flex().items_start().gap(px(8.));
         for (band, &label) in EQ_LABELS.iter().enumerate() {
@@ -1390,10 +1413,15 @@ impl Desk {
             let measured = bounds.clone();
             let bounds_down = bounds.clone();
             let bounds_move = bounds.clone();
-            let dragging = std::rc::Rc::new(std::cell::Cell::new(false));
-            let drag_move = dragging.clone();
-            let drag_up = dragging.clone();
-            let drag_out = dragging.clone();
+            let dragging = self.settings_slider_drag == Some(label);
+            let release = || {
+                cx.listener(move |s, _, _, cx| {
+                    if s.settings_slider_drag == Some(label) {
+                        s.settings_slider_drag = None;
+                        cx.notify();
+                    }
+                })
+            };
 
             let apply_y =
                 move |s: &mut Desk, y: Pixels, bounds: &std::cell::Cell<Option<Bounds<Pixels>>>| {
@@ -1454,31 +1482,26 @@ impl Desk {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |s, e: &gpui::MouseDownEvent, _, cx| {
-                                    dragging.set(true);
+                                    s.settings_slider_drag = Some(label);
                                     apply_y(s, e.position.y, &bounds_down);
                                     cx.notify();
                                 }),
                             )
                             .on_mouse_move(cx.listener(
                                 move |s, e: &gpui::MouseMoveEvent, _, cx| {
-                                    if drag_move.get() {
+                                    if s.settings_slider_drag == Some(label) {
                                         if e.dragging() {
                                             apply_y(s, e.position.y, &bounds_move);
                                             cx.notify();
                                         } else {
-                                            drag_move.set(false);
+                                            s.settings_slider_drag = None;
+                                            cx.notify();
                                         }
                                     }
                                 },
                             ))
-                            .on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(move |_, _, _, _| drag_up.set(false)),
-                            )
-                            .on_mouse_up_out(
-                                MouseButton::Left,
-                                cx.listener(move |_, _, _, _| drag_out.set(false)),
-                            )
+                            .on_mouse_up(MouseButton::Left, release())
+                            .on_mouse_up_out(MouseButton::Left, release())
                             .child(
                                 gpui::canvas(
                                     move |b, _, _| measured.set(Some(b)),
@@ -1487,76 +1510,82 @@ impl Desk {
                                 .absolute()
                                 .inset_0(),
                             )
-                            .child(
-                                gpui::canvas(
-                                    |_, _, _| {},
-                                    move |b, _, window, _| {
-                                        let track_w = px(4.);
-                                        let cx_pos = b.center().x;
-                                        let mid_y = b.origin.y + b.size.height * 0.5;
-                                        // Center 0 dB tick
-                                        window.paint_quad(gpui::fill(
-                                            Bounds::new(
-                                                point(cx_pos - px(7.), mid_y - gpui::px(0.5)),
-                                                gpui::size(px(14.), gpui::px(1.)),
-                                            ),
-                                            rgba(0xffffff28),
-                                        ));
-                                        // Track rail
-                                        window.paint_quad(gpui::quad(
-                                            Bounds::new(
-                                                point(cx_pos - track_w * 0.5, b.origin.y),
-                                                gpui::size(track_w, b.size.height),
-                                            ),
-                                            gpui::Corners::all(track_w * 0.5),
-                                            rgb(palette().active),
-                                            gpui::Edges::all(gpui::px(0.)),
-                                            gpui::transparent_black(),
-                                            gpui::BorderStyle::default(),
-                                        ));
-                                        // Bidirectional fill from 0 dB
-                                        let thumb_y = b.origin.y + b.size.height * ratio;
-                                        let fill_top = thumb_y.min(mid_y);
-                                        let fill_h = (thumb_y - mid_y).abs();
-                                        if fill_h > gpui::px(0.5) {
+                            .child(motion::animate_value(
+                                "fader-position",
+                                ratio,
+                                dragging,
+                                move |ratio| {
+                                    gpui::canvas(
+                                        |_, _, _| {},
+                                        move |b, _, window, _| {
+                                            let track_w = px(4.);
+                                            let cx_pos = b.center().x;
+                                            let mid_y = b.origin.y + b.size.height * 0.5;
+                                            // Center 0 dB tick
+                                            window.paint_quad(gpui::fill(
+                                                Bounds::new(
+                                                    point(cx_pos - px(7.), mid_y - gpui::px(0.5)),
+                                                    gpui::size(px(14.), gpui::px(1.)),
+                                                ),
+                                                rgba(0xffffff28),
+                                            ));
+                                            // Track rail
                                             window.paint_quad(gpui::quad(
                                                 Bounds::new(
-                                                    point(cx_pos - track_w * 0.5, fill_top),
-                                                    gpui::size(track_w, fill_h),
+                                                    point(cx_pos - track_w * 0.5, b.origin.y),
+                                                    gpui::size(track_w, b.size.height),
                                                 ),
                                                 gpui::Corners::all(track_w * 0.5),
-                                                rgb(if eq.enabled {
-                                                    palette().accent
-                                                } else {
-                                                    palette().dim
-                                                }),
+                                                rgb(palette().active),
                                                 gpui::Edges::all(gpui::px(0.)),
                                                 gpui::transparent_black(),
                                                 gpui::BorderStyle::default(),
                                             ));
-                                        }
-                                        // Thumb knob
-                                        let knob = px(13.);
-                                        window.paint_quad(gpui::quad(
-                                            Bounds::new(
-                                                point(cx_pos - knob * 0.5, thumb_y - knob * 0.5),
-                                                gpui::size(knob, knob),
-                                            ),
-                                            gpui::Corners::all(knob * 0.5),
-                                            rgb(0xffffff),
-                                            gpui::Edges::all(px(2.)),
-                                            rgb(if eq.enabled {
-                                                palette().accent
-                                            } else {
-                                                palette().outline
-                                            }),
-                                            gpui::BorderStyle::default(),
-                                        ));
-                                    },
-                                )
-                                .w_full()
-                                .h_full(),
-                            ),
+                                            // Bidirectional fill from 0 dB
+                                            let thumb_y = b.origin.y + b.size.height * ratio;
+                                            let fill_top = thumb_y.min(mid_y);
+                                            let fill_h = (thumb_y - mid_y).abs();
+                                            if fill_h > gpui::px(0.5) {
+                                                window.paint_quad(gpui::quad(
+                                                    Bounds::new(
+                                                        point(cx_pos - track_w * 0.5, fill_top),
+                                                        gpui::size(track_w, fill_h),
+                                                    ),
+                                                    gpui::Corners::all(track_w * 0.5),
+                                                    rgb(if eq.enabled {
+                                                        palette().accent
+                                                    } else {
+                                                        palette().dim
+                                                    }),
+                                                    gpui::Edges::all(gpui::px(0.)),
+                                                    gpui::transparent_black(),
+                                                    gpui::BorderStyle::default(),
+                                                ));
+                                            }
+                                            // Thumb knob
+                                            let knob = px(13.);
+                                            window.paint_quad(gpui::quad(
+                                                Bounds::new(
+                                                    point(cx_pos - knob * 0.5, thumb_y - knob * 0.5),
+                                                    gpui::size(knob, knob),
+                                                ),
+                                                gpui::Corners::all(knob * 0.5),
+                                                rgb(0xffffff),
+                                                gpui::Edges::all(px(2.)),
+                                                rgb(if eq.enabled {
+                                                    palette().accent
+                                                } else {
+                                                    palette().outline
+                                                }),
+                                                gpui::BorderStyle::default(),
+                                            ));
+                                        },
+                                    )
+                                    .w_full()
+                                    .h_full()
+                                    .into_any_element()
+                                },
+                            )),
                     )
                     .child(
                         div()
@@ -1783,7 +1812,7 @@ impl Desk {
                         div()
                             .border_t_1()
                             .border_color(rgba(0xffffff0a))
-                            .child(Self::inline_slider(
+                            .child(self.inline_slider(
                                 "Preamp",
                                 "Overall input gain applied before EQ bands.",
                                 preamp_tenths,
@@ -1826,6 +1855,7 @@ impl Desk {
     }
 
     fn inline_slider(
+        &self,
         title: &'static str,
         description: &'static str,
         value: i32,
@@ -1842,10 +1872,15 @@ impl Desk {
         let measured = bounds.clone();
         let bounds_down = bounds.clone();
         let bounds_move = bounds.clone();
-        let dragging = std::rc::Rc::new(std::cell::Cell::new(false));
-        let drag_move = dragging.clone();
-        let drag_up = dragging.clone();
-        let drag_out = dragging.clone();
+        let dragging = self.settings_slider_drag == Some(title);
+        let release = || {
+            cx.listener(move |s, _, _, cx| {
+                if s.settings_slider_drag == Some(title) {
+                    s.settings_slider_drag = None;
+                    cx.notify();
+                }
+            })
+        };
         let apply_x = move |s: &mut Desk,
                             x: Pixels,
                             bounds: &std::cell::Cell<Option<Bounds<Pixels>>>,
@@ -1887,31 +1922,26 @@ impl Desk {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
-                                dragging.set(true);
+                                s.settings_slider_drag = Some(title);
                                 apply_x(s, event.position.x, &bounds_down, &set_down);
                                 cx.notify();
                             }),
                         )
                         .on_mouse_move(cx.listener(
                             move |s, event: &gpui::MouseMoveEvent, _, cx| {
-                                if drag_move.get() {
+                                if s.settings_slider_drag == Some(title) {
                                     if event.dragging() {
                                         apply_x(s, event.position.x, &bounds_move, &set_move);
                                         cx.notify();
                                     } else {
-                                        drag_move.set(false);
+                                        s.settings_slider_drag = None;
+                                        cx.notify();
                                     }
                                 }
                             },
                         ))
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(move |_, _, _, _| drag_up.set(false)),
-                        )
-                        .on_mouse_up_out(
-                            MouseButton::Left,
-                            cx.listener(move |_, _, _, _| drag_out.set(false)),
-                        )
+                        .on_mouse_up(MouseButton::Left, release())
+                        .on_mouse_up_out(MouseButton::Left, release())
                         .child(
                             gpui::canvas(
                                 move |b, _, _| measured.set(Some(b)),
@@ -1920,7 +1950,7 @@ impl Desk {
                             .absolute()
                             .inset_0(),
                         )
-                        .child(
+                        .child(motion::animate_value("slider-position", fraction, dragging, |fraction| {
                             div()
                                 .relative()
                                 .w_full()
@@ -1946,8 +1976,9 @@ impl Desk {
                                         .border_2()
                                         .border_color(rgb(palette().accent))
                                         .shadow_xs(),
-                                ),
-                        ),
+                                )
+                                .into_any_element()
+                        })),
                 )
                 .child(pill_btn(
                     SharedString::from(format!("inline-lower-{title}")),
@@ -2015,7 +2046,7 @@ impl Desk {
             }))
     }
 
-    fn render_appearance_settings(&mut self, cx: &mut Context<Self>) -> Div {
+    fn render_appearance_settings(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let current_theme = self.library.data.theme;
         let (custom, dark_accent) = self.displayed_theme_colors();
         let theme_options = div().w_full().flex().flex_wrap().gap_2().children(
@@ -2060,6 +2091,7 @@ impl Desk {
                         .on_click(cx.listener(move |s, _, _, cx| {
                             if s.library.data.theme != theme {
                                 s.theme_edit = None;
+                                s.theme_picker_motion = Default::default();
                                 s.edit(|lib| {
                                     lib.theme = theme;
                                     Ok(())
@@ -2171,6 +2203,7 @@ impl Desk {
 
         let mut order = div().flex().flex_col();
         let len = items.len();
+        let row_stride = even_px(22.) + px(20.) + gpui::px(1.);
         for (index, &item) in items.iter().enumerate() {
             let name = self.page_title(item.page());
             let drag = SidebarDrag {
@@ -2178,11 +2211,13 @@ impl Desk {
                 name: name.clone(),
             };
             let shown = !self.library.data.sidebar.hidden_items.contains(&item);
+            let has_separator = index + 1 < len;
             let row = div()
-                .id(("settings-sidebar-row", index))
+                .id("settings-sidebar-row")
+                .h(row_stride - gpui::px(if has_separator { 0. } else { 1. }))
+                .flex_shrink_0()
                 .px(px(16.))
-                .py(px(10.))
-                .when(index + 1 < len, |el| {
+                .when(has_separator, |el| {
                     el.border_b_1().border_color(rgba(0xffffff0a))
                 })
                 .bg(rgb(if shown {
@@ -2196,7 +2231,7 @@ impl Desk {
                 .gap_3()
                 .child(
                     div()
-                        .id(("settings-sidebar-drag", index))
+                        .id("settings-sidebar-drag")
                         .flex_1()
                         .min_w_0()
                         .cursor_move()
@@ -2239,14 +2274,21 @@ impl Desk {
                         }),
                 )
                 .child(switch_pill(
-                    ("settings-sidebar-toggle", index),
+                    "settings-sidebar-toggle",
                     shown,
                     cx.listener(move |s, _, _, cx| {
                         s.toggle_sidebar_item(item);
                         cx.notify();
                     }),
                 ));
-            order = order.child(self.sidebar_drag_target(row, item, cx));
+            let row = self.sidebar_drag_target(row, item, cx);
+            let top = f32::from(row_stride * index);
+            order = order.child(motion::animate_value(
+                ("settings-sidebar-row-position", sidebar_item_key(item)),
+                top,
+                false,
+                move |shown| row.relative().top(gpui::px(shown - top)).into_any_element(),
+            ));
         }
 
         let mut workspace = vec![
@@ -2257,8 +2299,15 @@ impl Desk {
             )
             .into_any_element(),
         ];
-        if current_theme != Theme::Sona {
-            let (field, accent) = if current_theme == Theme::Dark {
+        let reduced = self.library.data.lyrics.reduce_motion;
+        let accent_open = current_theme != Theme::Sona;
+        if let Some(amount) = self.theme_row_motion[0].update(accent_open, reduced, window) {
+            let accent_theme = if accent_open {
+                current_theme
+            } else {
+                self.theme_motion.previous_theme()
+            };
+            let (field, accent) = if accent_theme == Theme::Dark {
                 (
                     ThemeColor::DarkAccent,
                     dark_accent.unwrap_or_else(|| Theme::Dark.palette(custom, None).accent),
@@ -2266,32 +2315,44 @@ impl Desk {
             } else {
                 (ThemeColor::Accent, custom.accent)
             };
-            workspace.push(
+            workspace.push(self.theme_row_motion[0].render(
+                "theme-accent-row",
                 Self::group_row(
                     "Accent",
                     "Controls, highlights, and the Home wave.",
                     self.theme_color_control(field, accent, cx),
-                )
-                .into_any_element(),
-            );
-            workspace.extend(self.theme_color_picker(field, cx));
+                ),
+                amount,
+                accent_open,
+                reduced,
+            ));
+            if accent_open {
+                workspace.extend(self.theme_color_picker(field, window, cx));
+            }
         }
-        if current_theme == Theme::Custom {
-            workspace.push(
+        let tint_open = current_theme == Theme::Custom;
+        if let Some(amount) = self.theme_row_motion[1].update(tint_open, reduced, window) {
+            workspace.push(self.theme_row_motion[1].render(
+                "theme-tint-row",
                 Self::group_row(
                     "Background tint",
                     "Sets the tint of dark surfaces.",
                     self.theme_color_control(ThemeColor::Background, custom.background, cx),
-                )
-                .into_any_element(),
-            );
-            workspace.extend(self.theme_color_picker(ThemeColor::Background, cx));
+                ),
+                amount,
+                tint_open,
+                reduced,
+            ));
+            if tint_open {
+                workspace.extend(self.theme_color_picker(ThemeColor::Background, window, cx));
+            }
         }
-        if (current_theme == Theme::Custom
+        let reset_open = (current_theme == Theme::Custom
             && self.library.data.custom_theme != CustomTheme::default())
-            || (current_theme == Theme::Dark && self.library.data.dark_accent.is_some())
-        {
-            workspace.push(
+            || (current_theme == Theme::Dark && self.library.data.dark_accent.is_some());
+        if let Some(amount) = self.theme_row_motion[2].update(reset_open, reduced, window) {
+            workspace.push(self.theme_row_motion[2].render(
+                "theme-reset-row",
                 Self::group_row(
                     "Theme colors",
                     "Restore this theme’s default colors.",
@@ -2300,7 +2361,7 @@ impl Desk {
                         "Reset",
                         false,
                         cx.listener(move |s, _, _, cx| {
-                            s.theme_edit = None;
+                            s.close_theme_picker();
                             s.edit(|lib| {
                                 if current_theme == Theme::Dark {
                                     lib.dark_accent = None;
@@ -2312,9 +2373,11 @@ impl Desk {
                             cx.notify();
                         }),
                     ),
-                )
-                .into_any_element(),
-            );
+                ),
+                amount,
+                reset_open,
+                reduced,
+            ));
         }
         workspace.extend([
             Self::group_row("Interface font", "Applies across the player.", font_options)
@@ -2543,14 +2606,19 @@ impl Desk {
 pub(super) struct SidebarTooltip(pub(super) String);
 
 impl Render for SidebarTooltip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let tooltip = div()
             .rounded_md()
             .px_2()
             .py_1()
             .bg(rgb(palette().modal))
             .text_color(rgb(palette().text))
             .text_sm()
-            .child(self.0.clone())
+            .child(self.0.clone());
+        motion::reveal(
+            "sidebar-tooltip",
+            tooltip,
+            !window.interactive_style_animations_enabled(),
+        )
     }
 }

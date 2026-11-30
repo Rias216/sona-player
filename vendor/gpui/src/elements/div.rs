@@ -16,14 +16,14 @@
 //! constructed by combining these two systems into an all-in-one element.
 
 use crate::{
-    AbsoluteLength, Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, Bounds, ClickEvent,
-    DispatchPhase, Display, Element, ElementId, Entity, FocusHandle, Global, GlobalElementId,
-    Hitbox, HitboxBehavior, HitboxId, InspectorElementId, IntoElement, IsZero, KeyContext,
-    KeyDownEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId, ModifiersChangedEvent,
-    MouseButton, MouseClickEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Overflow,
-    ParentElement, Pixels, Point, Render, ScrollWheelEvent, SharedString, Size, Style,
-    StyleRefinement, Styled, Task, TooltipId, Visibility, Window, WindowControlArea, point, px,
-    size,
+    AbsoluteLength, Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, Background, Bounds,
+    ClickEvent, DispatchPhase, Display, Element, ElementId, Entity, FocusHandle, Global,
+    GlobalElementId, Hitbox, HitboxBehavior, HitboxId, Hsla, InspectorElementId, IntoElement,
+    IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId,
+    ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Overflow, ParentElement, Pixels, Point, Render, Rgba, ScrollWheelEvent,
+    SharedString, Size, Style, StyleRefinement, Styled, Task, TooltipId, Visibility, Window,
+    WindowControlArea, point, px, size,
 };
 use collections::HashMap;
 use refineable::Refineable;
@@ -38,11 +38,12 @@ use std::{
     mem,
     rc::Rc,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use util::ResultExt;
 
 use super::ImageCacheProvider;
+use crate::color::BackgroundTag;
 
 const DRAG_THRESHOLD: f64 = 2.;
 const TOOLTIP_SHOW_DELAY: Duration = Duration::from_millis(500);
@@ -1794,7 +1795,11 @@ impl Interactivity {
                 let mut element_state =
                     element_state.map(|element_state| element_state.unwrap_or_default());
 
-                let style = self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
+                let mut style =
+                    self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
+                if let Some(state) = element_state.as_mut() {
+                    self.transition_style(&mut style, state, hitbox, window, cx);
+                }
 
                 #[cfg(any(feature = "test-support", test))]
                 if let Some(debug_selector) = &self.debug_selector {
@@ -2400,6 +2405,80 @@ impl Interactivity {
         }
     }
 
+    fn transition_style(
+        &self,
+        style: &mut Style,
+        state: &mut InteractiveElementState,
+        hitbox: Option<&Hitbox>,
+        window: &mut Window,
+        cx: &App,
+    ) {
+        let clickable = !self.click_listeners.is_empty();
+        if !window.animate_interactive_styles
+            || !(clickable
+                || self.hover_style.is_some()
+                || self.group_hover_style.is_some()
+                || self.active_style.is_some()
+                || self.group_active_style.is_some()
+                || self.focus_style.is_some()
+                || self.in_focus_style.is_some()
+                || !self.drag_over_styles.is_empty()
+                || !self.group_drag_over_styles.is_empty())
+        {
+            state.style_motion = None;
+            return;
+        }
+
+        let pressed = clickable
+            && self.active_style.is_none()
+            && !cx.has_active_drag()
+            && hitbox.is_some_and(|hitbox| hitbox.is_hovered(window))
+            && state
+                .pending_mouse_down
+                .as_ref()
+                .is_some_and(|down| down.borrow().is_some());
+        let target = InteractivePaint {
+            background: style.background.as_ref().and_then(|fill| fill.color()),
+            border: style.border_color,
+            text: style.text.color,
+            opacity: style.opacity.unwrap_or(1.) * if pressed { 0.86 } else { 1. },
+        };
+        let inherited = || window.text_style().color;
+        let now = Instant::now();
+        let motion = state.style_motion.get_or_insert_with(|| {
+            Box::new(InteractiveStyleMotion {
+                from: target,
+                to: target,
+                started: now,
+                duration: 0.12,
+            })
+        });
+        if window.interactive_colors_immediate {
+            motion.from = InteractivePaint { opacity: motion.from.opacity, ..target };
+            motion.to = InteractivePaint { opacity: motion.to.opacity, ..target };
+        }
+        if motion.to != target {
+            motion.from = motion.sample(now, inherited);
+            motion.to = target;
+            motion.started = now;
+            motion.duration = if pressed { 0.07 } else { 0.12 };
+        }
+        if motion.from != motion.to {
+            let paint = motion.sample(now, inherited);
+            style.background = paint.background.map(Into::into);
+            style.border_color = paint.border;
+            style.text.color = paint.text;
+            style.opacity = Some(paint.opacity);
+            if paint == motion.to {
+                motion.from = motion.to;
+            } else {
+                window.request_animation_frame();
+            }
+        } else if pressed {
+            style.opacity = Some(target.opacity);
+        }
+    }
+
     fn paint_scroll_listener(
         &self,
         hitbox: &Hitbox,
@@ -2572,6 +2651,99 @@ pub struct InteractiveElementState {
     pub(crate) pending_mouse_down: Option<Rc<RefCell<Option<MouseDownEvent>>>>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
+    style_motion: Option<Box<InteractiveStyleMotion>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct InteractivePaint {
+    background: Option<Background>,
+    border: Option<Hsla>,
+    text: Option<Hsla>,
+    opacity: f32,
+}
+
+struct InteractiveStyleMotion {
+    from: InteractivePaint,
+    to: InteractivePaint,
+    started: Instant,
+    duration: f32,
+}
+
+impl InteractiveStyleMotion {
+    fn sample(&self, now: Instant, inherited: impl Fn() -> Hsla) -> InteractivePaint {
+        let t = now.duration_since(self.started).as_secs_f32() / self.duration;
+        if t >= 1. || self.from == self.to {
+            return self.to;
+        }
+        let t = 1. - (1. - t).powi(3);
+        let color = |from: Option<Hsla>, to: Option<Hsla>| match (from, to) {
+            (Some(from), Some(to)) => Some(interpolate_color(from, to, t)),
+            (None, Some(to)) => Some(to.opacity(t)),
+            (Some(from), None) => Some(from.opacity(1. - t)),
+            (None, None) => None,
+        };
+        InteractivePaint {
+            background: match (self.from.background, self.to.background) {
+                (Some(from), Some(to)) => Some(interpolate_background(from, to, t)),
+                (None, Some(to)) => Some(to.opacity(t)),
+                (Some(from), None) => Some(from.opacity(1. - t)),
+                (None, None) => None,
+            },
+            border: color(self.from.border, self.to.border),
+            text: (self.from.text.is_some() || self.to.text.is_some()).then(|| {
+                interpolate_color(
+                    self.from.text.unwrap_or_else(&inherited),
+                    self.to.text.unwrap_or_else(&inherited),
+                    t,
+                )
+            }),
+            opacity: self.from.opacity + (self.to.opacity - self.from.opacity) * t,
+        }
+    }
+}
+
+fn interpolate_color(from: Hsla, to: Hsla, t: f32) -> Hsla {
+    if from == to {
+        return to;
+    }
+    let (from, to): (Rgba, Rgba) = (from.into(), to.into());
+    let a = from.a * (1. - t) + to.a * t;
+    let mix = |from_channel: f32, to_channel: f32| {
+        (from_channel * from.a * (1. - t) + to_channel * to.a * t) / a.max(f32::EPSILON)
+    };
+    Rgba {
+        r: mix(from.r, to.r),
+        g: mix(from.g, to.g),
+        b: mix(from.b, to.b),
+        a,
+    }
+    .into()
+}
+
+fn interpolate_background(mut from: Background, mut to: Background, t: f32) -> Background {
+    if from == to {
+        return to;
+    }
+    if from.tag == BackgroundTag::Solid && to.tag == BackgroundTag::LinearGradient {
+        let solid = from.solid;
+        from = to;
+        from.colors.iter_mut().for_each(|stop| stop.color = solid);
+    } else if to.tag == BackgroundTag::Solid && from.tag == BackgroundTag::LinearGradient {
+        let solid = to.solid;
+        to = from;
+        to.colors.iter_mut().for_each(|stop| stop.color = solid);
+    }
+    if from.tag != to.tag {
+        return to;
+    }
+    to.solid = interpolate_color(from.solid, to.solid, t);
+    for (from_stop, to_stop) in from.colors.into_iter().zip(&mut to.colors) {
+        to_stop.color = interpolate_color(from_stop.color, to_stop.color, t);
+        to_stop.percentage = from_stop.percentage + (to_stop.percentage - from_stop.percentage) * t;
+    }
+    to.gradient_angle_or_pattern_height = from.gradient_angle_or_pattern_height
+        + (to.gradient_angle_or_pattern_height - from.gradient_angle_or_pattern_height) * t;
+    to
 }
 
 /// Whether or not the element or a group that contains it is clicked by the mouse.
@@ -2624,13 +2796,12 @@ pub(crate) fn clear_active_tooltip_if_not_hoverable(
 ) {
     let should_clear = match active_tooltip.borrow().as_ref() {
         None => false,
-        Some(ActiveTooltip::WaitingForShow { .. }) => false,
+        Some(ActiveTooltip::WaitingForShow { .. }) => true,
         Some(ActiveTooltip::Visible { is_hoverable, .. }) => !is_hoverable,
         Some(ActiveTooltip::WaitingForHide { .. }) => false,
     };
     if should_clear {
-        active_tooltip.borrow_mut().take();
-        window.refresh();
+        clear_active_tooltip(active_tooltip, window);
     }
 }
 

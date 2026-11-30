@@ -867,6 +867,10 @@ pub struct Window {
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
+    pub(crate) animate_interactive_styles: bool,
+    pub(crate) interactive_colors_immediate: bool,
+    animation_frame_views: RefCell<FxHashSet<EntityId>>,
+    pointer_events_disabled: bool,
     pub(crate) dirty_views: FxHashSet<EntityId>,
     focus_listeners: SubscriberSet<(), AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SubscriberSet<(), AnyObserver>,
@@ -1259,6 +1263,10 @@ impl Window {
             #[cfg(target_os = "windows")]
             frame_damage: Cell::new(crate::SceneDamage::Full),
             next_frame_callbacks,
+            animate_interactive_styles: false,
+            interactive_colors_immediate: false,
+            animation_frame_views: RefCell::default(),
+            pointer_events_disabled: false,
             next_hitbox_id: HitboxId(0),
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
@@ -1686,7 +1694,35 @@ impl Window {
     /// If called from within a view, it will notify that view on the next frame. Otherwise, it will refresh the entire window.
     pub fn request_animation_frame(&self) {
         let entity = self.current_view();
-        self.on_next_frame(move |_, cx| cx.notify(entity));
+        if self.animation_frame_views.borrow_mut().insert(entity) {
+            self.on_next_frame(move |window, cx| {
+                window.animation_frame_views.borrow_mut().remove(&entity);
+                cx.notify(entity);
+            });
+        }
+    }
+
+    /// Enable short paint transitions for interactive elements in this window.
+    pub fn set_interactive_style_animations(&mut self, enabled: bool) {
+        self.animate_interactive_styles = enabled;
+    }
+
+    /// Use the current interactive colors during a window-wide palette transition.
+    pub fn set_interactive_colors_immediate(&mut self, immediate: bool) {
+        self.interactive_colors_immediate = immediate;
+    }
+
+    /// Whether interactive style transitions are enabled in this window.
+    pub fn interactive_style_animations_enabled(&self) -> bool {
+        self.animate_interactive_styles
+    }
+
+    /// Draw a subtree without registering hitboxes or pointer listeners.
+    pub fn without_pointer_events<R>(&mut self, draw: impl FnOnce(&mut Self) -> R) -> R {
+        let previous = mem::replace(&mut self.pointer_events_disabled, true);
+        let result = draw(self);
+        self.pointer_events_disabled = previous;
+        result
     }
 
     /// Spawn the future returned by the given closure on the application thread pool.
@@ -2495,7 +2531,8 @@ impl Window {
         result
     }
 
-    pub(crate) fn with_element_opacity<R>(
+    /// Paint a subtree with an opacity multiplier.
+    pub fn with_element_opacity<R>(
         &mut self,
         opacity: Option<f32>,
         f: impl FnOnce(&mut Self) -> R,
@@ -3435,7 +3472,9 @@ impl Window {
             content_mask,
             behavior,
         };
-        self.next_frame.hitboxes.push(hitbox.clone());
+        if !self.pointer_events_disabled {
+            self.next_frame.hitboxes.push(hitbox.clone());
+        }
         hitbox
     }
 
@@ -3544,6 +3583,9 @@ impl Window {
         mut handler: impl FnMut(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
     ) {
         self.invalidator.debug_assert_paint();
+        if self.pointer_events_disabled {
+            return;
+        }
 
         self.next_frame.mouse_listeners.push(Some(Box::new(
             move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {

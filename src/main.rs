@@ -95,19 +95,23 @@ fn key_hash(value: &str) -> u64 {
     hash
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct ArtistPageState {
     name: String,
     browse_id: Option<String>,
     fallback_avatar: String,
     loading: bool,
     error: Option<String>,
+    shown_error: Option<String>,
+    error_motion: view::MeasuredReveal,
     profile: Option<ArtistProfile>,
     tracks: Vec<Track>,
     plays: Vec<String>,
     show_all_popular: bool,
+    popular_motion: view::Reveal,
     discography_tab: usize,
-    discography_changed: Option<(Instant, i8)>,
+    discography_changed: Option<Instant>,
+    profile_arrived: Option<(Instant, Rc<[Track]>)>,
 }
 
 #[derive(Clone, Default)]
@@ -121,6 +125,13 @@ struct AlbumPageState {
     loading: bool,
     error: Option<String>,
     tracks: Vec<Track>,
+    details_arrived: Option<Instant>,
+}
+
+struct Notification {
+    id: u64,
+    message: String,
+    reveal: Option<view::MeasuredReveal>,
 }
 
 enum PreloadJob {
@@ -174,7 +185,7 @@ enum PlaylistEditor {
 enum PlaylistImport {
     Link,
     Loading {
-        request: Arc<()>,
+        request: Option<Arc<()>>,
         source: &'static str,
         progress: playlist_import::Progress,
         started: Instant,
@@ -276,6 +287,9 @@ struct Desk {
     listener_name: Option<Input>,
     listener_view: view::ListenerView,
     theme_edit: Option<view::ThemePicker>,
+    theme_picker_motion: [view::ThemePickerMotion; 3],
+    theme_row_motion: [view::MeasuredReveal; 3],
+    theme_motion: view::ThemeMotion,
     window_border_color: Option<u32>,
     editing_search: bool,
     dialog: Option<Dialog>,
@@ -290,7 +304,9 @@ struct Desk {
     downloads: downloads::Downloads,
     offline_tracks: Vec<Track>,
     pending_downloads: Vec<Track>,
-    notifications: VecDeque<String>,
+    download_motion: view::DownloadMotion,
+    notifications: VecDeque<Notification>,
+    next_notification_id: u64,
     notifications_unread: bool,
     last_listened: Option<String>,
     found: Vec<Track>,
@@ -306,6 +322,7 @@ struct Desk {
     preload_tx: async_channel::Sender<PreloadJob>,
     queue: Vec<Track>,
     upcoming: Vec<Track>,
+    queue_motion: view::QueueMotion,
     playback_cycle: Vec<Track>,
     played: Vec<Track>,
     context: Page,
@@ -322,10 +339,16 @@ struct Desk {
     search_selection: Option<usize>,
     search_scroll: ScrollHandle,
     search_bounds: Cell<Option<Bounds<Pixels>>>,
-    search_motion: Option<(Instant, bool)>,
+    search_motion: view::PopupHeight,
     search_results_at: Option<Instant>,
     search_pending_since: Option<Instant>,
     progress_display: Option<view::ProgressDisplay>,
+    mini_lyrics_motion: view::Reveal,
+    volume_motion: Option<view::Tween>,
+    seek_hover_motion: std::rc::Rc<std::cell::RefCell<view::Tween>>,
+    dialog_motion: Option<view::DialogMotion>,
+    theater_settings_motion: view::Reveal,
+    theater_versions_motion: view::Reveal,
     request: u64,
     notice: String,
     feedback: String,
@@ -343,13 +366,14 @@ struct Desk {
     seek_bar: Cell<Option<Bounds<Pixels>>>,
     vol_bar: Cell<Option<Bounds<Pixels>>>,
     drag: Option<Drag>,
+    settings_slider_drag: Option<&'static str>,
     drag_seek: Option<f64>,
     sidebar_drag_width: Option<f32>,
     sidebar_motion: Option<(f32, Instant)>,
     sidebar_customizing: bool,
     home_motion: view::HomeMotion,
-    page_transition: Option<(Instant, i8)>,
-    settings_tab_changed: Option<(Instant, i8)>,
+    navigation_motion: view::NavigationMotion,
+    settings_tab_changed: Option<Instant>,
     lyrics: lyrics::Loader,
     discord: Option<discord::Service>,
     discord_status: discord::Status,
@@ -392,7 +416,7 @@ impl Desk {
             .retain(|pending| pending.id != track.id);
         let message = match result {
             Ok(()) => {
-                self.offline_tracks = self.downloads.tracks();
+                self.refresh_downloads();
                 format!("Downloaded {}", track.title)
             }
             Err(error) => format!("Could not download {}: {error}", track.title),
@@ -403,7 +427,7 @@ impl Desk {
     fn remove_download(&mut self, track: &Track) {
         match self.downloads.remove(&track.id) {
             Ok(()) => {
-                self.offline_tracks = self.downloads.tracks();
+                self.refresh_downloads();
                 self.upcoming
                     .retain(|next| next.id != track.id || self.context != Page::Downloads);
                 self.sync_preload();
@@ -415,9 +439,28 @@ impl Desk {
         self.dialog = None;
     }
 
+    fn refresh_downloads(&mut self) {
+        let tracks = self.downloads.tracks();
+        if self.page == Page::Downloads && !self.library.data.lyrics.reduce_motion {
+            self.download_motion.library_changed(&self.offline_tracks, &tracks);
+        }
+        self.offline_tracks = tracks;
+    }
+
     fn add_notification(&mut self, message: String) {
-        if self.notifications.front() != Some(&message) {
-            self.notifications.push_front(message);
+        if !self
+            .notifications
+            .front()
+            .is_some_and(|notice| notice.message == message)
+        {
+            self.next_notification_id = self.next_notification_id.wrapping_add(1);
+            self.notifications.push_front(Notification {
+                id: self.next_notification_id,
+                message,
+                reveal: (matches!(self.dialog, Some(Dialog::Notifications))
+                    && !self.library.data.lyrics.reduce_motion)
+                    .then(view::MeasuredReveal::default),
+            });
             self.notifications.truncate(12);
         }
         self.notifications_unread = true;
@@ -509,8 +552,6 @@ impl Desk {
         self.feedback.clear();
         if !self.editing_search {
             self.editing_search = true;
-            self.search_motion = (!self.library.data.lyrics.reduce_motion)
-                .then(|| (Instant::now(), true));
             if !self.search_pending && !self.found.is_empty() {
                 self.warm_search_results();
             }
@@ -521,8 +562,6 @@ impl Desk {
             if self.page != Page::Search {
                 let _ = self.player.send(Message::WarmSearch(Vec::new()));
             }
-            self.search_motion = (!self.library.data.lyrics.reduce_motion)
-                .then(|| (Instant::now(), false));
         }
         self.editing_search = false;
         self.search_input.selected = false;
@@ -533,7 +572,7 @@ impl Desk {
         if self.page != page {
             self.history.push(self.page);
             self.forward.clear();
-            self.enter_page_dir(page, 0);
+            self.enter_page(page);
         }
         self.dialog = None;
         self.feedback.clear();
@@ -547,18 +586,25 @@ impl Desk {
         if let Some(page) = from.pop() {
             to.push(self.page);
             self.close_search();
-            self.enter_page_dir(page, if back { -1 } else { 1 });
+            self.enter_page(page);
             self.dialog = None;
             self.feedback.clear();
         }
     }
-    fn enter_page_dir(&mut self, page: Page, direction: i8) {
+    fn enter_page(&mut self, page: Page) {
+        self.theater_settings_motion = Default::default();
+        self.theater_versions_motion = Default::default();
         self.theme_edit = None;
+        self.theme_picker_motion = Default::default();
         self.listener_name = None;
-        self.theater.settings_drag = None;
+        self.settings_slider_drag = None;
         self.theater.number_edit = None;
         if page != Page::Profile {
-            self.listener_view.reset_genre_preview();
+            self.listener_view.reset_hover();
+            if self.page == Page::Profile {
+                self.listener_view.stop_tab_transition();
+                self.listener_view.reset_list_motion();
+            }
         }
         if self.page == Page::Search {
             let _ = self.player.send(Message::WarmSearch(Vec::new()));
@@ -572,6 +618,7 @@ impl Desk {
         }
         if self.page == Page::Lyrics && page != Page::Lyrics {
             self.theater.offset_input = None;
+            self.theater.version_changed_at = None;
             self.theater.last_frame = None;
             self.theater.settings_open = false;
             self.theater.versions_open = false;
@@ -579,9 +626,26 @@ impl Desk {
         if self.page == Page::Home && page != Page::Home {
             self.home_motion.reset();
         }
-        self.page_transition = (!self.library.data.lyrics.reduce_motion && page != Page::Lyrics)
-            .then(|| (Instant::now(), direction));
+        if self.page == Page::Queue && page != Page::Queue {
+            self.queue_motion = Default::default();
+        }
+        match self.page {
+            Page::Downloads => self.download_motion = Default::default(),
+            Page::Artist(key) => {
+                if let Some(artist) = self.artists.get_mut(&key) {
+                    artist.profile_arrived = None;
+                }
+            }
+            Page::Album(key) => {
+                if let Some(album) = self.albums.get_mut(&key) {
+                    album.details_arrived = None;
+                }
+            }
+            _ => {}
+        }
         self.page = page;
+        self.navigation_motion
+            .begin(!self.library.data.lyrics.reduce_motion && page != Page::Lyrics);
         self.scroll.set_offset(point(px(0.), px(0.)));
         self.track_rows_top = [None; 2];
         match page {
@@ -866,9 +930,17 @@ impl Desk {
         key: u64,
         result: Result<ArtistProfile>,
     ) {
+        let visible = self.page == Page::Artist(key);
         let Some(entry) = self.artists.get_mut(&key) else {
             return;
         };
+        if visible && entry.loading && !self.library.data.lyrics.reduce_motion {
+            let visible_tracks = if entry.show_all_popular { 25 } else { 5 };
+            entry.profile_arrived = Some((
+                Instant::now(),
+                entry.tracks.iter().take(visible_tracks).cloned().collect(),
+            ));
+        }
         entry.loading = false;
         match result {
             Ok(profile) => {
@@ -882,7 +954,6 @@ impl Desk {
                     entry.tracks = profile.top_tracks.iter().map(|t| t.track.clone()).collect();
                     entry.plays = profile.top_tracks.iter().map(|t| t.plays.clone()).collect();
                 }
-                let visible = self.page == Page::Artist(key);
                 let artist_name = entry.name.clone();
                 let preload_album = visible.then(|| profile.albums.first().cloned()).flatten();
                 for release in profile.albums.iter().chain(&profile.singles) {
@@ -931,6 +1002,9 @@ impl Desk {
         let Some(entry) = self.albums.get_mut(&key) else {
             return;
         };
+        if self.page == Page::Album(key) && entry.loading && !self.library.data.lyrics.reduce_motion {
+            entry.details_arrived = Some(Instant::now());
+        }
         entry.loading = false;
         match result {
             Ok(details) => {
@@ -1556,7 +1630,7 @@ impl Desk {
         };
         self.close_search();
         self.listener_name = None;
-        self.theme_edit = None;
+        self.close_theme_picker();
         self.theater.number_edit = None;
         self.theater.offset_input = None;
         self.feedback.clear();
@@ -1618,7 +1692,7 @@ impl Desk {
         let request = Arc::downgrade(&active);
         self.dialog = Some(Dialog::PlaylistEditor(
             PlaylistEditor::Import(PlaylistImport::Loading {
-                request: active,
+                request: Some(active),
                 source: link.service_name(),
                 progress: playlist_import::Progress::Fetching(0),
                 started: Instant::now(),
@@ -1655,7 +1729,7 @@ impl Desk {
                     .update(cx, |s, cx| {
                         let Some(Dialog::PlaylistEditor(
                             PlaylistEditor::Import(PlaylistImport::Loading {
-                                request: active,
+                                request: Some(active),
                                 progress,
                                 ..
                             }),
@@ -1964,7 +2038,7 @@ impl Desk {
             && let Some(picker) = self.theme_edit.as_mut()
         {
             match k.key.as_str() {
-                "escape" => self.theme_edit = None,
+                "escape" => self.close_theme_picker(),
                 "enter" => self.save_theme_color(),
                 _ => picker.key(k, cx),
             }
@@ -2090,6 +2164,15 @@ impl Desk {
                     self.update_search(k.modifiers.control && k.key == "v", cx);
                 }
             }
+        } else if k.key == "tab"
+            && k.modifiers == (gpui::Modifiers { shift: k.modifiers.shift, ..Default::default() })
+        {
+            if k.modifiers.shift {
+                window.focus_prev();
+            } else {
+                window.focus_next();
+            }
+            window.prevent_default();
         } else if k.modifiers.control && matches!(k.key.as_str(), "left" | "right") {
             if k.key == "left" {
                 self.previous();
@@ -2106,7 +2189,9 @@ impl Desk {
             self.change_volume(volume);
             self.save_playback_preferences();
         } else if k.key == "space" {
-            self.toggle();
+            if window.focused(cx).is_none() || self.focus.is_focused(window) {
+                self.toggle();
+            }
         } else if k.key == "left" || k.key == "right" {
             let _ = self
                 .player
@@ -2150,7 +2235,7 @@ impl Desk {
                 });
             }
             "settings-tab" => {
-                self.settings_section = match arg {
+                let section = match arg {
                     "appearance" => SettingsSection::Appearance,
                     "lyrics" => SettingsSection::Lyrics,
                     "integrations" => SettingsSection::Integrations,
@@ -2158,6 +2243,7 @@ impl Desk {
                     _ => SettingsSection::Audio,
                 };
                 self.navigate(Page::Settings);
+                self.select_settings_section(section);
             }
             "seed-lyrics" => {
                 if let Some(track) = self.state.track.clone() {
@@ -2851,6 +2937,9 @@ fn run() -> Result<()> {
                     listener_name: None,
                     listener_view: view::ListenerView::default(),
                     theme_edit: None,
+                    theme_picker_motion: Default::default(),
+                    theme_row_motion: Default::default(),
+                    theme_motion: Default::default(),
                     window_border_color: None,
                     editing_search: false,
                     dialog: None,
@@ -2865,7 +2954,9 @@ fn run() -> Result<()> {
                     downloads,
                     offline_tracks,
                     pending_downloads: vec![],
+                    download_motion: Default::default(),
                     notifications: VecDeque::new(),
+                    next_notification_id: 0,
                     notifications_unread: false,
                     last_listened: None,
                     found: vec![],
@@ -2881,6 +2972,7 @@ fn run() -> Result<()> {
                     preload_tx: preload_tx.clone(),
                     queue: vec![],
                     upcoming: vec![],
+                    queue_motion: Default::default(),
                     playback_cycle: vec![],
                     played: vec![],
                     context: Page::Home,
@@ -2897,10 +2989,16 @@ fn run() -> Result<()> {
                     search_selection: None,
                     search_scroll: ScrollHandle::new(),
                     search_bounds: Cell::new(None),
-                    search_motion: None,
+                    search_motion: Default::default(),
                     search_results_at: None,
                     search_pending_since: None,
                     progress_display: None,
+                    mini_lyrics_motion: Default::default(),
+                    volume_motion: None,
+                    seek_hover_motion: Default::default(),
+                    dialog_motion: None,
+                    theater_settings_motion: Default::default(),
+                    theater_versions_motion: Default::default(),
                     request: 0,
                     notice: String::new(),
                     feedback: String::new(),
@@ -2918,12 +3016,13 @@ fn run() -> Result<()> {
                     seek_bar: Cell::new(None),
                     vol_bar: Cell::new(None),
                     drag: None,
+                    settings_slider_drag: None,
                     drag_seek: None,
                     sidebar_drag_width: None,
                     sidebar_motion: None,
                     sidebar_customizing: false,
                     home_motion: view::HomeMotion::default(),
-                    page_transition: None,
+                    navigation_motion: Default::default(),
                     settings_tab_changed: None,
                     lyrics: lyrics::Loader::new(app_catalog.clone(), ui_events_tx.clone()),
                     discord: None,

@@ -1,9 +1,9 @@
 use crate::{
-    ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
-    HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
-    TextRun, TextStyle, TooltipId, WhiteSpace, Window, WrappedLine, WrappedLineLayout,
-    register_tooltip_mouse_handlers, set_tooltip_on_window,
+    ActiveTooltip, AnyView, App, Bounds, DecorationRun, DispatchPhase, Element, ElementId,
+    GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement,
+    LayoutId, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size,
+    TextOverflow, TextRun, TextStyle, TooltipId, WhiteSpace, Window, WrappedLine,
+    WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use anyhow::Context as _;
 use smallvec::SmallVec;
@@ -313,6 +313,7 @@ pub struct TextLayout(Rc<RefCell<Option<TextLayoutInner>>>);
 
 struct TextLayoutInner {
     len: usize,
+    inherits_style: bool,
     lines: SmallVec<[WrappedLine; 1]>,
     line_height: Pixels,
     wrap_width: Option<Pixels>,
@@ -334,6 +335,7 @@ impl TextLayout {
             .line_height
             .to_pixels(font_size.into(), window.rem_size());
 
+        let inherits_style = runs.is_none();
         let mut runs = if let Some(runs) = runs {
             runs
         } else {
@@ -404,6 +406,7 @@ impl TextLayout {
                     element_state.0.borrow_mut().replace(TextLayoutInner {
                         lines: Default::default(),
                         len: 0,
+                        inherits_style,
                         line_height,
                         wrap_width,
                         size: Some(Size::default()),
@@ -422,6 +425,7 @@ impl TextLayout {
                 element_state.0.borrow_mut().replace(TextLayoutInner {
                     lines,
                     len,
+                    inherits_style,
                     line_height,
                     wrap_width,
                     size: Some(size),
@@ -466,11 +470,20 @@ impl TextLayout {
                 cx,
             )
             .log_err();
-            line.paint(
+            // Plain text inherits the paint-time style. Explicit text runs keep their decoration.
+            let decoration = element_state.inherits_style.then(|| DecorationRun {
+                len: line.len() as u32,
+                color: text_style.color,
+                background_color: text_style.background_color,
+                underline: text_style.underline,
+                strikethrough: text_style.strikethrough,
+            });
+            line.paint_with_decoration(
                 line_origin,
                 line_height,
                 text_style.text_align,
                 Some(bounds),
+                decoration,
                 window,
                 cx,
             )
