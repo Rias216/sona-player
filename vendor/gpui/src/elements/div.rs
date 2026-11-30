@@ -1023,7 +1023,18 @@ pub trait InteractiveElement: Sized {
         Self: Sized,
     {
         self.interactivity().focus_style = Some(Box::new(f(StyleRefinement::default())));
+        self.interactivity().focus_style_keyboard_only = false;
         self
+    }
+
+    /// Styles this element when it is focused and the window is using keyboard input.
+    fn focus_visible(self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self
+    where
+        Self: Sized,
+    {
+        let mut element = self.focus(f);
+        element.interactivity().focus_style_keyboard_only = true;
+        element
     }
 
     /// Set the given styles to be applied when this element is inside another element that is focused.
@@ -1497,6 +1508,7 @@ pub struct Interactivity {
     /// by focus, active, etc.
     pub base_style: Box<StyleRefinement>,
     pub(crate) focus_style: Option<Box<StyleRefinement>>,
+    pub(crate) focus_style_keyboard_only: bool,
     pub(crate) in_focus_style: Option<Box<StyleRefinement>>,
     pub(crate) hover_style: Option<Box<StyleRefinement>>,
     pub(crate) group_hover_style: Option<GroupStyle>,
@@ -2568,6 +2580,7 @@ impl Interactivity {
 
             if let Some(focus_style) = self.focus_style.as_ref()
                 && focus_handle.is_focused(window)
+                && (!self.focus_style_keyboard_only || window.keyboard_focus_visible())
             {
                 style.refine(focus_style);
             }

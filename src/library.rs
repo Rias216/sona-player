@@ -586,6 +586,7 @@ pub struct PlaybackPreferences {
     #[serde(deserialize_with = "deserialize_shuffle_mode")]
     pub shuffle: ShuffleMode,
     pub repeat: Repeat,
+    pub show_remaining: bool,
     pub loudness_normalization: bool,
     pub loudness_target_lufs: f64,
     pub loudness_boost: bool,
@@ -600,6 +601,7 @@ impl Default for PlaybackPreferences {
             audible_volume: 1.,
             shuffle: ShuffleMode::Off,
             repeat: Repeat::Off,
+            show_remaining: false,
             loudness_normalization: true,
             loudness_target_lufs: -14.0,
             loudness_boost: false,

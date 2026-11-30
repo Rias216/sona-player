@@ -258,7 +258,7 @@ impl Desk {
 
     pub(super) fn sidebar_toggle(&self, cx: &Context<Self>) -> Stateful<Div> {
         let collapsed = self.library.data.sidebar.collapsed;
-        icon_btn(
+        keyboard_control(icon_btn(
             "toggle-sidebar",
             Icon::Sidebar,
             17.,
@@ -267,7 +267,7 @@ impl Desk {
                 s.toggle_sidebar(window);
                 cx.notify();
             }),
-        )
+        ))
         .flex_shrink_0()
         .tooltip(move |_, cx| {
             cx.new(|_| {
@@ -748,8 +748,7 @@ impl Desk {
                 .children(sections.into_iter().map(
                     |(section, id, title, desc, icon)| {
                         let selected = active_section == section;
-                        div()
-                            .id(SharedString::from(format!("settings-nav-{id}")))
+                        keyboard_control(div().id(SharedString::from(format!("settings-nav-{id}"))))
                             .relative()
                             .px(px(12.))
                             .py(px(10.))
@@ -859,8 +858,7 @@ impl Desk {
                 .children(sections.into_iter().map(
                     |(section, id, title, _, icon)| {
                         let selected = active_section == section;
-                        div()
-                            .id(SharedString::from(format!("settings-pill-{id}")))
+                        keyboard_control(div().id(SharedString::from(format!("settings-pill-{id}"))))
                             .px(px(12.))
                             .py(px(7.))
                             .rounded_full()
@@ -879,6 +877,7 @@ impl Desk {
                             .items_center()
                             .gap(px(7.))
                             .cursor_pointer()
+                            .hover(|el| el.bg(rgb(palette().hover)).text_color(rgb(palette().text)))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(if selected {
@@ -2557,6 +2556,7 @@ impl Desk {
         ];
         let nav_keys: &[(&str, &[&str])] = &[
             ("Quick search", &["Ctrl", "K"]),
+            ("Open settings", &["Ctrl", ","]),
             ("Create new playlist", &["Ctrl", "N"]),
             ("Navigate back / forward", &["Alt", "←", "→"]),
             ("Lyrics theater", &["Ctrl", "Shift", "L"]),
@@ -2593,7 +2593,7 @@ impl Desk {
             .child(self.settings_section_banner(
                 Icon::Forward,
                 "Keyboard Shortcuts",
-                "Global controls available anywhere in Sona.",
+                "Use Tab to move focus and Enter to activate a focused control.",
                 None,
             ))
             .child(Self::settings_group(

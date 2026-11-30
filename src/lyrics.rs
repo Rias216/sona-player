@@ -494,6 +494,7 @@ pub struct TheaterState {
     pub timing_scroll_to: Option<usize>,
     pub selected: Option<usize>,
     pub offset_input: Option<crate::Input>,
+    pub offset_invalid: bool,
     pub versions_open: bool,
     pub settings_open: bool,
     pub settings_tab: TheaterSettingsTab,
@@ -593,21 +594,33 @@ impl Desk {
     }
 
     pub fn commit_lyrics_offset(&mut self) {
-        let Some(input) = self.theater.offset_input.take() else {
+        let Some(input) = self.theater.offset_input.as_ref() else {
             return;
         };
         let Some(id) = self.state.track.as_ref().map(|track| track.id.clone()) else {
             return;
         };
         if let Ok(seconds) = input.value.trim().replace(',', ".").parse::<f64>()
-            && seconds.is_finite()
+            && (-300. ..=300.).contains(&seconds)
         {
+            self.theater.offset_input = None;
+            self.theater.offset_invalid = false;
             self.set_lyrics_offset(&id, Some((seconds * 1000.).round() as i32));
+        } else {
+            self.theater.offset_invalid = true;
         }
     }
 
     pub fn ensure_lyrics(&mut self, force: bool) {
         if let Some(track) = &self.state.track {
+            if force
+                && self
+                    .lyrics
+                    .entry(&track.id)
+                    .is_some_and(|entry| entry.loading())
+            {
+                return;
+            }
             self.lyrics.load(track, self.state.duration, force);
         }
     }

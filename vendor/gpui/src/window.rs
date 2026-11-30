@@ -887,6 +887,7 @@ pub struct Window {
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
     pub(crate) last_input_timestamp: Rc<Cell<Instant>>,
+    keyboard_focus_visible: bool,
     pub(crate) refreshing: bool,
     pub(crate) activation_observers: SubscriberSet<(), AnyObserver>,
     pub(crate) focus: Option<FocusId>,
@@ -1286,6 +1287,7 @@ impl Window {
             hovered,
             needs_present,
             last_input_timestamp,
+            keyboard_focus_visible: false,
             refreshing: false,
             activation_observers: SubscriberSet::new(),
             focus: None,
@@ -1420,6 +1422,11 @@ impl Window {
     pub fn focused(&self, cx: &App) -> Option<FocusHandle> {
         self.focus
             .and_then(|id| FocusHandle::for_id(id, &cx.focus_handles))
+    }
+
+    /// Returns whether keyboard focus indicators should be shown for the current input mode.
+    pub fn keyboard_focus_visible(&self) -> bool {
+        self.keyboard_focus_visible
     }
 
     /// Move focus to the element associated with the given [`FocusHandle`].
@@ -2291,6 +2298,8 @@ impl Window {
             let mut deferred_draw = &mut deferred_draws[*deferred_draw_ix];
             self.element_id_stack
                 .clone_from(&deferred_draw.element_id_stack);
+            self.text_style_stack
+                .clone_from(&deferred_draw.text_style_stack);
             self.next_frame
                 .dispatch_tree
                 .set_active_node(deferred_draw.parent_node);
@@ -2308,6 +2317,7 @@ impl Window {
         }
         self.next_frame.deferred_draws = deferred_draws;
         self.element_id_stack.clear();
+        self.text_style_stack.clear();
     }
 
     pub(crate) fn prepaint_index(&self) -> PrepaintStateIndex {
@@ -3744,6 +3754,15 @@ impl Window {
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
         self.last_input_timestamp.set(Instant::now());
         self.invalidator.request_frame();
+        let keyboard_focus_visible = match &event {
+            PlatformInput::KeyDown(_) => true,
+            PlatformInput::MouseDown(_) => false,
+            _ => self.keyboard_focus_visible,
+        };
+        if self.keyboard_focus_visible != keyboard_focus_visible {
+            self.keyboard_focus_visible = keyboard_focus_visible;
+            self.refresh();
+        }
         // Handlers may set this to false by calling `stop_propagation`.
         cx.propagate_event = true;
         // Handlers may set this to true by calling `prevent_default`.

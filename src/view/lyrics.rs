@@ -564,8 +564,7 @@ fn theater_bar_button(
     active: bool,
     click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    div()
-        .id(id)
+    keyboard_control(div().id(id))
         .h(even_px(26.))
         .rounded_full()
         .flex()
@@ -634,8 +633,7 @@ fn theater_icon_button(
     active: bool,
     click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    div()
-        .id(id)
+    keyboard_control(div().id(id))
         .size(even_px(32.))
         .rounded_full()
         .border_1()
@@ -2224,6 +2222,7 @@ impl Desk {
         self.theater.timing = !self.theater.timing;
         self.theater.selected = self.theater.active;
         self.theater.offset_input = None;
+        self.theater.offset_invalid = false;
         self.theater.previous = None;
         self.theater.follow_from = gpui::px(0.);
         self.theater.follow_offset = gpui::px(0.);
@@ -2391,7 +2390,7 @@ impl Desk {
                 Some(version.lines.get(next)?.time? - time)
             });
         let mut delay = until_lyric.map_or(until_second, |lyric| until_second.min(lyric));
-        if self.show_remaining && self.state.duration > elapsed {
+        if self.library.data.playback.show_remaining && self.state.duration > elapsed {
             let remaining = self.state.duration - elapsed;
             delay = delay.min(remaining.rem_euclid(1.));
         }
@@ -2524,6 +2523,11 @@ impl Desk {
             self.theater.previous = None;
             self.theater.selected = None;
             self.theater.timing_scroll_to = None;
+            self.theater.offset_input = None;
+            self.theater.offset_invalid = false;
+            if !version.as_ref().is_some_and(|version| version.synced()) {
+                self.theater.timing = false;
+            }
             self.theater.changed = None;
             self.theater.follow_from = gpui::px(0.);
             self.theater.follow_offset = gpui::px(0.);
@@ -2531,7 +2535,6 @@ impl Desk {
             self.theater.shaped_layout = None;
             if track_changed {
                 self.theater.phase = 0.;
-                self.theater.offset_input = None;
                 self.theater.versions_open = false;
                 self.theater_versions_motion = Default::default();
             }
@@ -2669,6 +2672,10 @@ impl Desk {
             .flex()
             .items_center()
             .gap(px(2.));
+        let loading = track
+            .as_ref()
+            .and_then(|track| self.lyrics.entry(&track.id))
+            .is_some_and(|entry| entry.loading());
         if let Some(track) = &track {
             actions = actions
                 .child(theater_bar_pill(
@@ -2702,16 +2709,24 @@ impl Desk {
                         .mx(px(2.))
                         .bg(alpha_color(0xffffff, 0.09)),
                 )
-                .child(theater_bar_icon(
-                    "theater-refresh",
-                    Icon::Repeat,
-                    14.,
-                    false,
-                    cx.listener(|s, _, _, cx| {
-                        s.ensure_lyrics(true);
-                        cx.notify();
-                    }),
-                ));
+                .child(
+                    theater_bar_icon(
+                        "theater-refresh",
+                        Icon::Repeat,
+                        14.,
+                        false,
+                        cx.listener(|s, _, _, cx| {
+                            s.ensure_lyrics(true);
+                            cx.notify();
+                        }),
+                    )
+                    .when(loading, |el| el.opacity(0.55).tab_stop(false))
+                    .tooltip(control_tooltip(if loading {
+                        "Finding lyrics…"
+                    } else {
+                        "Refresh lyrics"
+                    })),
+                );
             if let Some(amount) =
                 self.theater_versions_motion
                     .update(self.theater.versions_open, reduced, window)
@@ -2730,38 +2745,53 @@ impl Desk {
             .flex()
             .items_center()
             .justify_between()
-            .child(theater_icon_button(
-                "theater-back",
-                Icon::Close,
-                14.,
-                false,
-                cx.listener(|s, _, _, cx| {
-                    s.toggle_lyrics();
-                    cx.notify();
-                }),
-            ))
+            .child(
+                theater_icon_button(
+                    "theater-back",
+                    Icon::Close,
+                    14.,
+                    false,
+                    cx.listener(|s, _, _, cx| {
+                        s.toggle_lyrics();
+                        cx.notify();
+                    }),
+                )
+                .tooltip(control_tooltip("Close lyrics theater (Esc)")),
+            )
             .child(
                 actions
-                    .child(theater_bar_icon(
-                        "theater-fullscreen",
-                        Icon::Maximize(window.is_fullscreen()),
-                        14.,
-                        window.is_fullscreen(),
-                        cx.listener(|_, _, window, cx| {
-                            window.toggle_fullscreen();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(theater_bar_icon(
-                        "theater-settings",
-                        Icon::Settings,
-                        15.,
-                        self.theater.settings_open,
-                        cx.listener(|s, _, _, cx| {
-                            s.toggle_lyrics_settings();
-                            cx.notify();
-                        }),
-                    )),
+                    .child(
+                        theater_bar_icon(
+                            "theater-fullscreen",
+                            Icon::Maximize(window.is_fullscreen()),
+                            14.,
+                            window.is_fullscreen(),
+                            cx.listener(|_, _, window, cx| {
+                                window.toggle_fullscreen();
+                                cx.notify();
+                            }),
+                        )
+                        .tooltip(control_tooltip(
+                            if window.is_fullscreen() {
+                                "Exit fullscreen (F11)"
+                            } else {
+                                "Fullscreen (F11)"
+                            },
+                        )),
+                    )
+                    .child(
+                        theater_bar_icon(
+                            "theater-settings",
+                            Icon::Settings,
+                            15.,
+                            self.theater.settings_open,
+                            cx.listener(|s, _, _, cx| {
+                                s.toggle_lyrics_settings();
+                                cx.notify();
+                            }),
+                        )
+                        .tooltip(control_tooltip("Lyrics appearance")),
+                    ),
             );
         let settings_amount =
             self.theater_settings_motion
@@ -2778,10 +2808,6 @@ impl Desk {
             motion::SECTION_DURATION,
             reduced,
         );
-        let loading = track
-            .as_ref()
-            .and_then(|track| self.lyrics.entry(&track.id))
-            .is_some_and(|entry| entry.loading());
         if !reduced && version.is_none() && loading && self.theater.lyric_loading.is_none() {
             self.theater.lyric_loading = Some(now);
             self.theater.lyric_reveal = None;
@@ -3349,6 +3375,7 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> Div {
         let timing = self.library.data.lyrics.offset(&track.id);
+        let invalid = self.theater.offset_input.is_some() && self.theater.offset_invalid;
         let id = track.id.clone();
         let selected = self
             .theater
@@ -3387,21 +3414,25 @@ impl Desk {
             .bg(rgba((palette().panel << 8) | 0x98))
             .child(nudge("offset-earlier", "−0.1 s", -1))
             .child(
-                div()
-                    .id("timing-value")
+                keyboard_control(div().id("timing-value"))
                     .min_w(px(70.))
                     .px_2()
                     .py_1()
                     .rounded_md()
                     .bg(rgba(0xffffff18))
+                    .when(invalid, |el| el.border_color(rgb(0xff7a7a)))
                     .text_sm()
                     .cursor_text()
+                    .tooltip(control_tooltip("Enter timing offset in seconds"))
                     .on_click(cx.listener(move |s, _, window, cx| {
                         s.close_search();
                         s.focus.focus(window);
-                        let mut input = Input::default();
-                        input.set(format!("{:.3}", f64::from(timing) / 1000.), true);
-                        s.theater.offset_input = Some(input);
+                        if s.theater.offset_input.is_none() {
+                            let mut input = Input::default();
+                            input.set(format!("{:.3}", f64::from(timing) / 1000.), true);
+                            s.theater.offset_input = Some(input);
+                            s.theater.offset_invalid = false;
+                        }
                         cx.notify();
                     }))
                     .child(match &self.theater.offset_input {
@@ -3437,12 +3468,16 @@ impl Desk {
                     }),
                 ))
             })
-            .when(selected.is_none(), |el| {
+            .when(invalid || selected.is_none(), |el| {
                 el.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(palette().muted))
-                        .child("Select a line to align it"),
+                        .text_color(rgb(if invalid { 0xff7a7a } else { palette().muted }))
+                        .child(if invalid {
+                            "Enter seconds between −300 and +300."
+                        } else {
+                            "Select a line to align it"
+                        }),
                 )
             })
     }

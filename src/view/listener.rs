@@ -105,6 +105,7 @@ impl Render for OverviewDrag {
             .mt(px(17.))
             .px(px(11.))
             .py(px(6.))
+            .text_color(rgb(palette().text))
             .text_sm()
             .font_weight(FontWeight::MEDIUM)
             .child(self.0.title())
@@ -3085,19 +3086,23 @@ impl Desk {
     }
 
     pub(crate) fn save_listener_name(&mut self) {
-        let Some(input) = self.listener_name.take() else {
+        let Some(input) = self.listener_name.as_ref() else {
             return;
         };
-        let username = input
-            .value
-            .trim()
-            .graphemes(true)
-            .take(40)
-            .collect::<String>();
-        self.edit(move |library| {
-            Arc::make_mut(&mut library.listener).username = username;
-            Ok(())
-        });
+        let username = input.value.trim().to_owned();
+        if username.graphemes(true).nth(40).is_some() {
+            self.feedback = "Use 40 characters or fewer.".into();
+            return;
+        }
+        if self
+            .edit(move |library| {
+                Arc::make_mut(&mut library.listener).username = username;
+                Ok(())
+            })
+            .is_some()
+        {
+            self.listener_name = None;
+        }
     }
 
     pub(super) fn remove_listener_avatar(&mut self) {
@@ -3626,11 +3631,7 @@ impl Desk {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
-                    s.dialog = Some(Dialog::Track(
-                        menu_track.clone(),
-                        usize::MAX,
-                        event.position,
-                    ));
+                    s.dialog = Some(Dialog::Track(menu_track.clone(), None, event.position));
                     cx.notify();
                 }),
             )
@@ -3658,7 +3659,7 @@ impl Desk {
                         .items_center()
                         .justify_center()
                         .child(playback_glyph(
-                            current && self.state.playing,
+                            current && self.state.can_pause(),
                             11.,
                             rgb(if current {
                                 palette().accent
@@ -3721,7 +3722,7 @@ impl Desk {
             .rounded(px(5.))
             .cursor(gpui::CursorStyle::OpenHand)
             .hover(|el| el.bg(rgb(palette().hover)))
-            .focus(|el| el.bg(rgba(accent_rgba(0x38))))
+            .focus_visible(|el| el.bg(rgba(accent_rgba(0x38))))
             .child(div().flex().flex_col().gap(px(2.5)).children((0..3).map(|_| {
                 div().flex().gap(px(2.5)).children((0..2).map(|_| {
                     div().size(px(2.5)).rounded_full().bg(rgb(palette().muted))
@@ -3881,8 +3882,7 @@ impl Desk {
                 .child(input_display(input, true, "Username"))
                 .into_any_element()
         } else {
-            div()
-                .id("profile-name")
+            keyboard_control(div().id("profile-name"))
                 .min_w_0()
                 .flex()
                 .items_center()
@@ -3913,6 +3913,7 @@ impl Desk {
                 .on_click(cx.listener(move |s, _, window, cx| {
                     let mut input = Input::default();
                     input.set(username.clone(), true);
+                    s.feedback.clear();
                     s.listener_name = Some(input);
                     window.focus(&s.focus);
                     cx.notify();
@@ -3935,6 +3936,7 @@ impl Desk {
             "Cancel name edit",
             cx.listener(|s, _, _, cx| {
                 s.listener_name = None;
+                s.feedback.clear();
                 cx.notify();
             }),
         );
@@ -3963,8 +3965,16 @@ impl Desk {
                         el.child(
                             div()
                                 .text_size(text_px(13.))
-                                .text_color(rgb(palette().muted))
-                                .child("Enter to save · Esc to cancel"),
+                                .text_color(rgb(if self.feedback.is_empty() {
+                                    palette().muted
+                                } else {
+                                    0xff7a7a
+                                }))
+                                .child(if self.feedback.is_empty() {
+                                    "Enter to save · Esc to cancel".to_owned()
+                                } else {
+                                    self.feedback.clone()
+                                }),
                         )
                     }),
             );
@@ -3985,7 +3995,7 @@ impl Desk {
                 .into_iter()
                 .map(|choice| {
                     let active = tab == choice;
-                    home::section_tab(
+                    keyboard_control(home::section_tab(
                         ("profile-tab", choice as usize),
                         choice.label(),
                         active,
@@ -3993,7 +4003,7 @@ impl Desk {
                             s.switch_profile_tab(choice);
                             cx.notify();
                         }),
-                    )
+                    ))
                     .px(px(if narrow { 7. } else { 15. }))
                     .text_size(text_px(if narrow { 13. } else { 14. }))
                 }),
@@ -4014,8 +4024,7 @@ impl Desk {
                     .into_iter()
                     .map(|choice| {
                         let selected = choice == period;
-                        div()
-                            .id(("profile-period", choice as usize))
+                        keyboard_control(div().id(("profile-period", choice as usize)))
                             .px(px(12.))
                             .py(px(5.))
                             .rounded(px(6.))
@@ -4028,6 +4037,9 @@ impl Desk {
                                 palette().text
                             }))
                             .when(selected, |el| el.bg(rgb(palette().accent)))
+                            .when(selected, |el| {
+                                el.focus_visible(|s| s.border_color(rgb(palette().on_accent)))
+                            })
                             .when(!selected, |el| el.hover(|el| el.bg(rgb(palette().hover))))
                             .child(choice.label())
                             .on_click(cx.listener(move |s, _, _, cx| {

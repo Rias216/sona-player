@@ -157,17 +157,24 @@ enum PreloadJob {
 #[derive(Clone, Copy)]
 enum Drag {
     Seek,
-    Volume,
+    Volume { initial: f64, audible: f64 },
     Sidebar { start: Pixels, width: f32 },
 }
 
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(160);
 const SEARCH_PRELOAD_COUNT: usize = 2;
+const SEARCH_HISTORY_LIMIT: usize = 7;
+const SEARCH_SUGGESTIONS: [&str; 4] = [
+    "Daft Punk Get Lucky",
+    "Kavinsky Nightcall",
+    "Tame Impala Currents",
+    "Nujabes Feather",
+];
 const UI_SCALE: f32 = 0.84;
 
 #[derive(Clone)]
 enum Dialog {
-    Track(Track, usize, Point<Pixels>),
+    Track(Track, Option<(Page, usize)>, Point<Pixels>),
     Sidebar(library::SidebarItem, Point<Pixels>),
     ProfileAvatar(Point<Pixels>),
     ProfileBanner(Point<Pixels>),
@@ -201,107 +208,137 @@ enum PlaylistImport {
 #[derive(Default)]
 struct Input {
     value: String,
-    selected: bool,
     cursor: usize,
+    anchor: Option<usize>,
 }
 impl Input {
     fn set(&mut self, value: String, selected: bool) {
         self.cursor = value.len();
         self.value = value;
-        self.selected = selected;
+        self.anchor = selected.then_some(0);
     }
-    fn key(&mut self, key: &Keystroke, cx: &App) {
-        use unicode_segmentation::GraphemeCursor;
 
-        let previous = |s: &str, i| {
-            GraphemeCursor::new(i, s.len(), true)
-                .prev_boundary(s, 0)
-                .ok()
-                .flatten()
-                .unwrap_or(0)
+    fn selection(&self) -> Option<std::ops::Range<usize>> {
+        let anchor = self.anchor.filter(|&anchor| anchor != self.cursor)?;
+        Some(anchor.min(self.cursor)..anchor.max(self.cursor))
+    }
+
+    fn select_all(&mut self) {
+        self.cursor = self.value.len();
+        self.anchor = Some(0);
+    }
+
+    fn replace(&mut self, range: std::ops::Range<usize>, text: &str) {
+        self.cursor = range.start + text.len();
+        self.value.replace_range(range, text);
+        self.anchor = None;
+    }
+
+    fn key(&mut self, key: &Keystroke, cx: &App) {
+        use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
+
+        if key.modifiers.alt || key.modifiers.platform {
+            return;
+        }
+
+        let previous = || {
+            if key.modifiers.control {
+                self.value[..self.cursor]
+                    .unicode_word_indices()
+                    .next_back()
+                    .map_or(0, |(start, _)| start)
+            } else {
+                GraphemeCursor::new(self.cursor, self.value.len(), true)
+                    .prev_boundary(&self.value, 0)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0)
+            }
         };
-        let next = |s: &str, i| {
-            GraphemeCursor::new(i, s.len(), true)
-                .next_boundary(s, 0)
-                .ok()
-                .flatten()
-                .unwrap_or(s.len())
+        let next = || {
+            if key.modifiers.control {
+                self.value
+                    .unicode_word_indices()
+                    .find(|&(start, _)| start > self.cursor)
+                    .map_or(self.value.len(), |(start, _)| start)
+            } else {
+                GraphemeCursor::new(self.cursor, self.value.len(), true)
+                    .next_boundary(&self.value, 0)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(self.value.len())
+            }
         };
-        let insert = if key.modifiers.control {
-            match key.key.as_str() {
-                "a" => {
-                    self.selected = true;
-                    return;
-                }
-                "c" | "x" if self.selected => {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(self.value.clone()));
+
+        let selection = self.selection();
+        let collapse = !key.modifiers.shift && !key.modifiers.control;
+        let destination = match key.key.as_str() {
+            "left" if collapse && selection.is_some() => {
+                selection.as_ref().map(|range| range.start)
+            }
+            "right" if collapse && selection.is_some() => selection.as_ref().map(|range| range.end),
+            "left" => Some(previous()),
+            "right" => Some(next()),
+            "home" => Some(0),
+            "end" => Some(self.value.len()),
+            _ => None,
+        };
+        if let Some(cursor) = destination {
+            self.anchor = key
+                .modifiers
+                .shift
+                .then_some(self.anchor.unwrap_or(self.cursor));
+            self.cursor = cursor;
+            return;
+        }
+
+        let insert = match (key.modifiers.control, key.key.as_str()) {
+            (_, "backspace") => {
+                let range = selection.unwrap_or_else(|| previous()..self.cursor);
+                self.replace(range, "");
+                return;
+            }
+            (_, "delete") => {
+                let range = selection.unwrap_or_else(|| self.cursor..next());
+                self.replace(range, "");
+                return;
+            }
+            (true, "a") => {
+                self.select_all();
+                return;
+            }
+            (true, "c" | "x") => {
+                if let Some(range) = selection {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                        self.value[range.clone()].to_owned(),
+                    ));
                     if key.key == "x" {
-                        self.set(String::new(), false);
+                        self.replace(range, "");
                     }
-                    return;
                 }
-                "v" => cx.read_from_clipboard().and_then(|i| i.text()),
-                _ => None,
+                return;
             }
-        } else {
-            match key.key.as_str() {
-                "left" => {
-                    self.cursor = if self.selected {
-                        0
-                    } else {
-                        previous(&self.value, self.cursor)
-                    };
-                    self.selected = false;
-                    return;
-                }
-                "right" => {
-                    self.cursor = if self.selected {
-                        self.value.len()
-                    } else {
-                        next(&self.value, self.cursor)
-                    };
-                    self.selected = false;
-                    return;
-                }
-                "home" | "end" => {
-                    self.cursor = if key.key == "home" {
-                        0
-                    } else {
-                        self.value.len()
-                    };
-                    self.selected = false;
-                    return;
-                }
-                "backspace" | "delete" => {
-                    if self.selected {
-                        self.set(String::new(), false);
-                    } else if key.key == "backspace" {
-                        let p = previous(&self.value, self.cursor);
-                        self.value.drain(p..self.cursor);
-                        self.cursor = p;
-                    } else {
-                        let p = next(&self.value, self.cursor);
-                        self.value.drain(self.cursor..p);
-                    }
-                    return;
-                }
-                "space" => Some(" ".into()),
-                _ => key.key_char.clone(),
-            }
+            (true, "v") => cx.read_from_clipboard().and_then(|item| item.text()),
+            (true, _) => None,
+            (false, "space") => Some(" ".into()),
+            (false, _) => key.key_char.clone(),
         };
-        if let Some(s) = insert {
-            if self.selected {
-                self.set(String::new(), false);
+        if let Some(insert) = insert {
+            let text: String = insert
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(2048)
+                .collect();
+            if !text.is_empty() {
+                self.replace(selection.unwrap_or(self.cursor..self.cursor), &text);
             }
-            let text: String = s.chars().filter(|c| !c.is_control()).take(2048).collect();
-            self.value.insert_str(self.cursor, &text);
-            self.cursor += text.len();
         }
     }
 }
 
 struct Desk {
     focus: FocusHandle,
+    search_focus: FocusHandle,
     page: Page,
     history: Vec<NavigationEntry>,
     forward: Vec<NavigationEntry>,
@@ -316,6 +353,7 @@ struct Desk {
     window_border_color: Option<u32>,
     editing_search: bool,
     dialog: Option<Dialog>,
+    dialog_keys: view::DialogKeys,
     featured: Vec<Track>,
     starters: Vec<Track>,
     mixes: [mixes::Mix; 3],
@@ -390,6 +428,8 @@ struct Desk {
     track_rows_top: [Option<Pixels>; 2],
     seek_bar: Cell<Option<Bounds<Pixels>>>,
     vol_bar: Cell<Option<Bounds<Pixels>>>,
+    seek_focus: FocusHandle,
+    volume_focus: FocusHandle,
     drag: Option<Drag>,
     settings_slider_drag: Option<&'static str>,
     drag_seek: Option<f64>,
@@ -406,7 +446,6 @@ struct Desk {
     discord_lyric_tick: Option<Task<()>>,
     theater: lyrics::TheaterState,
     settings_section: SettingsSection,
-    show_remaining: bool,
     last_preload: Option<String>,
     last_warm: Option<String>,
     hover_warm: Option<(String, Task<()>)>,
@@ -440,7 +479,7 @@ impl Desk {
         }
     }
 
-    fn download_finished(&mut self, track: Track, result: Result<()>) {
+    fn download_finished(&mut self, track: Track, result: Result<()>, cx: &mut Context<Self>) {
         self.pending_downloads
             .retain(|pending| pending.id != track.id);
         let message = match result {
@@ -448,21 +487,28 @@ impl Desk {
                 self.refresh_downloads();
                 format!("Downloaded {}", track.title)
             }
-            Err(error) => format!("Could not download {}: {error}", track.title),
+            Err(error) => {
+                eprintln!("Download failed for {}: {error:#}", track.id);
+                self.show_action_notice("Download failed. Try again from the song’s menu.", cx);
+                format!("Couldn’t download {}", track.title)
+            }
         };
         self.add_notification(message);
     }
 
-    fn remove_download(&mut self, track: &Track) {
+    fn remove_download(&mut self, track: &Track, cx: &mut Context<Self>) {
         match self.downloads.remove(&track.id) {
             Ok(()) => {
                 self.refresh_downloads();
                 self.upcoming
                     .retain(|next| next.id != track.id || self.context != Page::Downloads);
                 self.sync_preload();
+                self.show_action_notice("Download removed", cx);
             }
             Err(error) => {
-                self.add_notification(format!("Could not remove {}: {error}", track.title))
+                eprintln!("Could not remove download {}: {error:#}", track.id);
+                self.show_action_notice("Couldn’t remove download", cx);
+                self.add_notification(format!("Couldn’t remove {}", track.title));
             }
         }
         self.dialog = None;
@@ -507,7 +553,7 @@ impl Desk {
     }
 
     fn resume_home(&mut self) {
-        if self.state.track.is_some() {
+        if self.state.track.is_some() || self.size_of(Page::Queue) > 0 {
             self.toggle();
         } else if self.library.data.recent.is_empty() {
             self.play_from(Page::Home, 0);
@@ -586,9 +632,14 @@ impl Desk {
     }
 
     fn open_search(&mut self, window: &mut Window) {
-        self.focus.focus(window);
+        if self.page == Page::Lyrics && window.is_fullscreen() {
+            self.navigate(Page::Search);
+        }
+        self.search_focus.focus(window);
         self.dialog = None;
         self.theater.number_edit = None;
+        self.theater.offset_input = None;
+        self.theater.offset_invalid = false;
         self.feedback.clear();
         if !self.editing_search {
             self.editing_search = true;
@@ -604,7 +655,7 @@ impl Desk {
             }
         }
         self.editing_search = false;
-        self.search_input.selected = false;
+        self.search_input.anchor = None;
         self.search_selection = None;
     }
     fn navigate(&mut self, page: Page) {
@@ -1442,7 +1493,7 @@ impl Desk {
         self.sync_preload();
         self.show_action_notice(
             if next {
-                "Playing next"
+                "Added to play next"
             } else {
                 "Added to queue"
             },
@@ -1514,6 +1565,8 @@ impl Desk {
     fn toggle(&mut self) {
         if self.state.track.is_some() {
             let _ = self.player.send(Message::Toggle);
+        } else if self.size_of(Page::Queue) > 0 {
+            self.play_from(Page::Queue, 0);
         } else if self.page == Page::Home || self.list(self.page).is_empty() {
             self.resume_home();
         } else {
@@ -1922,8 +1975,8 @@ impl Desk {
             self.show_action_notice("Could not update playlist", cx);
         }
     }
-    fn remove_row(&mut self, i: usize) {
-        match self.page {
+    fn remove_row(&mut self, i: usize) -> bool {
+        let removed = match self.page {
             Page::Playlist(id) => {
                 let tracks = self.list(self.page);
                 if let Some(track) = tracks.get(i) {
@@ -1938,22 +1991,29 @@ impl Desk {
                             .nth(occurrence)
                         {
                             tracks.remove(index);
+                            return Ok(true);
                         }
-                        Ok(())
-                    });
+                        Ok(false)
+                    })
+                    .unwrap_or(false)
+                } else {
+                    false
                 }
             }
             Page::Queue if i < self.queue.len() => {
                 self.queue.remove(i);
                 self.sync_preload();
+                true
             }
             Page::Queue if i < self.size_of(Page::Queue) => {
                 self.upcoming.remove(i - self.queue.len());
                 self.sync_preload();
+                true
             }
-            _ => {}
-        }
+            _ => false,
+        };
         self.dialog = None;
+        removed
     }
     fn warm_search_results(&self) {
         let ids = self
@@ -2039,6 +2099,7 @@ impl Desk {
             }
             Ok(())
         });
+        self.search_selection = None;
     }
 
     fn clear_search_history(&mut self) {
@@ -2046,6 +2107,53 @@ impl Desk {
             library.search_history.clear();
             Ok(())
         });
+        self.search_selection = None;
+        self.search_scroll.set_offset(point(px(0.), px(0.)));
+    }
+
+    fn search_suggestion(&self, index: usize) -> Option<SearchHistoryEntry> {
+        if self.library.data.search_history.is_empty() {
+            SEARCH_SUGGESTIONS
+                .get(index)
+                .map(|query| SearchHistoryEntry {
+                    query: (*query).into(),
+                    track: None,
+                    artist: None,
+                })
+        } else {
+            self.library.data.search_history.get(index).cloned()
+        }
+    }
+
+    fn open_search_suggestion(&mut self, index: usize, dropdown: bool, cx: &mut Context<Self>) {
+        let Some(entry) = self.search_suggestion(index) else {
+            return;
+        };
+        if let Some(track) = entry.track.clone() {
+            self.record_search_entry(entry);
+            self.close_search();
+            if self.is_current_track(&track.id) {
+                self.toggle();
+            } else {
+                self.play(track);
+            }
+        } else if let Some(artist) = entry.artist.clone() {
+            self.record_search_entry(entry);
+            self.open_artist(
+                artist.name,
+                (!artist.browse_id.is_empty()).then_some(artist.browse_id),
+                (!artist.thumbnail.is_empty()).then_some(artist.thumbnail),
+                cx,
+            );
+        } else {
+            self.search_input.set(entry.query.clone(), false);
+            if dropdown {
+                self.record_search_entry(entry);
+                self.update_search(true, cx);
+            } else {
+                self.submit(cx);
+            }
+        }
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
@@ -2072,6 +2180,27 @@ impl Desk {
             self.close_search();
         }
     }
+
+    fn open_search_result(&mut self, index: usize, cx: &mut Context<Self>) {
+        let artist_count = self.found_artists.len().min(3);
+        if index < artist_count {
+            let artist = self.found_artists[index].clone();
+            self.record_search_entry(SearchHistoryEntry {
+                query: self.search_query.clone(),
+                track: None,
+                artist: Some(artist.clone()),
+            });
+            self.open_artist(
+                artist.name,
+                Some(artist.browse_id),
+                Some(artist.thumbnail),
+                cx,
+            );
+        } else if let Some(track) = self.found.get(index - artist_count).cloned() {
+            self.play_search_track(&track.id);
+        }
+    }
+
     fn apply_search_results(&mut self, result: Result<SearchResults>) {
         self.search_pending = false;
         self.search_pending_since = None;
@@ -2081,7 +2210,17 @@ impl Desk {
         self.hover_warm = None;
         match result {
             Ok(SearchResults { tracks, artists }) => {
-                self.notice = format!("{} songs · {} artists", tracks.len(), artists.len());
+                self.notice = format!(
+                    "{} {} · {} {}",
+                    tracks.len(),
+                    if tracks.len() == 1 { "song" } else { "songs" },
+                    artists.len(),
+                    if artists.len() == 1 {
+                        "artist"
+                    } else {
+                        "artists"
+                    },
+                );
                 self.found = tracks;
                 self.found_artists = artists;
                 if self.editing_search || self.page == Page::Search {
@@ -2115,9 +2254,22 @@ impl Desk {
             );
         }
     }
-    fn move_search_selection(&mut self, down: bool) {
+    fn move_search_selection(&mut self, down: bool, window: &Window, cx: &Context<Self>) {
         let artists = self.found_artists.len().min(3);
-        let count = self.found.len() + artists;
+        let suggestions = self.search_query.is_empty();
+        let count = if suggestions {
+            if self.library.data.search_history.is_empty() {
+                SEARCH_SUGGESTIONS.len()
+            } else {
+                self.library
+                    .data
+                    .search_history
+                    .len()
+                    .min(SEARCH_HISTORY_LIMIT)
+            }
+        } else {
+            self.found.len() + artists
+        };
         if count == 0 || self.search_pending {
             return;
         }
@@ -2129,8 +2281,31 @@ impl Desk {
             (Some(index), false) => index.saturating_sub(1),
         };
         self.search_selection = Some(index);
-        let section_headers = usize::from(artists > 0) + usize::from(index >= artists);
-        self.search_scroll.scroll_to_item(index + section_headers);
+        let section_headers = if suggestions || artists == 0 {
+            0
+        } else {
+            1 + usize::from(index >= artists)
+        };
+        let item = index + section_headers;
+        self.search_scroll.scroll_to_item(item);
+        if self.search_scroll.bounds_for_item(item).is_none() {
+            // A keystroke can arrive before the first layout has initialized the scroll viewport.
+            let desk = cx.weak_entity();
+            let request = self.request;
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |_, cx| {
+                    let _ = desk.update(cx, |desk, cx| {
+                        if desk.editing_search
+                            && desk.request == request
+                            && desk.search_selection == Some(index)
+                        {
+                            desk.search_scroll.scroll_to_item(item);
+                            cx.notify();
+                        }
+                    });
+                });
+            });
+        }
     }
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
@@ -2156,9 +2331,15 @@ impl Desk {
             && let Some(input) = self.listener_name.as_mut()
         {
             match k.key.as_str() {
-                "escape" => self.listener_name = None,
+                "escape" => {
+                    self.listener_name = None;
+                    self.feedback.clear();
+                }
                 "enter" => self.save_listener_name(),
-                _ => input.key(k, cx),
+                _ => {
+                    input.key(k, cx);
+                    self.feedback.clear();
+                }
             }
             cx.notify();
             return;
@@ -2191,9 +2372,15 @@ impl Desk {
         }
         if self.page == Page::Lyrics && self.theater.offset_input.is_some() {
             match k.key.as_str() {
-                "escape" => self.theater.offset_input = None,
+                "escape" => {
+                    self.theater.offset_input = None;
+                    self.theater.offset_invalid = false;
+                }
                 "enter" => self.commit_lyrics_offset(),
-                _ => self.theater.offset_input.as_mut().unwrap().key(k, cx),
+                _ => {
+                    self.theater.offset_input.as_mut().unwrap().key(k, cx);
+                    self.theater.offset_invalid = false;
+                }
             }
             cx.notify();
             return;
@@ -2203,8 +2390,18 @@ impl Desk {
             let closed_overlay =
                 self.dialog.is_some() || self.editing_search || self.drag.is_some() || stopped_drag;
             self.dialog = None;
+            if self.editing_search {
+                self.focus.focus(window);
+            }
             self.close_search();
-            self.drag = None;
+            if let Some(Drag::Volume { initial, audible }) = self.drag.take() {
+                self.change_volume(initial);
+                self.audible_volume = audible;
+                let saved = self.library.data.playback;
+                if saved.volume != initial || saved.audible_volume != audible {
+                    self.save_playback_preferences();
+                }
+            }
             self.drag_seek = None;
             self.seek_preview = None;
             self.sidebar_drag_width = None;
@@ -2224,7 +2421,7 @@ impl Desk {
             } else if !closed_overlay && window.is_fullscreen() {
                 window.toggle_fullscreen();
             }
-        } else if k.key == "f11" {
+        } else if k.key == "f11" && !e.is_held {
             window.toggle_fullscreen();
         } else if let Some(Dialog::PlaylistEditor(editor, _)) = &self.dialog {
             match (editor, k.key.as_str()) {
@@ -2249,7 +2446,12 @@ impl Desk {
                 }
                 _ => return,
             }
-        } else if self.dialog.is_some() {
+        } else if self.dialog.is_some()
+            && !(matches!(self.dialog, Some(Dialog::Notifications)) && k.key == "tab")
+        {
+            if self.dialog_keys.handle(k, window) {
+                cx.notify();
+            }
             return;
         } else if k.modifiers.control && k.modifiers.shift && k.key == "l" {
             self.toggle_lyrics();
@@ -2257,53 +2459,48 @@ impl Desk {
             self.toggle_panel(Page::Queue);
         } else if k.modifiers.control && matches!(k.key.as_str(), "k" | "l" | "f") {
             self.open_search(window);
-            self.search_input.selected = true;
+            self.search_input.select_all();
+        } else if k.modifiers.control && k.key == "," {
+            self.navigate(Page::Settings);
+            self.focus.focus(window);
         } else if k.modifiers.control && k.key == "n" {
             let x = (self.sidebar_width(window) + 16.) * UI_SCALE;
             self.open_playlist_editor(PlaylistEditor::New(None), point(px(x), px(85.)));
         } else if k.modifiers.alt && matches!(k.key.as_str(), "left" | "right") {
             self.travel(k.key == "left");
-        } else if self.editing_search {
-            match k.key.as_str() {
-                "enter" => {
-                    if let Some(index) = self.search_selection {
-                        let query = self.search_query.clone();
-                        let artist_count = self.found_artists.len().min(3);
-                        if index < artist_count {
-                            let artist = self.found_artists[index].clone();
-                            self.record_search_entry(SearchHistoryEntry {
-                                query,
-                                track: None,
-                                artist: Some(artist.clone()),
-                            });
-                            self.open_artist(
-                                artist.name,
-                                Some(artist.browse_id),
-                                Some(artist.thumbnail),
-                                cx,
-                            );
-                        } else if let Some(track) = self.found.get(index - artist_count).cloned() {
-                            self.play_search_track(&track.id);
-                        }
-                    } else {
-                        self.submit(cx);
-                    }
-                }
-                "up" | "down" => self.move_search_selection(k.key == "down"),
-                _ => {
-                    self.search_input.key(k, cx);
-                    self.update_search(k.modifiers.control && k.key == "v", cx);
-                }
-            }
         } else if k.key == "tab"
-            && k.modifiers == (gpui::Modifiers { shift: k.modifiers.shift, ..Default::default() })
+            && !(k.modifiers.control || k.modifiers.alt || k.modifiers.platform)
         {
+            self.close_search();
+            self.dialog = None;
             if k.modifiers.shift {
                 window.focus_prev();
             } else {
                 window.focus_next();
             }
             window.prevent_default();
+        } else if self.editing_search {
+            match k.key.as_str() {
+                "enter" => {
+                    if let Some(index) = self.search_selection {
+                        if self.search_query.is_empty() {
+                            self.open_search_suggestion(index, true, cx);
+                        } else {
+                            self.open_search_result(index, cx);
+                        }
+                    } else {
+                        self.submit(cx);
+                    }
+                    if !self.editing_search {
+                        self.focus.focus(window);
+                    }
+                }
+                "up" | "down" => self.move_search_selection(k.key == "down", window, cx),
+                _ => {
+                    self.search_input.key(k, cx);
+                    self.update_search(k.modifiers.control && k.key == "v", cx);
+                }
+            }
         } else if k.modifiers.control && matches!(k.key.as_str(), "left" | "right") {
             if k.key == "left" {
                 self.previous();
@@ -2319,11 +2516,11 @@ impl Desk {
             };
             self.change_volume(volume);
             self.save_playback_preferences();
-        } else if k.key == "space" && !e.is_held {
+        } else if k.key == "space" && !e.is_held && !k.modifiers.modified() {
             if window.focused(cx).is_none() || self.focus.is_focused(window) {
                 self.toggle();
             }
-        } else if k.key == "left" || k.key == "right" {
+        } else if !k.modifiers.modified() && matches!(k.key.as_str(), "left" | "right") {
             self.seek_to(self.elapsed() + if k.key == "left" { -10. } else { 10. });
         } else {
             return;
@@ -2386,8 +2583,13 @@ impl Desk {
             }
             #[cfg(feature = "profiling")]
             "remove-download" => {
-                if let Some(track) = self.offline_tracks.iter().find(|track| track.id == arg).cloned() {
-                    self.remove_download(&track);
+                if let Some(track) = self
+                    .offline_tracks
+                    .iter()
+                    .find(|track| track.id == arg)
+                    .cloned()
+                {
+                    self.remove_download(&track, cx);
                 }
             }
             #[cfg(feature = "profiling")]
@@ -2499,7 +2701,7 @@ impl Desk {
                     if let Some(track) = self.found.get(1).cloned() {
                         self.dialog = Some(Dialog::Track(
                             track,
-                            1,
+                            Some((Page::Search, 1)),
                             point(
                                 window.viewport_size().width * 0.93,
                                 window.viewport_size().height * 0.68,
@@ -2896,6 +3098,10 @@ fn run() -> Result<()> {
                 window.set_rem_size(px(15.));
                 let focus = cx.focus_handle();
                 focus.focus(window);
+                cx.on_focus_lost(window, |desk: &mut Desk, window, _| {
+                    desk.focus.focus(window);
+                })
+                .detach();
                 cx.spawn_in(window, async move |view, cx| {
                     while let Ok(event) = events.recv().await {
                         if view
@@ -3038,7 +3244,7 @@ fn run() -> Result<()> {
                                             println!("{}", json!({"event":"download","id":track.id,
                                                 "error":result.as_ref().err().map(ToString::to_string)}));
                                         }
-                                        desk.download_finished(track, result)
+                                        desk.download_finished(track, result, cx)
                                     }
                                     Event::PlaybackFailed(message) => {
                                         desk.add_notification(message)
@@ -3067,6 +3273,7 @@ fn run() -> Result<()> {
                 let playback_clock = cx.new(|_| ());
                 let mut desk = Desk {
                     focus,
+                    search_focus: cx.focus_handle(),
                     page: Page::Home,
                     history: vec![],
                     forward: vec![],
@@ -3081,6 +3288,7 @@ fn run() -> Result<()> {
                     window_border_color: None,
                     editing_search: false,
                     dialog: None,
+                    dialog_keys: view::DialogKeys::new(cx),
                     featured,
                     starters,
                     mixes,
@@ -3155,6 +3363,8 @@ fn run() -> Result<()> {
                     track_rows_top: [None; 2],
                     seek_bar: Cell::new(None),
                     vol_bar: Cell::new(None),
+                    seek_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+                    volume_focus: cx.focus_handle().tab_index(0).tab_stop(true),
                     drag: None,
                     settings_slider_drag: None,
                     drag_seek: None,
@@ -3171,7 +3381,6 @@ fn run() -> Result<()> {
                     discord_lyric_tick: None,
                     theater: Default::default(),
                     settings_section: SettingsSection::Audio,
-                    show_remaining: false,
                     last_preload: None,
                     last_warm: None,
                     hover_warm: None,

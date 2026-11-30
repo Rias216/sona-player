@@ -27,8 +27,10 @@ impl Desk {
             .items_center()
             .justify_center()
             .when(count > 0, |el| {
-                el.cursor_pointer()
+                keyboard_control(el)
+                    .cursor_pointer()
                     .hover(|s| s.bg(rgb(palette().accent_hover)))
+                    .focus_visible(|s| s.border_color(rgb(palette().on_accent)))
                     .when(!is_loaded, |el| {
                         el.on_mouse_down(
                             MouseButton::Left,
@@ -50,40 +52,43 @@ impl Desk {
                 rgb(palette().on_accent).into(),
             ));
 
+        let shuffled = self.shuffle.is_active() && is_loaded;
         let shuffle_btn = div()
             .id("artist-shuffle")
             .h(px(36.))
             .px(px(15.))
             .rounded_full()
             .border_1()
-            .border_color(rgb(if self.shuffle.is_active() && is_loaded {
-                palette().accent
-            } else {
-                palette().border
-            }))
             .bg(rgb(palette().pill))
             .flex()
             .items_center()
             .gap(px(8.))
             .text_size(text_px(13.))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(if self.shuffle.is_active() && is_loaded {
+            .text_color(rgb(if shuffled {
                 palette().accent
             } else {
                 palette().text
             }))
             .when(count > 0, |el| {
-                el.cursor_pointer()
+                keyboard_control(el)
+                    .cursor_pointer()
                     .hover(|s| s.bg(rgb(palette().active)))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.shuffle_play(page);
                         cx.notify();
                     }))
             })
+            .when(count == 0, |el| el.opacity(0.45))
+            .border_color(rgb(if shuffled {
+                palette().accent
+            } else {
+                palette().border
+            }))
             .child(draw_icon(
                 Icon::Shuffle,
                 16.,
-                rgb(if self.shuffle.is_active() && is_loaded {
+                rgb(if shuffled {
                     palette().accent
                 } else {
                     palette().text
@@ -92,8 +97,7 @@ impl Desk {
             ))
             .child("Shuffle");
 
-        let follow_btn = div()
-            .id("artist-follow")
+        let follow_btn = keyboard_control(div().id("artist-follow"))
             .h(px(36.))
             .px(px(16.))
             .rounded_full()
@@ -514,7 +518,7 @@ impl Desk {
             );
 
         let page = Page::Artist(key);
-        let is_playing = self.state.playing && self.context == page;
+        let is_playing = self.state.can_pause() && self.context == page;
         let is_loaded = self.state.track.is_some() && self.context == page;
         let following = self.is_following_artist(&name, &browse_id);
         let actions = self.artist_hero_action_bar(
@@ -873,7 +877,7 @@ impl Desk {
         let cover_img = self.covers.get_url(&cover_url, window, cx);
         let art_el = cover_tile(cover_img, art_sz, 8.).shadow_2xl();
         let page = Page::Album(key);
-        let is_playing = self.state.playing && self.context == page;
+        let is_playing = self.state.can_pause() && self.context == page;
         let is_loaded = self.state.track.is_some() && self.context == page;
 
         let mut meta = Vec::new();

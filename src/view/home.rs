@@ -836,8 +836,10 @@ impl Desk {
     }
 
     fn home_header(&self, cx: &mut Context<Self>) -> Div {
-        let label = if self.state.playing {
+        let label = if self.state.can_pause() {
             "Pause"
+        } else if self.state.track.is_none() && self.size_of(Page::Queue) > 0 {
+            "Play queue"
         } else if self.state.track.is_some() || !self.library.data.recent.is_empty() {
             "Resume"
         } else {
@@ -860,14 +862,14 @@ impl Desk {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        div()
-                            .id("home-resume")
+                        keyboard_control(div().id("home-resume"))
                             .h(px(37.))
                             .min_w(px(87.))
                             .px(px(12.))
                             .rounded(px(8.))
                             .bg(rgb(palette().accent))
                             .hover(|s| s.bg(rgb(palette().accent_hover)))
+                            .focus_visible(|s| s.border_color(rgb(palette().on_accent)))
                             .text_color(rgb(palette().on_accent))
                             .text_size(text_px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -877,14 +879,14 @@ impl Desk {
                             .gap(px(5.))
                             .cursor_pointer()
                             .child(playback_glyph(
-                                self.state.playing,
+                                self.state.can_pause(),
                                 17.,
                                 rgb(palette().on_accent).into(),
                             ))
                             .child(
                                 div()
                                     .relative()
-                                    .child(div().invisible().child("Resume"))
+                                    .child(div().invisible().child("Play queue"))
                                     .child(
                                         div()
                                             .absolute()
@@ -1074,7 +1076,7 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let current = self.is_current_track(&track.id);
-        let playing = current && self.state.playing;
+        let playing = current && self.state.can_pause();
         let height = art_size.unwrap_or(QUICK_ART);
         let cover = cover_artwork(self.covers.get(&track, window, cx), height, 7., || {
             emblem(height, Icon::Note, palette().outline, palette().elevated)
@@ -1111,7 +1113,11 @@ impl Desk {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
-                    s.dialog = Some(Dialog::Track(menu_track.clone(), index, event.position));
+                    s.dialog = Some(Dialog::Track(
+                        menu_track.clone(),
+                        Some((page, index)),
+                        event.position,
+                    ));
                     cx.notify();
                 }),
             )
@@ -1175,7 +1181,7 @@ impl Desk {
             )
         };
         let active = self.context == page && self.state.track.is_some();
-        let playing = self.context == page && self.state.playing;
+        let playing = self.context == page && self.state.can_pause();
         let group: SharedString = format!("home-collection-{slot}").into();
         let play = home_play_badge(
             playback_glyph(playing, 18., rgb(palette().on_accent).into()),
@@ -1624,7 +1630,7 @@ impl Desk {
                     self.mix_cover(index, 58., 7., window, cx),
                 )
             };
-            let playing = self.context == page && self.state.playing;
+            let playing = self.context == page && self.state.can_pause();
             cards.push(
                 surface()
                     .id(("daily-mix", index))
@@ -2283,7 +2289,7 @@ impl Desk {
                                     .min_w_0()
                                     .truncate()
                                     .text_sm()
-                                    .child(format!("Downloading {}...", track.title)),
+                                    .child(format!("Downloading {}…", track.title)),
                             ),
                     )
                     .into_any_element(),

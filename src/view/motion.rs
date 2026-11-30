@@ -577,7 +577,7 @@ pub(super) fn active_reveal(
     *started
 }
 
-const NAVIGATION_DURATION: Duration = Duration::from_millis(150);
+const NAVIGATION_DURATION: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Default)]
 pub(crate) struct NavigationMotion(Option<Rc<Cell<Option<Instant>>>>);
@@ -751,13 +751,11 @@ impl Element for SectionReveal {
             let progress = first_frame.get().map_or(0., |started| {
                 (started.elapsed().as_secs_f32() / NAVIGATION_DURATION.as_secs_f32()).min(1.)
             });
-            let remaining = (1. - progress).powi(2);
             if progress < 1. {
                 window.request_animation_frame();
             }
-            let offset = point(px(0.), super::px(5.) * remaining);
-            window.with_element_offset(offset, |window| self.content.prepaint(window, cx));
-            return Some(1. - 0.24 * remaining);
+            self.content.prepaint(window, cx);
+            return Some(0.90 + 0.10 * progress);
         }
         let opacity = if let RevealMode::Panel { amount } = self.mode {
             Some(amount)

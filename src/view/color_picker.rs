@@ -675,7 +675,7 @@ impl Desk {
                                     .on_click(cx.listener(|s, _, window, cx| {
                                         if let Some(picker) = &mut s.theme_edit {
                                             picker.hex_focused = true;
-                                            picker.input.selected = true;
+                                            picker.input.select_all();
                                         }
                                         window.focus(&s.focus);
                                         cx.notify();

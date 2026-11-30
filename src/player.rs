@@ -65,6 +65,11 @@ pub struct State {
 }
 
 impl State {
+    pub fn can_pause(&self) -> bool {
+        self.playing
+            || (self.track.is_some() && matches!(self.status.as_str(), "Loading" | "Buffering"))
+    }
+
     pub fn audio_level(&self) -> f32 {
         self.meter.as_ref().map_or(0., |meter| {
             f32::from_bits(meter.load(std::sync::atomic::Ordering::Relaxed))

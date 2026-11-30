@@ -1,5 +1,6 @@
 use crate::{
-    Desk, Dialog, Drag, Input, Page, PlaylistEditor, PlaylistImport, SettingsSection, UI_SCALE, art,
+    Desk, Dialog, Drag, Input, Page, PlaylistEditor, PlaylistImport, SEARCH_HISTORY_LIMIT,
+    SettingsSection, UI_SCALE, art,
     catalog::{ArtistCredit, RelatedArtist, Track},
     library::{SearchHistoryEntry, ShuffleMode},
     player::Message,
@@ -7,13 +8,13 @@ use crate::{
 };
 use gpui::{
     AnyElement, AnyView, App, Bounds, ClickEvent, Context, Div, ElementId, Empty, Entity,
-    FontWeight, Hsla, IntoElement, MouseButton, ObjectFit, Pixels, Point, Render, RenderImage,
-    SharedString, Stateful, WeakEntity, Window,
+    FocusHandle, FontWeight, Hsla, IntoElement, Keystroke, MouseButton, ObjectFit, Pixels, Point,
+    Render, RenderImage, ScrollHandle, SharedString, Stateful, WeakEntity, Window,
     WindowControlArea, anchored, canvas, deferred, div, img, linear_color_stop, linear_gradient,
     point, prelude::*, relative, rgb, rgba, svg,
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     ops::Range,
     rc::Rc,
@@ -99,6 +100,63 @@ pub(crate) struct DialogMotion {
     page: Page,
     reveal: Reveal,
     amount: Option<f32>,
+}
+
+pub(crate) struct DialogKeys {
+    scope: FocusHandle,
+    origin: Option<(Page, Option<FocusHandle>)>,
+    items: Vec<DialogKey>,
+    scroll: ScrollHandle,
+}
+
+struct DialogKey {
+    id: ElementId,
+    focus: FocusHandle,
+    scroll_index: Option<usize>,
+}
+
+impl DialogKeys {
+    pub(crate) fn new(cx: &App) -> Self {
+        Self {
+            scope: cx.focus_handle(),
+            origin: None,
+            items: Vec::new(),
+            scroll: ScrollHandle::new(),
+        }
+    }
+
+    pub(crate) fn handle(&self, key: &Keystroke, window: &mut Window) -> bool {
+        if self.items.is_empty()
+            || key.modifiers.control
+            || key.modifiers.alt
+            || key.modifiers.platform
+        {
+            return false;
+        }
+        let current = self
+            .items
+            .iter()
+            .position(|item| item.focus.is_focused(window));
+        let last = self.items.len() - 1;
+        let next = match (key.key.as_str(), key.modifiers.shift) {
+            ("up", false) | ("tab", true) => current
+                .filter(|&index| index > 0)
+                .map_or(last, |index| index - 1),
+            ("down" | "tab", false) => current
+                .filter(|&index| index < last)
+                .map_or(0, |index| index + 1),
+            ("home", false) => 0,
+            ("end", false) => last,
+            _ => return false,
+        };
+        let item = &self.items[next];
+        if let Some(index) = item.scroll_index {
+            self.scroll.scroll_to_item(index);
+        }
+        item.focus.focus(window);
+        window.prevent_default();
+        true
+    }
 }
 
 fn dialog_anchor(dialog: &Dialog) -> Option<gpui::Point<Pixels>> {
@@ -658,31 +716,7 @@ fn input_display(input: &Input, focused: bool, placeholder: &str) -> impl IntoEl
             );
     }
 
-    if input.selected {
-        return div()
-            .flex()
-            .items_center()
-            .min_w_0()
-            .overflow_hidden()
-            .child(
-                div()
-                    .px_1()
-                    .rounded(px(3.))
-                    .bg(rgb(palette().active))
-                    .text_size(text_px(16.))
-                    .line_height(even_px(20.))
-                    .text_color(rgb(palette().text))
-                    .whitespace_nowrap()
-                    .child(input.value.clone()),
-            );
-    }
-
-    let mut split = input.cursor.min(input.value.len());
-    while split > 0 && !input.value.is_char_boundary(split) {
-        split -= 1;
-    }
-    let (before, after) = input.value.split_at(split);
-    div()
+    let text = div()
         .flex()
         .items_center()
         .min_w_0()
@@ -690,18 +724,59 @@ fn input_display(input: &Input, focused: bool, placeholder: &str) -> impl IntoEl
         .text_size(text_px(16.))
         .line_height(even_px(20.))
         .text_color(rgb(palette().text))
-        .whitespace_nowrap()
-        .when(!before.is_empty(), |el| el.child(before.to_owned()))
-        .when(focused, |el| {
-            el.child(
-                div()
-                    .w(gpui::px(1.))
-                    .h(gpui::px(13.))
-                    .bg(rgb(palette().text))
-                    .flex_shrink_0(),
-            )
-        })
-        .when(!after.is_empty(), |el| el.child(after.to_owned()))
+        .whitespace_nowrap();
+    if !focused {
+        return text.child(div().min_w_0().truncate().child(input.value.clone()));
+    }
+
+    let selection = input.selection();
+    let range = selection.clone().unwrap_or(input.cursor..input.cursor);
+    let chunk = |value: &str, align_end: bool| {
+        div()
+            .min_w_0()
+            .flex()
+            .overflow_hidden()
+            .when(align_end, |el| el.justify_end())
+            .child(div().flex_shrink_0().child(value.to_owned()))
+    };
+    text.when(range.start > 0, |el| {
+        el.child(chunk(&input.value[..range.start], true))
+    })
+    .when(selection.is_none(), |el| {
+        el.child(
+            div()
+                .w(gpui::px(1.))
+                .h(gpui::px(13.))
+                .bg(rgb(palette().text))
+                .flex_shrink_0(),
+        )
+    })
+    .when_some(selection, |el, selected| {
+        let at_end = input.cursor == selected.end;
+        el.child(
+            chunk(&input.value[selected], at_end)
+                .rounded(px(3.))
+                .bg(rgba(accent_rgba(0x55))),
+        )
+    })
+    .when(range.end < input.value.len(), |el| {
+        el.child(chunk(&input.value[range.end..], false))
+    })
+}
+
+fn keyboard_control(button: Stateful<Div>) -> Stateful<Div> {
+    focus_ring(button.tab_index(0))
+}
+
+fn focus_ring(mut control: Stateful<Div>) -> Stateful<Div> {
+    control.style().border_color.get_or_insert(rgba(0x00000000).into());
+    control
+        .border_1()
+        .focus_visible(|style| style.border_color(rgb(palette().accent)))
+}
+
+fn control_tooltip(label: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |_, cx| cx.new(|_| settings::SidebarTooltip(label.into())).into()
 }
 
 fn icon_btn(
@@ -734,8 +809,7 @@ fn bar_icon_btn(
     active: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    div()
-        .id(id)
+    keyboard_control(div().id(id))
         .relative()
         .size(even_px(box_sz))
         .rounded_full()
@@ -880,6 +954,20 @@ fn ratio_for_x(bounds: Bounds<Pixels>, x: Pixels) -> f64 {
     ((f32::from(x - bounds.origin.x) / w) as f64).clamp(0., 1.)
 }
 
+fn slider_key(key: &Keystroke, current: f64, maximum: f64, step: f64) -> Option<f64> {
+    if key.modifiers.modified() || !maximum.is_finite() || maximum < 0. {
+        return None;
+    }
+    let value = match key.key.as_str() {
+        "left" | "down" => current - step,
+        "right" | "up" => current + step,
+        "home" => 0.,
+        "end" => maximum,
+        _ => return None,
+    };
+    Some(value.clamp(0., maximum))
+}
+
 const TRACK_ROW_HEIGHT: f32 = 52.;
 
 fn visible_track_rows(
@@ -898,6 +986,38 @@ fn visible_track_rows(
 }
 
 impl Desk {
+    fn finish_drag(&mut self, position: Point<Pixels>, window: &Window) -> bool {
+        if self.finish_queue_drag(position) {
+            return true;
+        }
+        match self.drag.take() {
+            Some(Drag::Seek) => {
+                let bounds = self.seek_bar.get();
+                let ratio = bounds.map(|bounds| ratio_for_x(bounds, position.x));
+                let target = ratio
+                    .map(|ratio| ratio * self.state.duration)
+                    .or(self.drag_seek.take());
+                self.seek_preview =
+                    ratio.filter(|_| bounds.is_some_and(|bounds| bounds.contains(&position)));
+                if let Some(target) = target {
+                    self.seek_to(target);
+                }
+            }
+            Some(Drag::Volume { .. }) => {
+                if let Some(bounds) = self.vol_bar.get() {
+                    self.change_volume(ratio_for_x(bounds, position.x));
+                }
+                self.save_playback_preferences();
+            }
+            Some(Drag::Sidebar { start, width }) => {
+                self.update_sidebar_drag(start, width, position.x, window);
+                self.finish_sidebar_drag();
+            }
+            None => return false,
+        }
+        true
+    }
+
     fn artist_links(
         id: impl Into<ElementId>,
         artists: &[ArtistCredit],
@@ -1164,25 +1284,28 @@ impl Desk {
                         .child(label),
                 )
             })
-            .when(page == Page::Queue && text_t > 0.01, |el| {
-                let count = self.size_of(Page::Queue);
-                el.child(
-                    div()
-                        .w(px(30. * text_t))
-                        .min_w(px(30. * text_t))
-                        .h(px(28.))
-                        .px(px(4. * text_t))
-                        .rounded_full()
-                        .bg(rgb(palette().active))
-                        .overflow_hidden()
-                        .opacity(label_alpha)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(14.))
-                        .child(count.to_string()),
-                )
-            })
+            .when(
+                page == Page::Queue && text_t > 0.01 && self.size_of(Page::Queue) > 0,
+                |el| {
+                    let count = self.size_of(page);
+                    el.child(
+                        div()
+                            .w(px(30. * text_t))
+                            .min_w(px(30. * text_t))
+                            .h(px(28.))
+                            .px(px(4. * text_t))
+                            .rounded_full()
+                            .bg(rgb(palette().active))
+                            .overflow_hidden()
+                            .opacity(label_alpha)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(14.))
+                            .child(count.to_string()),
+                    )
+                },
+            )
             .on_click(cx.listener(move |s, _, window, cx| {
                 s.navigate(page);
                 if page == Page::Search {
@@ -1258,8 +1381,18 @@ impl Desk {
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .when(enabled, |el| {
-                    el.cursor_pointer()
-                        .hover(|s| s.bg(rgb(palette().hover)).border_color(rgb(palette().outline)))
+                    keyboard_control(el)
+                        .border_color(rgb(palette().outline))
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(rgb(palette().hover))
+                                .border_color(rgb(palette().outline))
+                        })
+                        .tooltip(control_tooltip(if back {
+                            "Back (Alt+←)"
+                        } else {
+                            "Forward (Alt+→)"
+                        }))
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.travel(back);
                             cx.notify();
@@ -1347,13 +1480,20 @@ impl Desk {
         let search_focused = self.editing_search;
         let search_pill = div()
             .id("search-pill")
+            .track_focus(&self.search_focus)
+            .tab_index(0)
             .w_full()
             .h(px(38.))
             .px(px(14.))
             .rounded_full()
             .bg(rgb(if search_focused { palette().hover } else { palette().elevated }))
             .border_1()
-            .border_color(rgb(if search_focused { palette().home_line } else { palette().border }))
+            .border_color(rgb(if search_focused {
+                palette().home_line
+            } else {
+                palette().border
+            }))
+            .focus_visible(|style| style.border_color(rgb(palette().accent)))
             .overflow_hidden()
             .flex()
             .items_center()
@@ -1368,9 +1508,21 @@ impl Desk {
                     palette().outline
                 }))
             })
-            .on_click(cx.listener(|s, _, window, cx| {
-                s.open_search(window);
-                cx.notify();
+            .on_key_down(cx.listener(|s, event: &gpui::KeyDownEvent, window, cx| {
+                if !s.editing_search
+                    && !event.keystroke.modifiers.modified()
+                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                {
+                    s.open_search(window);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(|s, event: &ClickEvent, window, cx| {
+                if !event.is_keyboard() {
+                    s.open_search(window);
+                    cx.notify();
+                }
             }))
             .child(draw_icon(
                 Icon::Search,
@@ -1390,7 +1542,7 @@ impl Desk {
                     .child(input_display(
                         &self.search_input,
                         search_focused,
-                        "Search music, artists, albums...",
+                        "Search songs and artists",
                     )),
             )
             .when_some(spinner_angle, |el, angle| {
@@ -1411,19 +1563,22 @@ impl Desk {
                 )
             })
             .when(!self.search_input.value.is_empty(), |el| {
-                el.child(icon_btn(
-                    "clear-search",
-                    Icon::Close,
-                    13.,
-                    palette().muted,
-                    cx.listener(|s, _, window, cx| {
-                        cx.stop_propagation();
-                        s.open_search(window);
-                        s.search_input.set(String::new(), false);
-                        s.update_search(false, cx);
-                        cx.notify();
-                    }),
-                ))
+                el.child(
+                    icon_btn(
+                        "clear-search",
+                        Icon::Close,
+                        13.,
+                        palette().muted,
+                        cx.listener(|s, _, window, cx| {
+                            cx.stop_propagation();
+                            s.open_search(window);
+                            s.search_input.set(String::new(), false);
+                            s.update_search(false, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .tooltip(control_tooltip("Clear search")),
+                )
             });
         let search_entity = cx.entity();
         let mut search_control = div()
@@ -1456,8 +1611,7 @@ impl Desk {
                 .then_some(motion.amount)
                 .flatten()
         });
-        let notifications_button = div()
-            .id("notifications")
+        let notifications_button = keyboard_control(div().id("notifications"))
             .relative()
             .size(px(34.))
             .rounded(px(9.))
@@ -1468,6 +1622,7 @@ impl Desk {
             .occlude()
             .when(notifications_open, |el| el.bg(rgb(palette().active)))
             .hover(|s| s.bg(rgb(palette().hover)))
+            .tooltip(control_tooltip("Notifications"))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(draw_icon(
                 Icon::Bell,
@@ -1490,12 +1645,11 @@ impl Desk {
                         .into_any_element()
                 },
             ))
-            .on_click(cx.listener(|s, _, window, cx| {
+            .on_click(cx.listener(|s, _, _, cx| {
                 if matches!(s.dialog, Some(Dialog::Notifications)) {
                     s.dialog = None;
                 } else {
                     s.close_search();
-                    s.focus.focus(window);
                     s.notifications_unread = false;
                     s.dialog = Some(Dialog::Notifications);
                 }
@@ -1584,7 +1738,7 @@ impl Desk {
                     .child(div().flex_1().min_w(px(8.)).h_full())
                     .child(notifications_control)
                     .child(
-                        icon_btn(
+                        keyboard_control(icon_btn(
                             "settings",
                             Icon::Settings,
                             18.,
@@ -1594,11 +1748,11 @@ impl Desk {
                                 palette().muted
                             },
                             cx.listener(|s, _, _, cx| {
-                                s.settings_section = SettingsSection::Audio;
                                 s.navigate(Page::Settings);
                                 cx.notify();
                             }),
-                        )
+                        ))
+                        .tooltip(control_tooltip("Settings (Ctrl+,)"))
                         .occlude(),
                     )
                     .child(div().ml(px(4.)).flex_shrink_0().child(profile))
@@ -1747,7 +1901,7 @@ impl Desk {
             _ => return None,
         };
 
-        let is_this_playing = self.state.playing && self.context == self.page;
+        let is_this_playing = self.state.can_pause() && self.context == self.page;
         let is_this_loaded = self.state.track.is_some() && self.context == self.page;
 
         let title = div()
@@ -1762,7 +1916,7 @@ impl Desk {
                 el.tab_index(0)
                     .cursor_pointer()
                     .hover(|el| el.text_color(rgb(palette().accent)))
-                    .focus(|el| el.text_color(rgb(palette().accent)))
+                    .focus_visible(|el| el.text_color(rgb(palette().accent)))
                     .tooltip(|_, cx| {
                         cx.new(|_| settings::SidebarTooltip("Rename playlist".into()))
                             .into()
@@ -1820,8 +1974,10 @@ impl Desk {
             .items_center()
             .justify_center()
             .when(count > 0, |el| {
-                el.cursor_pointer()
+                keyboard_control(el)
+                    .cursor_pointer()
                     .hover(|s| s.bg(rgb(palette().accent_hover)))
+                    .focus_visible(|s| s.border_color(rgb(palette().on_accent)))
                     .when(!is_this_loaded, |el| {
                         el.on_hover(cx.listener(|s, hovered: &bool, _, _| {
                             if *hovered {
@@ -1844,7 +2000,11 @@ impl Desk {
                         cx.notify();
                     }))
             })
-            .child(playback_glyph(is_this_playing, 22., rgb(0x000000).into()));
+            .child(playback_glyph(
+                is_this_playing,
+                22.,
+                rgb(palette().on_accent).into(),
+            ));
 
         let mut actions = div()
             .px_6()
@@ -1872,29 +2032,43 @@ impl Desk {
             ));
 
         if can_fav {
-            actions = actions.child(icon_btn(
-                "hero-fav",
-                Icon::Heart(is_fav),
-                24.,
-                if is_fav { palette().accent } else { palette().muted },
-                cx.listener(|s, _, _, cx| {
-                    s.favorite();
-                    cx.notify();
-                }),
-            ));
+            actions = actions.child(
+                keyboard_control(icon_btn(
+                    "hero-fav",
+                    Icon::Heart(is_fav),
+                    24.,
+                    if is_fav {
+                        palette().accent
+                    } else {
+                        palette().muted
+                    },
+                    cx.listener(|s, _, _, cx| {
+                        s.favorite();
+                        cx.notify();
+                    }),
+                ))
+                .tooltip(control_tooltip(if is_fav {
+                    "Remove from Quick Access"
+                } else {
+                    "Pin to Quick Access"
+                })),
+            );
         }
 
         if let Some(id) = pl_id {
-            actions = actions.child(icon_btn(
-                "pl-delete",
-                Icon::Trash,
-                18.,
-                palette().muted,
-                cx.listener(move |s, _, _, cx| {
-                    s.dialog = Some(Dialog::Delete(id));
-                    cx.notify();
-                }),
-            ));
+            actions = actions.child(
+                keyboard_control(icon_btn(
+                    "pl-delete",
+                    Icon::Trash,
+                    18.,
+                    palette().muted,
+                    cx.listener(move |s, _, _, cx| {
+                        s.dialog = Some(Dialog::Delete(id));
+                        cx.notify();
+                    }),
+                ))
+                .tooltip(control_tooltip("Delete playlist")),
+            );
         }
 
         Some(
@@ -1934,7 +2108,7 @@ impl Desk {
             });
         // A second copy of the current song in the queue is a different entry.
         let is_current = page != Page::Queue && self.is_current_track(&track.id);
-        let is_playing = is_current && self.state.playing;
+        let is_playing = is_current && self.state.can_pause();
         let liked = self.is_liked(&track.id);
         let dur = if track.duration > 0 {
             timestamp(track.duration as f64)
@@ -2026,6 +2200,7 @@ impl Desk {
                     palette().muted
                 });
                 let accent = rgb(palette().accent).into();
+                let hover_group = group_name.clone();
                 el.child(motion::animate_value(
                     ("track-row-playing", track_key),
                     f32::from(is_playing),
@@ -2048,9 +2223,25 @@ impl Desk {
                                 el.child(
                                     layer()
                                         .opacity(1. - amount)
-                                        .text_sm()
-                                        .text_color(color)
-                                        .child(format!("{}", i + 1)),
+                                        .child(
+                                            layer()
+                                                .group_hover(hover_group.clone(), |style| {
+                                                    style.opacity(0.)
+                                                })
+                                                .text_sm()
+                                                .text_color(color)
+                                                .child(format!("{}", i + 1)),
+                                        )
+                                        .child(
+                                            layer()
+                                                .opacity(0.)
+                                                .group_hover(hover_group, |style| style.opacity(1.))
+                                                .child(draw_icon(
+                                                    Icon::Play,
+                                                    13.,
+                                                    rgb(palette().text).into(),
+                                                )),
+                                        ),
                                 )
                             })
                             .when(amount > 0., |el| {
@@ -2145,6 +2336,7 @@ impl Desk {
             .flex()
             .items_center()
             .gap_2()
+            .when(is_current, |el| el.bg(rgba(accent_rgba(0x0d))))
             .hover(|s| s.bg(rgb(palette().hover)))
             .when(lifted, |el| {
                 el.bg(rgb(palette().elevated))
@@ -2155,7 +2347,11 @@ impl Desk {
                 MouseButton::Right,
                 cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
                     s.close_search();
-                    s.dialog = Some(Dialog::Track(t_rclick.clone(), i, event.position));
+                    s.dialog = Some(Dialog::Track(
+                        t_rclick.clone(),
+                        Some((page, i)),
+                        event.position,
+                    ));
                     cx.notify();
                 }),
             )
@@ -2217,7 +2413,11 @@ impl Desk {
                             15.,
                             palette().muted,
                             cx.listener(move |s, event: &ClickEvent, _, cx| {
-                                s.dialog = Some(Dialog::Track(t_more.clone(), i, event.position()));
+                                s.dialog = Some(Dialog::Track(
+                                    t_more.clone(),
+                                    Some((page, i)),
+                                    event.position(),
+                                ));
                                 cx.notify();
                             }),
                         )
@@ -2395,7 +2595,7 @@ impl Desk {
                 let menu_track = track.clone();
                 let selected = self.search_selection == Some(index + artist_count);
                 let is_current = current_id.as_deref() == Some(id.as_str());
-                let is_playing = is_current && self.state.playing;
+                let is_playing = is_current && self.state.can_pause();
                 let dur = (track.duration > 0).then(|| timestamp(track.duration as f64));
                 let row_group: SharedString = format!("dd-song-{index}").into();
 
@@ -2429,7 +2629,7 @@ impl Desk {
                                 s.close_search();
                                 s.dialog = Some(Dialog::Track(
                                     menu_track.clone(),
-                                    usize::MAX,
+                                    Some((Page::Search, index)),
                                     event.position,
                                 ));
                                 cx.notify();
@@ -2648,7 +2848,7 @@ impl Desk {
         let lead_cover = self.covers.get(&first, window, cx);
         let first_id = first.id.clone();
         let play_id = first_id.clone();
-        let is_playing = self.state.playing
+        let is_playing = self.state.can_pause()
             && self
                 .state
                 .track
@@ -2675,7 +2875,11 @@ impl Desk {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
-                    s.dialog = Some(Dialog::Track(right_click_track.clone(), 0, event.position));
+                    s.dialog = Some(Dialog::Track(
+                        right_click_track.clone(),
+                        Some((Page::Search, 0)),
+                        event.position,
+                    ));
                     cx.notify();
                 }),
             )
@@ -2743,26 +2947,29 @@ impl Desk {
                         rgb(palette().panel).into(),
                     )),
             )
-            .child(icon_btn(
-                "search-best-more",
-                Icon::Dots,
-                16.,
-                palette().muted,
-                cx.listener(move |s, _, window, cx| {
-                    if s.page == Page::Search
-                        && s.found
-                            .first()
-                            .is_some_and(|track| track.id == menu_track.id)
-                    {
-                        s.dialog = Some(Dialog::Track(
-                            menu_track.clone(),
-                            0,
-                            window.mouse_position(),
-                        ));
-                        cx.notify();
-                    }
-                }),
-            ));
+            .child(
+                keyboard_control(icon_btn(
+                    "search-best-more",
+                    Icon::Dots,
+                    16.,
+                    palette().muted,
+                    cx.listener(move |s, event: &ClickEvent, _, cx| {
+                        if s.page == Page::Search
+                            && s.found
+                                .first()
+                                .is_some_and(|track| track.id == menu_track.id)
+                        {
+                            s.dialog = Some(Dialog::Track(
+                                menu_track.clone(),
+                                Some((Page::Search, 0)),
+                                event.position(),
+                            ));
+                            cx.notify();
+                        }
+                    }),
+                ))
+                .tooltip(control_tooltip("More options")),
+            );
 
         let mut results = div()
             .flex()
@@ -2871,97 +3078,75 @@ impl Desk {
                 })
                 .into_any_element();
         }
-        let history: Vec<SearchHistoryEntry> = self
-            .library
-            .data
-            .search_history
-            .iter()
-            .take(if dropdown { 7 } else { 12 })
-            .cloned()
-            .collect();
-        let has_history = !history.is_empty();
-        let entries: Vec<SearchHistoryEntry> = if has_history {
-            history
-        } else {
-            [
-                "Daft Punk Get Lucky",
-                "Kavinsky Nightcall",
-                "Tame Impala Currents",
-                "Nujabes Feather",
-            ]
-            .into_iter()
-            .map(|q| SearchHistoryEntry {
-                query: q.into(),
-                track: None,
-                artist: None,
-            })
-            .collect()
-        };
-
+        let has_history = !self.library.data.search_history.is_empty();
         let mut list = div()
+            .id(if dropdown {
+                "search-suggestions"
+            } else {
+                "search-history"
+            })
             .flex()
             .flex_col()
-            .gap(px(if dropdown { 2. } else { 4. }));
+            .gap(px(if dropdown { 2. } else { 4. }))
+            .when(dropdown, |el| {
+                el.track_scroll(&self.search_scroll)
+                    .max_h((window.viewport_size().height - px(180.)).clamp(px(120.), px(360.)))
+                    .overflow_y_scroll()
+            });
+        let limit = if dropdown { SEARCH_HISTORY_LIMIT } else { 12 };
+        let entries: Vec<_> = (0..limit)
+            .map_while(|index| self.search_suggestion(index))
+            .collect();
         for (i, entry) in entries.into_iter().enumerate() {
-            let row_group: SharedString = format!(
-                "{}-hist-{i}",
-                if dropdown { "dd" } else { "pg" }
-            )
-            .into();
-            let (leading, primary, secondary, dur_label, click_entry) =
-                if let Some(track) = &entry.track {
-                    let cover = self.covers.get(track, window, cx);
-                    let dur = (track.duration > 0).then(|| timestamp(track.duration as f64));
-                    let sub = if track.artist.is_empty() {
-                        "Song".to_owned()
-                    } else {
-                        format!("Song · {}", track.artist)
-                    };
-                    (
-                        cover_tile(cover, if dropdown { 34. } else { 38. }, 6.).into_any_element(),
-                        track.title.clone(),
-                        Some(sub),
-                        dur,
-                        entry.clone(),
-                    )
-                } else if let Some(artist) = &entry.artist {
-                    let cover = self.covers.get_url(&artist.thumbnail, window, cx);
-                    (
-                        cover_tile(cover, if dropdown { 34. } else { 38. }, 19.).into_any_element(),
-                        artist.name.clone(),
-                        Some("Artist".to_owned()),
-                        None,
-                        entry.clone(),
-                    )
+            let row_group: SharedString =
+                format!("{}-hist-{i}", if dropdown { "dd" } else { "pg" }).into();
+            let (leading, primary, secondary, dur_label) = if let Some(track) = &entry.track {
+                let cover = self.covers.get(track, window, cx);
+                let dur = (track.duration > 0).then(|| timestamp(track.duration as f64));
+                let sub = if track.artist.is_empty() {
+                    "Song".to_owned()
                 } else {
-                    (
-                        div()
-                            .size(even_px(if dropdown { 30. } else { 34. }))
-                            .rounded(px(8.))
-                            .bg(rgb(if has_history { palette().active } else { palette().hover }))
-                            .border_1()
-                            .border_color(rgba(0xffffff0e))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(draw_icon(
-                                if has_history {
-                                    Icon::Clock
-                                } else {
-                                    Icon::Note
-                                },
-                                13.,
-                                rgb(if has_history { palette().muted } else { palette().dim }).into(),
-                            ))
-                            .into_any_element(),
-                        entry.query.clone(),
-                        has_history.then(|| "Search".to_owned()),
-                        None,
-                        entry.clone(),
-                    )
+                    format!("Song · {}", track.artist)
                 };
+                (
+                    cover_tile(cover, if dropdown { 34. } else { 38. }, 6.).into_any_element(),
+                    track.title.clone(),
+                    Some(sub),
+                    dur,
+                )
+            } else if let Some(artist) = &entry.artist {
+                let cover = self.covers.get_url(&artist.thumbnail, window, cx);
+                (
+                    cover_tile(cover, if dropdown { 34. } else { 38. }, 19.).into_any_element(),
+                    artist.name.clone(),
+                    Some("Artist".to_owned()),
+                    None,
+                )
+            } else {
+                (
+                    div()
+                        .size(even_px(if dropdown { 30. } else { 34. }))
+                        .rounded(px(8.))
+                        .bg(rgb(if has_history { palette().active } else { palette().hover }))
+                        .border_1()
+                        .border_color(rgba(0xffffff0e))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(draw_icon(
+                            if has_history { Icon::Clock } else { Icon::Note },
+                            13.,
+                            rgb(palette().muted).into(),
+                        ))
+                        .into_any_element(),
+                    entry.query.clone(),
+                    has_history.then(|| "Search".to_owned()),
+                    None,
+                )
+            };
             let is_rich = entry.track.is_some() || entry.artist.is_some();
+            let selected = dropdown && self.search_selection == Some(i);
             let row_h = if is_rich {
                 if dropdown { 50. } else { 54. }
             } else if dropdown {
@@ -2979,40 +3164,28 @@ impl Desk {
                         },
                         i,
                     ))
+                    .when(!dropdown, keyboard_control)
                     .group(row_group.clone())
                     .h(px(row_h))
+                    .flex_shrink_0()
                     .px(px(10.))
                     .rounded(px(9.))
                     .border_1()
                     .border_color(rgba(0x00000000))
+                    .when(selected, |el| {
+                        el.bg(rgb(palette().active))
+                            .border_color(rgba(accent_rgba(0x38)))
+                    })
                     .flex()
                     .items_center()
                     .gap(px(10.))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(palette().hover)).border_color(rgba(accent_rgba(0x18))))
-                    .on_click(cx.listener(move |s, _, window, cx| {
-                        let clicked = click_entry.clone();
-                        s.record_search_entry(clicked.clone());
-                        if let Some(track) = clicked.track {
-                            s.close_search();
-                            s.play(track);
-                        } else if let Some(artist) = clicked.artist {
-                            s.close_search();
-                            s.open_artist(
-                                artist.name,
-                                (!artist.browse_id.is_empty()).then_some(artist.browse_id),
-                                (!artist.thumbnail.is_empty()).then_some(artist.thumbnail),
-                                cx,
-                            );
-                        } else {
-                            s.search_input.set(clicked.query, false);
-                            if dropdown {
-                                s.open_search(window);
-                                s.update_search(true, cx);
-                            } else {
-                                s.submit(cx);
-                            }
-                        }
+                    .hover(|s| {
+                        s.bg(rgb(palette().hover))
+                            .border_color(rgba(accent_rgba(0x18)))
+                    })
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.open_search_suggestion(i, dropdown, cx);
                         cx.notify();
                     }))
                     .child(leading)
@@ -3155,7 +3328,7 @@ impl Desk {
                             .text_size(px(20.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette().text))
-                            .child("Find a song, artist, or album"),
+                            .child("Find a song or artist"),
                     )
                     .child(
                         div()
@@ -3389,11 +3562,8 @@ impl Desk {
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
-                                s.dialog = Some(Dialog::Track(
-                                    menu_track.clone(),
-                                    usize::MAX,
-                                    event.position,
-                                ));
+                                s.dialog =
+                                    Some(Dialog::Track(menu_track.clone(), None, event.position));
                                 cx.notify();
                             }),
                         )
@@ -3426,7 +3596,7 @@ impl Desk {
                                 cx.listener(move |s, event: &ClickEvent, _, cx| {
                                     s.dialog = Some(Dialog::Track(
                                         click_menu_track.clone(),
-                                        usize::MAX,
+                                        None,
                                         event.position(),
                                     ));
                                     cx.notify();
@@ -3470,13 +3640,19 @@ impl Desk {
                 div()
                     .px_6()
                     .py_8()
-                    .text_sm()
-                    .text_color(rgb(palette().muted))
-                    .child(if playing_amount.is_some() {
-                        "Nothing up next. Add songs from any song’s menu."
-                    } else {
-                        "Nothing queued yet. Play a playlist or add songs from Search."
-                    }),
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(div().text_sm().text_color(rgb(palette().muted)).child(
+                        if playing_amount.is_some() {
+                            "Nothing up next. Add songs from any song’s menu."
+                        } else {
+                            "Nothing queued yet. Play a playlist or add songs from Search."
+                        },
+                    ))
+                    .child(self.find_music_button(cx)),
                 reduced,
             ));
         }
@@ -3621,6 +3797,7 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         profile_scope!("render_main");
+        let compact = compact || window.viewport_size().width - px(side_width) < px(800.);
         if let Some(motion) = &mut self.main_wheel {
             if !self.library.data.lyrics.reduce_motion && motion.advance(&self.scroll) {
                 window.request_animation_frame();
@@ -3699,8 +3876,15 @@ impl Desk {
                             .border_1()
                             .border_color(rgb(palette().border))
                             .bg(rgb(palette().elevated))
-                            .text_color(rgb(palette().muted))
-                            .child(empty_msg),
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(div().text_color(rgb(palette().muted)).child(empty_msg))
+                            .when(matches!(page, Page::Liked | Page::Playlist(_)), |el| {
+                                el.child(self.find_music_button(cx))
+                            }),
                     ));
                 } else if count > 0 {
                     let table = div()
@@ -3860,6 +4044,21 @@ impl Desk {
             .text_color(rgb(palette().heading))
             .child(title.into())
     }
+
+    fn find_music_button(&self, cx: &Context<Self>) -> Stateful<Div> {
+        keyboard_control(pill_btn(
+            "find-music",
+            "Find music",
+            false,
+            cx.listener(|s, _, window, cx| {
+                s.open_search(window);
+                s.search_input.select_all();
+                cx.notify();
+            }),
+        ))
+        .flex_shrink_0()
+    }
+
     fn device_seek_width(&self, window: &Window) -> f32 {
         self.seek_bar.get().map_or(640., |bounds| f32::from(bounds.size.width))
             * window.scale_factor()
@@ -3916,7 +4115,9 @@ impl Desk {
             .border_color(rgba(0xffffff18))
             .shadow_md()
             .when(self.state.track.is_some(), |el| {
-                el.cursor_pointer()
+                keyboard_control(el)
+                    .border_color(rgba(0xffffff18))
+                    .cursor_pointer()
                     .hover(|s| s.opacity(0.88).border_color(rgba(accent_rgba(0x55))))
                     .tooltip(|_, cx| {
                         cx.new(|_| settings::SidebarTooltip("Lyrics theater".into()))
@@ -3939,11 +4140,7 @@ impl Desk {
                     MouseButton::Right,
                     cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
                         s.close_search();
-                        s.dialog = Some(Dialog::Track(
-                            menu_track.clone(),
-                            usize::MAX,
-                            event.position,
-                        ));
+                        s.dialog = Some(Dialog::Track(menu_track.clone(), None, event.position));
                         cx.notify();
                     }),
                 )
@@ -3985,6 +4182,25 @@ impl Desk {
                             .child(subtitle),
                     ),
             )
+            .when_some(track.clone().filter(|_| compact), |el, track| {
+                el.child(
+                    bar_icon_btn(
+                        "bar-track-more",
+                        Icon::Dots,
+                        16.,
+                        30.,
+                        palette().muted,
+                        false,
+                        cx.listener(move |s, event: &ClickEvent, _, cx| {
+                            s.close_search();
+                            s.dialog = Some(Dialog::Track(track.clone(), None, event.position()));
+                            cx.notify();
+                        }),
+                    )
+                    .flex_shrink_0()
+                    .tooltip(control_tooltip("More options")),
+                )
+            })
             .when_some(track.clone().filter(|_| !compact), |el, t| {
                 let t_add = t.clone();
                 el.child(
@@ -4105,8 +4321,10 @@ impl Desk {
             self.raf_requested = true;
         }
 
-        let play_label = if self.state.playing {
+        let play_label = if self.state.can_pause() {
             "Pause (Space)"
+        } else if self.state.track.is_none() && self.size_of(Page::Queue) > 0 {
+            "Play queue (Space)"
         } else {
             "Play (Space)"
         };
@@ -4152,8 +4370,7 @@ impl Desk {
                 }),
             )
             .child(
-                div()
-                    .id("ctl-play")
+                keyboard_control(div().id("ctl-play"))
                     .size(even_px(36.))
                     .mx(px(2.))
                     .rounded_full()
@@ -4169,14 +4386,15 @@ impl Desk {
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(palette().accent_hover)))
                     .active(|s| s.bg(rgb(palette().accent)).shadow_sm())
+                    .focus_visible(|s| s.border_color(rgb(palette().on_accent)))
                     .tooltip(move |_, cx| {
                         cx.new(|_| settings::SidebarTooltip(play_label.into()))
                             .into()
                     })
                     .child(playback_glyph(
-                        self.state.playing,
+                        self.state.can_pause(),
                         18.,
-                        rgb(palette().shell).into(),
+                        rgb(palette().on_accent).into(),
                     ))
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.toggle();
@@ -4252,6 +4470,9 @@ impl Desk {
         let seeking = matches!(self.drag, Some(Drag::Seek));
         let seek_hover = self.seek_hover_motion.clone();
         let seek_enabled = self.state.track.is_some() && duration > 0.;
+        let seek_focused = seek_enabled
+            && window.keyboard_focus_visible()
+            && self.seek_focus.is_focused(window);
         let preview_ratio = seek_enabled
             .then(|| {
                 self.drag_seek
@@ -4275,11 +4496,27 @@ impl Desk {
                     .id("seek-hit")
                     .relative()
                     .w_full()
-                    .h(px(16.))
+                    .h(px(20.))
                     .flex()
                     .items_center()
                     .when(seek_enabled, |el| {
-                        el.cursor_pointer()
+                        el.track_focus(&self.seek_focus)
+                            .cursor_pointer()
+                            .on_key_down(cx.listener(
+                                |s, event: &gpui::KeyDownEvent, window, cx| {
+                                    if let Some(target) = slider_key(
+                                        &event.keystroke,
+                                        s.elapsed(),
+                                        s.state.duration,
+                                        5.,
+                                    ) {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                        s.seek_to(target);
+                                        cx.notify();
+                                    }
+                                },
+                            ))
                             .on_mouse_move(cx.listener(|s, e: &gpui::MouseMoveEvent, _, cx| {
                                 if s.drag.is_none()
                                     && let Some(bounds) = s.seek_bar.get()
@@ -4322,7 +4559,7 @@ impl Desk {
                             move |bounds, _, window, _| {
                                 let hovered = seek_enabled
                                     && (seeking || bounds.contains(&window.mouse_position()));
-                                let target = f32::from(hovered);
+                                let target = f32::from(hovered || seek_focused);
                                 let hover = seek_hover.borrow_mut().update(
                                     target,
                                     0.12,
@@ -4364,6 +4601,25 @@ impl Desk {
                                         gpui::transparent_black(),
                                         gpui::BorderStyle::default(),
                                     ));
+                                }
+                                if let Some(ratio) = preview_ratio.filter(|_| !seeking) {
+                                    let offset = bounds.size.width * ratio as f32;
+                                    if (offset - fill_w).abs() > px(5.) {
+                                        window.paint_quad(gpui::quad(
+                                            Bounds::new(
+                                                point(
+                                                    bounds.origin.x + offset - gpui::px(0.5),
+                                                    track_y - px(2.),
+                                                ),
+                                                gpui::size(gpui::px(1.), bar_h + px(4.)),
+                                            ),
+                                            gpui::Corners::all(gpui::px(0.5)),
+                                            Hsla::from(rgb(palette().text)).opacity(0.66),
+                                            gpui::Edges::all(gpui::px(0.)),
+                                            gpui::transparent_black(),
+                                            gpui::BorderStyle::default(),
+                                        ));
+                                    }
                                 }
                                 if hover > 0. {
                                     let thumb_sz = px(8. + 3. * hover);
@@ -4420,7 +4676,8 @@ impl Desk {
                 .line_height(text_px(16.))
                 .text_color(rgb(palette().dim))
         };
-        let end_time = if self.show_remaining && duration > 0. {
+        let show_remaining = self.library.data.playback.show_remaining;
+        let end_time = if show_remaining && duration > 0. {
             format!("-{}", timestamp((duration - shown_pos).max(0.)))
         } else {
             timestamp(duration)
@@ -4446,36 +4703,35 @@ impl Desk {
                         time_label()
                             .id("bar-duration-toggle")
                             .when(duration > 0., |el| {
-                                let remaining = self.show_remaining;
-                                el.cursor_pointer()
+                                keyboard_control(el)
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
                                     .hover(|s| s.text_color(rgb(palette().text)))
-                                    .tooltip(move |_, cx| {
-                                        cx.new(|_| {
-                                            settings::SidebarTooltip(
-                                                if remaining {
-                                                    "Show total time"
-                                                } else {
-                                                    "Show remaining time"
-                                                }
-                                                .into(),
-                                            )
-                                        })
-                                        .into()
-                                    })
+                                    .tooltip(control_tooltip(if show_remaining {
+                                        "Show total time"
+                                    } else {
+                                        "Show remaining time"
+                                    }))
                                     .on_click(cx.listener(|s, _, _, cx| {
-                                        s.show_remaining = !s.show_remaining;
+                                        s.edit(|library| {
+                                            library.playback.show_remaining =
+                                                !library.playback.show_remaining;
+                                            Ok(())
+                                        });
                                         cx.notify();
                                     }))
                             })
                             .child(motion::reveal(
-                                ("duration-mode", usize::from(self.show_remaining)),
+                                ("duration-mode", usize::from(show_remaining)),
                                 div().child(end_time),
                                 self.library.data.lyrics.reduce_motion,
                             )),
                     ),
             );
 
-        let dragging_vol = matches!(self.drag, Some(Drag::Volume));
+        let dragging_vol = matches!(self.drag, Some(Drag::Volume { .. }));
+        let volume_focused =
+            window.keyboard_focus_visible() && self.volume_focus.is_focused(window);
         let vol_entity = cx.entity();
         let volume = self.volume.clamp(0., 1.) as f32;
         let vol_ratio = self
@@ -4502,17 +4758,40 @@ impl Desk {
             .child(
                 div()
                     .id("vol-hit")
+                    .track_focus(&self.volume_focus)
                     .group("vol")
                     .w_full()
-                    .h(px(16.))
+                    .h(px(20.))
                     .flex()
                     .items_center()
                     .cursor_pointer()
+                    .when(compact, |el| {
+                        el.tooltip(move |_, cx| {
+                            cx.new(|_| {
+                                settings::SidebarTooltip(format!("Volume · {:.0}%", volume * 100.))
+                            })
+                            .into()
+                        })
+                    })
+                    .on_key_down(cx.listener(|s, event: &gpui::KeyDownEvent, window, cx| {
+                        if let Some(volume) = slider_key(&event.keystroke, s.volume, 1., 0.05) {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            if volume != s.volume {
+                                s.change_volume(volume);
+                                s.save_playback_preferences();
+                                cx.notify();
+                            }
+                        }
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|s, e: &gpui::MouseDownEvent, _, cx| {
                             if let Some(b) = s.vol_bar.get() {
-                                s.drag = Some(Drag::Volume);
+                                s.drag = Some(Drag::Volume {
+                                    initial: s.volume,
+                                    audible: s.audible_volume,
+                                });
                                 s.change_volume(ratio_for_x(b, e.position.x));
                                 cx.notify();
                             }
@@ -4546,7 +4825,7 @@ impl Desk {
                                             .border_1()
                                             .border_color(rgba(0x00000030))
                                             .shadow_sm()
-                                            .opacity(f32::from(dragging_vol))
+                                            .opacity(f32::from(dragging_vol || volume_focused))
                                             .group_hover("vol", |s| s.opacity(1.)),
                                     ),
                             ),
@@ -4805,7 +5084,7 @@ impl Desk {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|s, _, window, _| {
-                        s.focus.focus(window);
+                        s.dialog_keys.scope.focus(window);
                     }),
                 )
                 .child(input_display(&self.playlist_input, true, placeholder))
@@ -5104,6 +5383,7 @@ impl Desk {
             PlaylistEditor::Import(PlaylistImport::Loading { .. } | PlaylistImport::Review(_))
         );
         let card = home::surface()
+            .when(interactive, |el| el.track_focus(&self.dialog_keys.scope))
             .id("playlist-popover")
             .w(px(490.))
             .max_w(window.viewport_size().width - px(24.))
@@ -5174,7 +5454,28 @@ impl Desk {
         )
     }
 
-    fn update_dialog_motion(&mut self, window: &Window) {
+    fn sync_dialog_focus(&mut self, window: &mut Window, cx: &App) {
+        let keys = &mut self.dialog_keys;
+        if self.dialog.as_ref().is_some_and(|dialog| {
+            !matches!(dialog, Dialog::Notifications | Dialog::ProfileBannerCrop(_))
+        }) {
+            if keys.origin.is_none() {
+                keys.origin = Some((self.page, window.focused(cx)));
+                keys.scope.focus(window);
+            }
+        } else if let Some((page, origin)) = keys.origin.take() {
+            keys.items.clear();
+            keys.scroll = ScrollHandle::new();
+            if !self.editing_search && keys.scope.contains_focused(window, cx) {
+                origin
+                    .filter(|_| self.page == page && self.dialog.is_none())
+                    .unwrap_or_else(|| self.focus.clone())
+                    .focus(window);
+            }
+        }
+    }
+
+    fn update_dialog_motion(&mut self, window: &mut Window) {
         let reduced = self.library.data.lyrics.reduce_motion;
         if let Some(dialog) = self.dialog.as_ref() {
             let mut presentation = dialog.clone();
@@ -5197,6 +5498,16 @@ impl Desk {
                 || dialog_anchor(&motion.dialog) != dialog_anchor(dialog)
             {
                 motion.reveal = Reveal::default();
+                if self
+                    .dialog_keys
+                    .items
+                    .iter()
+                    .any(|item| item.focus.is_focused(window))
+                {
+                    self.dialog_keys.scope.focus(window);
+                }
+                self.dialog_keys.items.clear();
+                self.dialog_keys.scroll = ScrollHandle::new();
             }
             motion.dialog = presentation;
             motion.page = self.page;
@@ -5231,34 +5542,72 @@ impl Desk {
             Dialog::Track(t, _, _) => self.covers.get(t, window, cx),
             _ => None,
         };
+        let items = RefCell::new(Vec::new());
+        let previous_focus: HashMap<_, _> = std::mem::take(&mut self.dialog_keys.items)
+            .into_iter()
+            .map(|item| (item.id, item.focus))
+            .collect();
+        let scope = self.dialog_keys.scope.clone();
+        let scroll = self.dialog_keys.scroll.clone();
+        let track_scroll = matches!(dialog, Dialog::Track(..) | Dialog::Sidebar(..));
+        let register = |id: ElementId, button: Stateful<Div>, scroll_index| {
+            if !interactive {
+                return button;
+            }
+            let focus = previous_focus
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| cx.focus_handle());
+            items.borrow_mut().push(DialogKey {
+                id,
+                focus: focus.clone(),
+                scroll_index,
+            });
+            button
+                .track_focus(&focus)
+                .border_1()
+                .border_color(rgba(0x00000000))
+                .focus_visible(|style| {
+                    style
+                        .border_color(rgb(palette().accent))
+                        .bg(rgb(palette().hover))
+                })
+        };
         let menu_item =
             |id: &'static str,
              label: String,
              kind: Icon,
              accent: u32,
              on_click: Box<dyn Fn(&mut Self, &mut Context<Self>)>| {
-                div()
-                    .id(id)
-                    .px_3()
-                    .py_2p5()
-                    .rounded_md()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgba(0xffffff14)))
-                    .child(draw_icon(kind, 16., rgb(accent).into()))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(accent))
-                            .truncate()
-                            .child(label),
-                    )
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        on_click(s, cx);
-                        cx.notify();
-                    }))
+                // Track and sidebar menus have a single header before their actions.
+                let scroll_index = track_scroll.then(|| items.borrow().len() + 1);
+                register(
+                    id.into(),
+                    div()
+                        .id(id)
+                        .px_3()
+                        .py_2p5()
+                        .flex_shrink_0()
+                        .rounded_md()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xffffff14)))
+                        .child(draw_icon(kind, 16., rgb(accent).into()))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(accent))
+                                .truncate()
+                                .child(label),
+                        )
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            on_click(s, cx);
+                            cx.notify();
+                        })),
+                    scroll_index,
+                )
             };
 
         let banner_menu = matches!(&dialog, Dialog::ProfileBanner(_));
@@ -5388,14 +5737,16 @@ impl Desk {
                     .into_any_element()
             }
             Dialog::ProfileBannerCrop(crop) => self.render_banner_crop(crop, window, cx),
-            Dialog::Track(t, i, position) => {
+            Dialog::Track(t, source, position) => {
                 let cover = dialog_cover;
                 let liked = self.is_liked(&t.id);
-                let removable = matches!(self.page, Page::Playlist(_) | Page::Queue)
-                    && self
-                        .track_at(self.page, i)
-                        .is_some_and(|track| track.id == t.id);
-                let queued = self.page == Page::Queue && removable;
+                let source = source.filter(|&(page, index)| {
+                    self.track_at(page, index)
+                        .is_some_and(|track| track.id == t.id)
+                });
+                let queued = source.is_some_and(|(page, _)| page == Page::Queue);
+                let current = !queued && self.is_current_track(&t.id);
+                let playing = current && self.state.can_pause();
                 let release = self.album_for_track(&t);
                 let album_artist = t.artist.clone();
                 let song_link = format!("https://music.youtube.com/watch?v={}", t.id);
@@ -5409,7 +5760,8 @@ impl Desk {
                     .id("track-menu")
                     .occlude()
                     .w(px(290.))
-                    .max_h(window.viewport_size().height - px(12.))
+                    .max_h(window.viewport_size().height - px(20.))
+                    .track_scroll(&scroll)
                     .overflow_y_scroll()
                     .bg(rgb(palette().modal))
                     .rounded(px(6.))
@@ -5451,14 +5803,22 @@ impl Desk {
                     )
                     .child(menu_item(
                         "dlg-play",
-                        "Play now".into(),
-                        Icon::Play,
+                        match (current, playing) {
+                            (true, true) => "Pause",
+                            (true, false) => "Resume",
+                            _ => "Play now",
+                        }
+                        .into(),
+                        if playing { Icon::Pause } else { Icon::Play },
                         palette().text,
                         Box::new(move |s, _| {
-                            if queued {
-                                s.play_track_row(Page::Queue, i, &t1.id);
-                            } else {
-                                s.play(t1.clone());
+                            match source {
+                                Some((Page::Search, _)) if s.page == Page::Search => {
+                                    s.play_search_track(&t1.id);
+                                }
+                                Some((page, index)) => s.play_track_row(page, index, &t1.id),
+                                None if s.is_current_track(&t1.id) => s.toggle(),
+                                None => s.play(t1.clone()),
                             }
                             s.dialog = None;
                         }),
@@ -5469,7 +5829,7 @@ impl Desk {
                         Icon::Queue,
                         palette().text,
                         Box::new(move |s, cx| {
-                            if queued {
+                            if let Some((Page::Queue, i)) = source {
                                 let queue_len = s.queue.len();
                                 if !s
                                     .track_at(Page::Queue, i)
@@ -5488,22 +5848,24 @@ impl Desk {
                             s.dialog = None;
                         }),
                     ))
-                    .child(menu_item(
-                        "dlg-queue",
-                        "Add to queue".into(),
-                        Icon::Plus,
-                        palette().text,
-                        Box::new(move |s, cx| {
-                            s.enqueue(t3.clone(), false, cx);
-                            s.dialog = None;
-                        }),
-                    ))
+                    .when(!queued, |el| {
+                        el.child(menu_item(
+                            "dlg-queue",
+                            "Add to queue".into(),
+                            Icon::Plus,
+                            palette().text,
+                            Box::new(move |s, cx| {
+                                s.enqueue(t3.clone(), false, cx);
+                                s.dialog = None;
+                            }),
+                        ))
+                    })
                     .child(menu_item(
                         "dlg-like",
                         if liked {
                             "Remove from Liked Songs".into()
                         } else {
-                            "Save to your Liked Songs".into()
+                            "Save to Liked Songs".into()
                         },
                         Icon::Heart(liked),
                         if liked { palette().accent } else { palette().text },
@@ -5566,26 +5928,16 @@ impl Desk {
                             palette().text,
                             Box::new(move |s, cx| {
                                 if downloaded {
-                                    s.remove_download(&download_track);
+                                    s.remove_download(&download_track, cx);
                                 } else {
                                     s.download(download_track.clone(), cx);
                                 }
                             }),
                         ))
-                    })
-                    .when(downloading, |list| {
-                        list.child(
-                            div()
-                                .px_3()
-                                .py_2()
-                                .text_sm()
-                                .text_color(rgb(palette().muted))
-                                .child("Download in progress"),
-                        )
                     });
-                if removable {
+                if let Some((page @ (Page::Playlist(_) | Page::Queue), index)) = source {
                     let track_id = t.id.clone();
-                    let label = if matches!(self.page, Page::Queue) {
+                    let label = if queued {
                         "Remove from queue"
                     } else {
                         "Remove from this playlist"
@@ -5595,33 +5947,54 @@ impl Desk {
                         label.into(),
                         Icon::Trash,
                         0xff7a7a,
-                        Box::new(move |s, _| {
-                            if s.track_at(s.page, i)
-                                .is_some_and(|track| track.id == track_id)
+                        Box::new(move |s, cx| {
+                            if s.page == page
+                                && s.track_at(page, index)
+                                    .is_some_and(|track| track.id == track_id)
+                                && s.remove_row(index)
                             {
-                                s.remove_row(i);
+                                s.show_action_notice(
+                                    if queued {
+                                        "Removed from queue"
+                                    } else {
+                                        "Removed from playlist"
+                                    },
+                                    cx,
+                                );
                             }
                             s.dialog = None;
                         }),
                     ));
                 }
-                list.into_any_element()
+                list.when(downloading, |el| {
+                    el.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .text_sm()
+                            .text_color(rgb(palette().muted))
+                            .child("Download in progress"),
+                    )
+                })
+                .into_any_element()
             }
             Dialog::Sidebar(item, _) => {
                 let page = item.page();
                 let title = self.page_title(page);
                 let hidden = self.library.data.sidebar.hidden_items.contains(&item);
-                let playable = matches!(
-                    item,
-                    crate::library::SidebarItem::Playlist(_)
-                        | crate::library::SidebarItem::Liked
-                        | crate::library::SidebarItem::NightDrive
-                );
+                let playable = self.size_of(page) > 0
+                    && matches!(
+                        item,
+                        crate::library::SidebarItem::Playlist(_)
+                            | crate::library::SidebarItem::Liked
+                            | crate::library::SidebarItem::NightDrive
+                    );
                 let mut list = div()
                     .id("sidebar-menu")
                     .occlude()
                     .w(px(230.))
                     .max_h((window.viewport_size().height - px(16.)).max(px(140.)))
+                    .track_scroll(&scroll)
                     .overflow_y_scroll()
                     .bg(rgb(palette().modal))
                     .rounded(px(6.))
@@ -5791,19 +6164,22 @@ impl Desk {
                     .collect();
                 let mut rows = div()
                     .id("addto-rows")
+                    .track_scroll(&scroll)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .gap_1();
-                for (id, name, present) in playlists {
+                for (index, (id, name, present)) in playlists.into_iter().enumerate() {
                     let t_add = t.clone();
-                    rows = rows.child(
+                    rows = rows.child(register(
+                        ("addto-pl", id).into(),
                         div()
                             .id(("addto-pl", id))
                             .px_3()
                             .py_2()
+                            .flex_shrink_0()
                             .rounded_md()
                             .flex()
                             .items_center()
@@ -5818,7 +6194,8 @@ impl Desk {
                             .when(present, |el| {
                                 el.child(draw_icon(Icon::Check, 15., rgb(palette().accent).into()))
                             }),
-                    );
+                        Some(index),
+                    ));
                 }
                 menu = menu.child(rows);
                 menu.into_any_element()
@@ -5882,7 +6259,7 @@ impl Desk {
                             .text_size(text_px(20.))
                             .line_height(px(26.))
                             .font_weight(FontWeight::BOLD)
-                            .child("Delete from Your Library?"),
+                            .child("Delete playlist?"),
                     )
                     .child(
                         div()
@@ -5897,16 +6274,23 @@ impl Desk {
                             .items_center()
                             .justify_end()
                             .gap_2()
-                            .child(action(pill_btn(
-                                "del-cancel",
-                                "Cancel",
-                                false,
-                                cx.listener(|s, _, _, cx| {
-                                    s.dialog = None;
-                                    cx.notify();
-                                }),
-                            )))
-                            .child(confirm),
+                            .child(register(
+                                "del-cancel".into(),
+                                action(pill_btn(
+                                    "del-cancel",
+                                    "Cancel",
+                                    false,
+                                    cx.listener(|s, _, _, cx| {
+                                        s.dialog = None;
+                                        cx.notify();
+                                    }),
+                                )),
+                                None,
+                            ))
+                            .child(
+                                register("del-confirm".into(), confirm, None)
+                                    .border_color(rgb(0xbe595e)),
+                            ),
                     )
                     .into_any_element()
             }
@@ -5923,6 +6307,16 @@ impl Desk {
             Dialog::Notifications => return None,
         };
 
+        self.dialog_keys.items = items.into_inner();
+        if previous_focus.values().any(|focus| focus.is_focused(window))
+            && !self
+                .dialog_keys
+                .items
+                .iter()
+                .any(|item| item.focus.is_focused(window))
+        {
+            scope.focus(window);
+        }
         let card = motion::panel_fade(card, amount);
         if let Some(position) = menu_position {
             return Some(
@@ -5932,6 +6326,7 @@ impl Desk {
                         .absolute()
                         .inset_0()
                         .occlude()
+                        .when(interactive, |el| el.track_focus(&scope))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|s, _, _, cx| {
@@ -5954,6 +6349,7 @@ impl Desk {
                                     gpui::Corner::TopLeft
                                 })
                                 .position(position)
+                                .snap_to_window_with_margin(gpui::Edges::all(px(8.)))
                                 .child(card),
                         ),
                     interactive,
@@ -5968,6 +6364,10 @@ impl Desk {
                 .absolute()
                 .inset_0()
                 .occlude()
+                .when(
+                    interactive && !matches!(self.dialog, Some(Dialog::ProfileBannerCrop(_))),
+                    |el| el.track_focus(&scope),
+                )
                 .bg(gpui::Rgba {
                     a: amount * (184. / 255.),
                     ..Default::default()
@@ -6030,6 +6430,7 @@ impl Render for Desk {
         window.set_interactive_style_animations(!self.library.data.lyrics.reduce_motion);
         self.update_profile_media(window, cx);
         self.update_sidebar_motion(window);
+        self.sync_dialog_focus(window, cx);
         self.update_dialog_motion(window);
         let show_lyrics = self.page == Page::Lyrics || self.library.data.lyrics.mini;
         if show_lyrics {
@@ -6176,7 +6577,7 @@ impl Render for Desk {
                                 cx.notify();
                             }
                         }
-                        Some(Drag::Volume) => {
+                        Some(Drag::Volume { .. }) => {
                             if !e.dragging() {
                                 s.drag = None;
                                 s.save_playback_preferences();
@@ -6210,52 +6611,16 @@ impl Render for Desk {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(
-                    |s, e: &gpui::MouseUpEvent, window, cx| {
-                        if s.finish_queue_drag(e.position) {
-                            cx.notify();
-                            return;
-                        }
-                        match s.drag.take() {
-                            Some(Drag::Seek) => {
-                                let target = s
-                                    .seek_bar
-                                    .get()
-                                    .map(|b| ratio_for_x(b, e.position.x) * s.state.duration)
-                                    .or(s.drag_seek.take());
-                                s.drag_seek = None;
-                                if let Some(target) = target {
-                                    s.seek_to(target);
-                                }
-                                cx.notify();
-                            }
-                            Some(Drag::Volume) => {
-                                if let Some(b) = s.vol_bar.get() {
-                                    s.change_volume(ratio_for_x(b, e.position.x));
-                                }
-                                s.save_playback_preferences();
-                                cx.notify();
-                            }
-                            Some(Drag::Sidebar { start, width }) => {
-                                s.update_sidebar_drag(start, width, e.position.x, window);
-                                s.finish_sidebar_drag();
-                                cx.notify();
-                            }
-                            None => {}
-                        }
-                    },
-                ),
+                cx.listener(|s, e: &gpui::MouseUpEvent, window, cx| {
+                    if s.finish_drag(e.position, window) {
+                        cx.notify();
+                    }
+                }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|s, e: &gpui::MouseUpEvent, window, cx| {
-                    if s.finish_queue_drag(e.position) {
-                        cx.notify();
-                    }
-                    if let Some(Drag::Sidebar { start, width }) = s.drag {
-                        s.drag = None;
-                        s.update_sidebar_drag(start, width, e.position.x, window);
-                        s.finish_sidebar_drag();
+                    if s.finish_drag(e.position, window) {
                         cx.notify();
                     }
                 }),
