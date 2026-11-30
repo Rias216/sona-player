@@ -6,8 +6,9 @@ use crate::{
     timestamp,
 };
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, Div, ElementId, FontWeight, Hsla, IntoElement,
-    MouseButton, ObjectFit, Pixels, Render, RenderImage, SharedString, Stateful, Window,
+    AnyElement, AnyView, App, Bounds, ClickEvent, Context, Div, ElementId, Empty, Entity,
+    FontWeight, Hsla, IntoElement, MouseButton, ObjectFit, Pixels, Render, RenderImage,
+    SharedString, Stateful, WeakEntity, Window,
     WindowControlArea, anchored, canvas, deferred, div, img, linear_color_stop, linear_gradient,
     point, prelude::*, relative, rgb, rgba, svg,
 };
@@ -25,7 +26,7 @@ mod listener;
 mod settings;
 mod theme;
 pub(crate) use home::{HomeMotion, LibraryIndex};
-pub(crate) use listener::ListenerView;
+pub(crate) use listener::{BannerCrop, ListenerView};
 pub(crate) use color_picker::ThemePicker;
 use home::{labeled_tile, song_count};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -44,6 +45,68 @@ pub(crate) struct ProgressDisplay {
     fraction: f32,
     target: f32,
     updated: Instant,
+}
+
+pub(crate) struct DeskPanes {
+    main: Entity<DeskPane>,
+    titlebar: Entity<DeskPane>,
+    sidebar: Entity<DeskPane>,
+    transport: Entity<DeskPane>,
+}
+
+#[derive(Clone, Copy)]
+enum Pane {
+    Main,
+    Titlebar,
+    Sidebar,
+    Transport,
+}
+
+struct DeskPane {
+    owner: WeakEntity<Desk>,
+    pane: Pane,
+}
+
+impl DeskPanes {
+    pub(crate) fn new(cx: &mut Context<Desk>) -> Self {
+        let owner = cx.weak_entity();
+        let mut create = |pane| cx.new(|_| DeskPane { owner: owner.clone(), pane });
+        let panes = Self {
+            main: create(Pane::Main),
+            titlebar: create(Pane::Titlebar),
+            sidebar: create(Pane::Sidebar),
+            transport: create(Pane::Transport),
+        };
+        cx.observe_self(|desk, cx| {
+            for pane in [&desk.panes.main, &desk.panes.titlebar, &desk.panes.sidebar, &desk.panes.transport] {
+                App::notify(cx, pane.entity_id());
+            }
+        })
+        .detach();
+        panes
+    }
+
+    fn cached(pane: &Entity<DeskPane>, mut slot: Div) -> AnyElement {
+        AnyView::from(pane.clone())
+            .cached(slot.style().clone())
+            .into_any_element()
+    }
+}
+
+impl Render for DeskPane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.owner
+            .update(cx, |desk, cx| {
+                let compact = window.viewport_size().width < px(1040.);
+                match self.pane {
+                    Pane::Main => desk.render_main(compact, desk.sidebar_width(window), window, cx),
+                    Pane::Titlebar => desk.render_topbar(compact, window, cx),
+                    Pane::Sidebar => desk.render_sidebar(desk.sidebar_width(window), window, cx),
+                    Pane::Transport => desk.render_player_bar(compact, window, cx),
+                }
+            })
+            .unwrap_or_else(|_| Empty.into_any_element())
+    }
 }
 
 fn px(value: f32) -> Pixels {
@@ -913,7 +976,6 @@ impl Desk {
 
     fn render_topbar(
         &mut self,
-        _side_width: f32,
         compact: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1170,6 +1232,7 @@ impl Desk {
         let profile = self.profile_button(cx);
         div()
             .id("topbar")
+            .w_full()
             .h(px(60.))
             .pl(px(if compact { 12. } else { 18. }))
             .flex_shrink_0()
@@ -1542,7 +1605,6 @@ impl Desk {
             "—".into()
         };
 
-        let track = std::sync::Arc::new(track);
         let t_like = track.clone();
         let t_add = track.clone();
         let t_more = track.clone();
@@ -1584,7 +1646,7 @@ impl Desk {
                     {
                         return;
                     }
-                    let track = (*t_hover).clone();
+                    let track = t_hover.clone();
                     s.hover_warm = Some((
                         id.clone(),
                         cx.spawn(async move |weak, cx| {
@@ -1734,7 +1796,7 @@ impl Desk {
                 MouseButton::Right,
                 cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
                     s.close_search();
-                    s.dialog = Some(Dialog::Track((*t_rclick).clone(), i, event.position));
+                    s.dialog = Some(Dialog::Track(t_rclick.clone(), i, event.position));
                     cx.notify();
                 }),
             )
@@ -1751,7 +1813,7 @@ impl Desk {
                         16.,
                         if liked { palette().accent } else { palette().muted },
                         cx.listener(move |s, _, _, cx| {
-                            s.like((*t_like).clone());
+                            s.like(t_like.clone());
                             cx.notify();
                         }),
                     ))
@@ -1761,7 +1823,7 @@ impl Desk {
                         15.,
                         palette().muted,
                         cx.listener(move |s, _, _, cx| {
-                            s.dialog = Some(Dialog::AddTo((*t_add).clone()));
+                            s.dialog = Some(Dialog::AddTo(t_add.clone()));
                             cx.notify();
                         }),
                     ))
@@ -1780,7 +1842,7 @@ impl Desk {
                         palette().muted,
                         cx.listener(move |s, _, window, cx| {
                             s.dialog = Some(Dialog::Track(
-                                (*t_more).clone(),
+                                t_more.clone(),
                                 i,
                                 window.mouse_position(),
                             ));
@@ -2888,7 +2950,7 @@ impl Desk {
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(palette().accent))
                                         .truncate()
-                                        .child(current.title),
+                                        .child(current.title.clone()),
                                 )
                                 .child(div().text_xs().text_color(rgb(palette().muted)).child(
                                     current_artists,
@@ -2959,9 +3021,6 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         profile_scope!("render_main");
-        if self.page == Page::Lyrics {
-            return self.render_theater(window, cx);
-        }
         let mut content = div().flex().flex_col().pb_6().pt(px(30.));
         let content = match self.page {
             Page::Home => self.render_home(compact, side_width, window, cx),
@@ -3048,23 +3107,26 @@ impl Desk {
                 }
             } else {
                 self.page_transition = None;
+                if self.page == Page::Home {
+                    window.request_animation_frame();
+                }
             }
         }
 
         let scroll = div()
             .id("main-scroll")
             .track_scroll(&self.scroll)
-            .flex_1()
+            .size_full()
             .min_w_0()
             .min_h_0()
-            .bg(rgb(palette().panel))
+            .when(self.page != Page::Home, |el| el.bg(rgb(palette().panel)))
             .overflow_y_scroll()
             .child(wrapper.child(content));
         if self.page == Page::Profile {
             let preview = self.render_genre_preview(window, cx);
             div()
                 .relative()
-                .flex_1()
+                .size_full()
                 .min_w_0()
                 .min_h_0()
                 .flex()
@@ -3147,6 +3209,14 @@ impl Desk {
     fn device_seek_width(&self, window: &Window) -> f32 {
         self.seek_bar.get().map_or(640., |bounds| f32::from(bounds.size.width))
             * window.scale_factor()
+    }
+
+    fn request_playback_frame(&mut self, window: &Window) {
+        if !self.raf_requested {
+            let clock = self.playback_clock.entity_id();
+            window.on_next_frame(move |_, cx| cx.notify(clock));
+            self.raf_requested = true;
+        }
     }
 
     fn render_player_bar(
@@ -3361,8 +3431,13 @@ impl Desk {
         previous.fraction = progress;
         previous.target = target_progress;
         previous.updated = now;
-        if !self.raf_requested && correcting && progress != target_progress {
-            window.request_animation_frame();
+        if (!self.raf_requested || !self.state.playing) && correcting && progress != target_progress {
+            let clock = if self.state.playing {
+                self.playback_clock.entity_id()
+            } else {
+                self.panes.transport.entity_id()
+            };
+            window.on_next_frame(move |_, cx| cx.notify(clock));
             self.raf_requested = true;
         }
 
@@ -3814,6 +3889,7 @@ impl Desk {
             });
 
         div()
+            .w_full()
             .h(px(78.))
             .flex_shrink_0()
             .px(px(if compact { 14. } else { 24. }))
@@ -3910,22 +3986,51 @@ impl Desk {
                 let selected = listener.active_banner();
                 let has_collage = !listener.banner_collage.is_empty();
                 let style_item = |id, label: &'static str, icon, style| {
+                    let active = selected == style;
                     menu_item(
                         id,
                         label.into(),
-                        icon,
-                        palette().text,
-                        Box::new(move |s, _| {
-                            s.select_listener_banner(style);
+                        if active { Icon::Check } else { icon },
+                        if active { palette().accent } else { palette().text },
+                        Box::new(move |s, cx| {
                             s.dialog = None;
+                            if active {
+                                return;
+                            }
+                            if style == ListenerBanner::Collage && !has_collage {
+                                s.create_listener_collage(cx);
+                            } else {
+                                s.select_listener_banner(style);
+                            }
                         }),
                     )
                 };
                 profile_menu("profile-banner-menu")
-                    .w(px(262.))
+                    .w(px(270.))
+                    .child(style_item(
+                        "profile-use-collage",
+                        "Listening amalgamation",
+                        Icon::Grid,
+                        ListenerBanner::Collage,
+                    ))
+                    .child(style_item(
+                        "profile-default-banner",
+                        "Default background",
+                        Icon::Back,
+                        ListenerBanner::Default,
+                    ))
+                    .when(!listener.banner.is_empty(), |el| {
+                        el.child(style_item(
+                            "profile-use-upload",
+                            "Uploaded image",
+                            Icon::Note,
+                            ListenerBanner::Uploaded,
+                        ))
+                    })
+                    .child(div().mx_2().my_1().h(px(1.)).bg(rgb(palette().border)))
                     .child(menu_item(
                         "profile-change-banner",
-                        "Upload image…".into(),
+                        "Upload image or GIF…".into(),
                         Icon::Edit,
                         palette().text,
                         Box::new(|s, cx| {
@@ -3933,54 +4038,40 @@ impl Desk {
                             s.choose_listener_image(listener::ProfileImage::Banner, cx);
                         }),
                     ))
-                    .when(
-                        selected != ListenerBanner::Uploaded && !listener.banner.is_empty(),
-                        |el| {
-                            el.child(style_item(
-                                "profile-use-upload",
-                                "Use uploaded image",
-                                Icon::Check,
-                                ListenerBanner::Uploaded,
-                            ))
-                        },
-                    )
-                    .when(selected != ListenerBanner::Collage && has_collage, |el| {
-                        el.child(style_item(
-                            "profile-use-collage",
-                            "Use listening collage",
+                    .when(selected == ListenerBanner::Uploaded, |el| {
+                        el.child(menu_item(
+                            "profile-reposition-banner",
+                            "Reposition image…".into(),
                             Icon::Grid,
-                            ListenerBanner::Collage,
+                            palette().text,
+                            Box::new(|s, _| s.reposition_listener_banner()),
                         ))
                     })
-                    .child(menu_item(
-                        "profile-create-collage",
-                        if has_collage {
-                            "Refresh listening collage"
-                        } else {
-                            "Create listening collage"
-                        }
-                        .into(),
-                        if has_collage {
-                            Icon::Repeat
-                        } else {
-                            Icon::Grid
-                        },
-                        palette().text,
-                        Box::new(|s, cx| {
-                            s.dialog = None;
-                            s.create_listener_collage(cx);
-                        }),
-                    ))
-                    .when(selected != ListenerBanner::Default, |el| {
-                        el.child(style_item(
-                            "profile-default-banner",
-                            "Use default banner",
-                            Icon::Back,
-                            ListenerBanner::Default,
+                    .when(has_collage, |el| {
+                        el.child(menu_item(
+                            "profile-create-collage",
+                            "Refresh amalgamation".into(),
+                            Icon::Repeat,
+                            palette().text,
+                            Box::new(|s, cx| {
+                                s.dialog = None;
+                                s.create_listener_collage(cx);
+                            }),
                         ))
+                    })
+                    .when(!has_collage, |el| {
+                        el.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .text_xs()
+                                .text_color(rgb(palette().muted))
+                                .child("The amalgamation uses at least two different covers from your listening history."),
+                        )
                     })
                     .into_any_element()
             }
+            Dialog::ProfileBannerCrop(crop) => self.render_banner_crop(crop, window, cx),
             Dialog::Track(t, i, _) => {
                 let cover = dialog_cover;
                 let liked = self.is_liked(&t.id);
@@ -4034,7 +4125,7 @@ impl Desk {
                                             .text_sm()
                                             .font_weight(FontWeight::BOLD)
                                             .truncate()
-                                            .child(t.title),
+                                            .child(t.title.clone()),
                                     )
                                     .child(div().text_xs().text_color(rgb(palette().muted)).child(
                                         header_artists,
@@ -4642,8 +4733,12 @@ impl Desk {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|s, _, _, cx| {
-                        s.dialog = None;
-                        s.feedback.clear();
+                        if matches!(s.dialog, Some(Dialog::ProfileBannerCrop(_))) {
+                            s.cancel_listener_banner_crop();
+                        } else {
+                            s.dialog = None;
+                            s.feedback.clear();
+                        }
                         cx.notify();
                     }),
                 )
@@ -4656,6 +4751,22 @@ impl Desk {
 impl Render for Desk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         profile_scope!("render");
+        let ui_font = self.library.data.ui_font;
+        let font_options = crate::fonts::UiFont::OPTIONS;
+        if self.page == Page::Settings && self.settings_section == SettingsSection::Appearance
+            && self.loaded_ui_fonts.len() < font_options.len()
+        {
+            let missing = font_options.into_iter().filter(|font| !self.loaded_ui_fonts.contains(font));
+            if let Err(error) = crate::fonts::load_ui_fonts(cx.text_system(), missing) {
+                eprintln!("Failed to load the font previews: {error}");
+            }
+            self.loaded_ui_fonts = font_options.to_vec();
+        } else if !self.loaded_ui_fonts.contains(&ui_font) {
+            self.loaded_ui_fonts.push(ui_font);
+            if let Err(error) = crate::fonts::load_ui_fonts(cx.text_system(), [ui_font]) {
+                eprintln!("Failed to load {}: {error}", ui_font.label());
+            }
+        }
         let (custom, dark_accent) = self.displayed_theme_colors();
         theme::set_theme(self.library.data.theme, custom, dark_accent);
         theme::sync_window_border(window, &mut self.window_border_color);
@@ -4664,6 +4775,7 @@ impl Render for Desk {
             crate::profile::record_draw();
         }
         self.raf_requested = false;
+        self.update_profile_media(window, cx);
         self.update_sidebar_motion(window);
         let show_lyrics = self.page == Page::Lyrics || self.library.data.lyrics.mini;
         if show_lyrics {
@@ -4674,15 +4786,34 @@ impl Render for Desk {
         let compact = width < px(1040.);
         let fullscreen_theater = window.is_fullscreen() && self.page == Page::Lyrics;
         let side_width = self.sidebar_width(window);
-        let topbar = (!fullscreen_theater).then(|| self.render_topbar(side_width, compact, window, cx));
-        let sidebar = (!fullscreen_theater).then(|| self.render_sidebar(side_width, window, cx));
-        let main = self.render_main(
-            compact,
-            if fullscreen_theater { 0. } else { side_width },
-            window,
-            cx,
-        );
-        let player_bar = self.render_player_bar(compact, window, cx);
+        let topbar = (!fullscreen_theater).then(|| {
+            DeskPanes::cached(&self.panes.titlebar, div().h(px(60.)).flex_shrink_0())
+        });
+        let sidebar = (!fullscreen_theater).then(|| {
+            DeskPanes::cached(&self.panes.sidebar, div().w(px(side_width)).min_h_0().flex_shrink_0())
+        });
+        let main = if self.page == Page::Home {
+            div().relative().flex_1().min_w_0().min_h_0()
+                .bg(rgb(palette().panel))
+                .child(self.home_backdrop())
+                .child(DeskPanes::cached(&self.panes.main, div().size_full()))
+                .into_any_element()
+        } else if self.page == Page::Lyrics {
+            self.render_theater(window, cx)
+        } else {
+            if self.page == Page::Profile && self.listener_view.minute_changed() {
+                let pane = self.panes.main.entity_id();
+                window.on_next_frame(move |_, cx| cx.notify(pane));
+            }
+            DeskPanes::cached(&self.panes.main, div().flex_1().min_w_0().min_h_0())
+        };
+        // Clock ticks repaint the transport and lyrics without invalidating the page.
+        self.playback_clock.read(cx);
+        let player_bar = if self.state.playing {
+            self.render_player_bar(compact, window, cx)
+        } else {
+            DeskPanes::cached(&self.panes.transport, div().w_full().h(px(78.)).flex_shrink_0())
+        };
         let mini_lyrics = (self.page != Page::Lyrics && self.library.data.lyrics.mini)
             .then(|| self.render_mini_lyrics(window, cx))
             .flatten();
@@ -4708,7 +4839,7 @@ impl Render for Desk {
                         .await;
                     let _ = weak.update(cx, |s, cx| {
                         s.tick.take();
-                        cx.notify();
+                        App::notify(cx, s.playback_clock.entity_id());
                     });
                 });
                 self.tick = Some((deadline, tick));
@@ -4725,7 +4856,7 @@ impl Render for Desk {
             // behind the opaque title, sidebar and transport surfaces.
             .bg(rgb(palette().shell))
             .text_color(rgb(palette().text))
-            .font_family(self.library.data.ui_font.family())
+            .font_family(ui_font.family())
             .flex()
             .flex_col()
             .on_key_down(cx.listener(Self::key))

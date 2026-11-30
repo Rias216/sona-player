@@ -59,7 +59,6 @@ struct NetInner {
     h2: Mutex<HashMap<String, http2::SendRequest<ReqBody>>>,
     connecting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     h1: Mutex<HashMap<String, VecDeque<(http1::SendRequest<ReqBody>, Instant)>>>,
-    warmed_clusters: Mutex<HashSet<String>>,
     warmed_hosts: Mutex<HashSet<String>>,
 }
 
@@ -207,7 +206,6 @@ impl NetClient {
                 h2: Mutex::new(HashMap::new()),
                 connecting: Mutex::new(HashMap::new()),
                 h1: Mutex::new(HashMap::new()),
-                warmed_clusters: Mutex::new(HashSet::new()),
                 warmed_hosts: Mutex::new(HashSet::new()),
             }),
             user_agent: user_agent.into(),
@@ -244,63 +242,12 @@ impl NetClient {
         if !inner.warmed_hosts.lock().unwrap().insert(host.clone()) {
             return;
         }
-        let ua = self.user_agent.clone();
         self.inner.rt.spawn(async move {
-            let _ = Self::prewarm_host_async(&inner, &host, &ua).await;
+            let key = HostKey { host, port: 443, tls: true };
+            if let Ok(Conn::H1(sender)) = Self::get_or_connect(&inner, &key, true).await {
+                Self::return_h1(&inner, &key, sender);
+            }
         });
-    }
-
-    pub fn prewarm_cdn_cluster(&self, url: &Url) {
-        let Some(host) = url.host_str() else { return };
-        let Some((_, suffix)) = host.split_once("---sn-") else {
-            self.prewarm_host(host);
-            return;
-        };
-        let cluster = format!("sn-{suffix}");
-        if !self
-            .inner
-            .warmed_clusters
-            .lock()
-            .unwrap()
-            .insert(cluster.clone())
-        {
-            return;
-        }
-        // Pre-warm sibling edge hosts rr1..rr6 for this user's local CDN cache cluster.
-        for i in 1..=6 {
-            let sibling = format!("rr{i}---{cluster}");
-            self.prewarm_host(&sibling);
-        }
-    }
-
-    async fn prewarm_host_async(inner: &Arc<NetInner>, host: &str, ua: &str) -> Result<()> {
-        let key = HostKey {
-            host: host.to_owned(),
-            port: 443,
-            tls: true,
-        };
-        if host == "www.youtube.com" || host == "music.youtube.com" {
-            let _ = Self::get_or_connect(inner, &key, true).await?;
-            return Ok(());
-        }
-        let url = Url::parse(&format!("https://{host}/generate_204"))?;
-        let conn = Self::get_or_connect(inner, &key, true).await?;
-        let is_h2 = matches!(conn, Conn::H2(_));
-        let req = Self::build_req(Method::GET, &url, &key, is_h2, ua, &HeaderMap::new(), Bytes::new())?;
-        match conn {
-            Conn::H2(mut s) => {
-                s.ready().await?;
-                let resp = s.send_request(req).await?;
-                let _ = resp.into_body().collect().await;
-            }
-            Conn::H1(mut s) => {
-                s.ready().await?;
-                let resp = s.send_request(req).await?;
-                let _ = resp.into_body().collect().await;
-                Self::return_h1(inner, &key, s);
-            }
-        }
-        Ok(())
     }
 
     async fn resolve_addrs(

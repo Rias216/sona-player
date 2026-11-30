@@ -4,7 +4,8 @@ use std::{
     mem::ManuallyDrop,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
-    sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}},
+    sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering::Relaxed}},
+    thread::{self, Thread},
 };
 
 use ::util::{ResultExt, paths::SanitizedPath};
@@ -30,6 +31,20 @@ use crate::*;
 
 type WindowHandles = RwLock<SmallVec<[FrameWindow; 4]>>;
 
+#[derive(Default)]
+pub(crate) struct VSyncWake {
+    thread: OnceLock<Thread>,
+    stopped: AtomicBool,
+}
+
+impl VSyncWake {
+    pub(crate) fn wake(&self) {
+        if let Some(thread) = self.thread.get() {
+            thread.unpark();
+        }
+    }
+}
+
 struct FrameWindow {
     hwnd: SafeHwnd,
     requested: Arc<AtomicBool>,
@@ -44,6 +59,7 @@ impl FrameWindow {
 pub(crate) struct WindowsPlatform {
     inner: Rc<WindowsPlatformInner>,
     raw_window_handles: Arc<WindowHandles>,
+    vsync_wake: Arc<VSyncWake>,
     // The below members will never change throughout the entire lifecycle of the app.
     icon: HICON,
     background_executor: BackgroundExecutor,
@@ -164,6 +180,7 @@ impl WindowsPlatform {
             inner,
             handle,
             raw_window_handles,
+            vsync_wake: Arc::default(),
             icon,
             background_executor,
             foreground_executor,
@@ -204,6 +221,7 @@ impl WindowsPlatform {
             platform_window_handle: self.handle,
             disable_direct_composition: self.disable_direct_composition,
             directx_devices: (*self.inner.state.borrow().directx_devices).clone(),
+            vsync_wake: self.vsync_wake.clone(),
         }
     }
 
@@ -256,12 +274,24 @@ impl WindowsPlatform {
         let validation_number = self.inner.validation_number;
         let all_windows = Arc::downgrade(&self.raw_window_handles);
         let text_system = Arc::downgrade(&self.text_system);
-        std::thread::Builder::new()
+        let wake = self.vsync_wake.clone();
+        let worker = thread::Builder::new()
             .name("VSyncProvider".to_owned())
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
-                loop {
+                while !wake.stopped.load(Relaxed) {
+                    let Some(windows) = all_windows.upgrade() else { break };
+                    let requested = windows.read().iter().any(|w| w.requested.load(Relaxed));
+                    if !requested {
+                        // unpark retains a token if a request arrives before park.
+                        drop(windows);
+                        thread::park();
+                        continue;
+                    }
                     vsync_provider.wait_for_vsync();
+                    if wake.stopped.load(Relaxed) {
+                        break;
+                    }
                     if check_device_lost(&directx_device.device) {
                         handle_gpu_device_lost(
                             &mut directx_device,
@@ -271,12 +301,8 @@ impl WindowsPlatform {
                             &text_system,
                         );
                     }
-                    let Some(all_windows) = all_windows.upgrade() else {
-                        break;
-                    };
-                    for window in all_windows.read().iter() {
-                        // Invalidate on vblank only when GPUI has frame work.
-                        if window.requested.load(Relaxed) && window.requested.swap(false, Relaxed) {
+                    for window in windows.read().iter() {
+                        if window.requested.swap(false, Relaxed) {
                             unsafe {
                                 let _ = RedrawWindow(Some(window.as_raw()), None, None, RDW_INVALIDATE);
                             }
@@ -285,6 +311,8 @@ impl WindowsPlatform {
                 }
             })
             .unwrap();
+        let _ = self.vsync_wake.thread.set(worker.thread().clone());
+        self.vsync_wake.wake();
     }
 }
 
@@ -331,6 +359,8 @@ impl Platform for WindowsPlatform {
                 DispatchMessageW(&msg);
             }
         }
+        self.vsync_wake.stopped.store(true, Relaxed);
+        self.vsync_wake.wake();
 
         if let Some(ref mut callback) = self.inner.state.borrow_mut().callbacks.quit {
             callback();
@@ -432,6 +462,7 @@ impl Platform for WindowsPlatform {
             hwnd: handle.into(),
             requested: window.0.frame_requested.clone(),
         });
+        self.vsync_wake.wake();
 
         Ok(Box::new(window))
     }
@@ -845,6 +876,7 @@ pub(crate) struct WindowCreationInfo {
     pub(crate) platform_window_handle: HWND,
     pub(crate) disable_direct_composition: bool,
     pub(crate) directx_devices: DirectXDevices,
+    pub(crate) vsync_wake: Arc<VSyncWake>,
 }
 
 struct PlatformWindowCreateContext {

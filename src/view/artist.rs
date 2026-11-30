@@ -3,7 +3,7 @@ use super::home::{
     surface, tile_labels,
 };
 use super::*;
-use crate::catalog::{ArtistRelease, RelatedArtist};
+use crate::catalog::{ArtistRelease, RelatedArtist, TrackData};
 
 impl Desk {
     fn artist_hero_action_bar(
@@ -739,7 +739,7 @@ impl Desk {
                 (!state.artist_credits.is_empty())
                     .then(|| Self::artist_links("album-artists", &state.artist_credits, cx))
             } else if !state.artist.is_empty() {
-                let credits = Track {
+                let credits = TrackData {
                     artist: state.artist.clone(),
                     ..Default::default()
                 }

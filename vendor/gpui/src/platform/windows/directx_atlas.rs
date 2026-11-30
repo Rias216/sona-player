@@ -92,12 +92,40 @@ impl PlatformAtlas for DirectXAtlas {
         }
     }
 
+    fn replace_image(
+        &self,
+        key: &AtlasKey,
+        size: Size<DevicePixels>,
+        changed: Bounds<DevicePixels>,
+        pixels: &[u8],
+    ) -> Option<AtlasTile> {
+        let lock = self.0.lock();
+        let tile = lock.tiles_by_key.get(key)?;
+        if tile.bounds.size != size {
+            return None;
+        }
+        if !changed.is_empty() {
+            let texture = lock.texture(tile.texture_id);
+            let pitch = size.width.to_bytes(texture.bytes_per_pixel as u8);
+            let offset = changed.origin.y.0 as usize * pitch as usize
+                + changed.origin.x.0 as usize * texture.bytes_per_pixel as usize;
+            texture.upload_rows(
+                &lock.device_context,
+                changed + tile.bounds.origin,
+                &pixels[offset..],
+                pitch,
+            );
+        }
+        Some(tile.clone())
+    }
+
     fn remove(&self, key: &AtlasKey) {
         let mut lock = self.0.lock();
 
-        let Some(id) = lock.tiles_by_key.remove(key).map(|tile| tile.texture_id) else {
+        let Some(tile) = lock.tiles_by_key.remove(key) else {
             return;
         };
+        let id = tile.texture_id;
 
         let textures = match id.kind {
             AtlasTextureKind::Monochrome => &mut lock.monochrome_textures,
@@ -109,10 +137,10 @@ impl PlatformAtlas for DirectXAtlas {
         };
 
         if let Some(mut texture) = texture_slot.take() {
-            texture.decrement_ref_count();
+            texture.allocator.deallocate(etagere::AllocId::deserialize(tile.tile_id.0));
+            texture.live_atlas_keys -= 1;
             if texture.is_unreferenced() {
                 textures.free_list.push(texture.id.index as usize);
-                lock.tiles_by_key.remove(key);
             } else {
                 *texture_slot = Some(texture);
             }
@@ -264,6 +292,21 @@ impl DirectXAtlasTexture {
         bounds: Bounds<DevicePixels>,
         bytes: &[u8],
     ) {
+        self.upload_rows(
+            device_context,
+            bounds,
+            bytes,
+            bounds.size.width.to_bytes(self.bytes_per_pixel as u8),
+        );
+    }
+
+    fn upload_rows(
+        &self,
+        device_context: &ID3D11DeviceContext,
+        bounds: Bounds<DevicePixels>,
+        bytes: &[u8],
+        pitch: u32,
+    ) {
         unsafe {
             device_context.UpdateSubresource(
                 &self.texture,
@@ -277,17 +320,13 @@ impl DirectXAtlasTexture {
                     back: 1,
                 }),
                 bytes.as_ptr() as _,
-                bounds.size.width.to_bytes(self.bytes_per_pixel as u8),
+                pitch,
                 0,
             );
         }
     }
 
-    fn decrement_ref_count(&mut self) {
-        self.live_atlas_keys -= 1;
-    }
-
-    fn is_unreferenced(&mut self) -> bool {
+    fn is_unreferenced(&self) -> bool {
         self.live_atlas_keys == 0
     }
 }

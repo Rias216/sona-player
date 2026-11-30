@@ -31,7 +31,7 @@ mod view;
 
 use anyhow::{Context as _, Result};
 use catalog::{
-    AlbumDetails, ArtistProfile, ArtistRelease, Catalog, RelatedArtist, SearchResults, Track,
+    AlbumDetails, ArtistProfile, ArtistRelease, Catalog, RelatedArtist, SearchResults, Track, TrackData,
 };
 use gpui::{prelude::*, *};
 use library::{
@@ -153,6 +153,7 @@ enum Dialog {
     Sidebar(library::SidebarItem, Point<Pixels>),
     ProfileAvatar(Point<Pixels>),
     ProfileBanner(Point<Pixels>),
+    ProfileBannerCrop(view::BannerCrop),
     AddTo(Track),
     Name {
         rename: Option<u64>,
@@ -312,6 +313,9 @@ struct Desk {
     player: Sender<Message>,
     state: State,
     updated: Instant,
+    panes: view::DeskPanes,
+    loaded_ui_fonts: Vec<fonts::UiFont>,
+    playback_clock: Entity<()>,
     tick: Option<(Instant, Task<()>)>,
     raf_requested: bool,
     covers: art::Covers,
@@ -465,6 +469,9 @@ impl Desk {
         {
             self.ensure_daily_mixes();
             self.warm_mix_seeds();
+            if self.page == Page::Home {
+                self.warm_recent_albums();
+            }
         }
     }
 
@@ -557,20 +564,20 @@ impl Desk {
         match page {
             Page::Home | Page::Mixes | Page::Radio | Page::Mix(_) | Page::Station(_) => {
                 self.ensure_daily_mixes();
+                if page == Page::Home {
+                    self.warm_recent_albums();
+                }
             }
             Page::Downloads => self.offline_tracks = self.downloads.tracks(),
             Page::Liked | Page::Playlist(_) | Page::Album(_) => self.warm_index(0),
             Page::Artist(key) => {
                 self.warm_index(0);
-                let albums = self.artists.get(&key).and_then(|a| {
-                    a.profile
-                        .as_ref()
-                        .map(|p| (a.name.clone(), p.albums.clone()))
+                let album = self.artists.get(&key).and_then(|artist| {
+                    let release = artist.profile.as_ref()?.albums.first()?;
+                    Some((artist.name.clone(), release.clone()))
                 });
-                if let Some((artist_name, albums)) = albums {
-                    for release in albums.into_iter().take(4) {
-                        self.preload_album(release, artist_name.clone());
-                    }
+                if let Some((artist_name, release)) = album {
+                    self.preload_album(release, artist_name);
                 }
             }
             Page::Artists => self.preload_library_artists(),
@@ -781,7 +788,7 @@ impl Desk {
     fn preload_library_artists(&mut self) {
         let mut seen = HashSet::new();
         let mut queue: Vec<(String, Option<String>, Option<String>)> = Vec::new();
-        for followed in &self.library.data.followed_artists {
+        for followed in self.library.data.followed_artists.iter().take(10) {
             let norm = followed.name.trim().to_ascii_lowercase();
             if !norm.is_empty() && seen.insert(norm) {
                 queue.push((
@@ -800,6 +807,9 @@ impl Desk {
             .chain(self.library.data.playlists.iter().flat_map(|p| &p.tracks))
             .chain(&self.starters)
         {
+            if queue.len() >= 10 {
+                break;
+            }
             let norm = track.artist.trim().to_ascii_lowercase();
             if !norm.is_empty() && seen.insert(norm) {
                 queue.push((
@@ -808,47 +818,24 @@ impl Desk {
                     None,
                 ));
             }
-            if queue.len() >= 10 {
-                break;
-            }
         }
         for (name, bid, avatar) in queue {
             self.preload_artist(name, bid, avatar);
         }
     }
-    fn warm_mix_artists(&mut self) {
+    fn warm_recent_albums(&mut self) {
         let mut seen = HashSet::new();
-        let mut queue: Vec<(String, Option<String>)> = Vec::new();
-        for mix in &self.mixes {
-            let mut per_mix = 0;
-            for track in &mix.tracks {
-                let Some(credit) = track.credits().into_iter().next() else {
-                    continue;
-                };
-                let norm = mixes::identity(&credit.name);
-                if norm.is_empty() || !seen.insert(norm) {
-                    continue;
-                }
-                let id = (!credit.browse_id.is_empty()).then_some(credit.browse_id);
-                queue.push((credit.name, id));
-                per_mix += 1;
-                if per_mix == 4 {
-                    break;
-                }
-            }
-        }
-        for track in self.library.data.recent.iter().take(12) {
-            let Some(credit) = track.credits().into_iter().next() else {
-                continue;
-            };
-            let norm = mixes::identity(&credit.name);
-            if !norm.is_empty() && seen.insert(norm) {
-                let id = (!credit.browse_id.is_empty()).then_some(credit.browse_id);
-                queue.push((credit.name, id));
-            }
-        }
-        for (name, bid) in queue.into_iter().take(18) {
-            self.preload_artist(name, bid, None);
+        // Resolve album links for the recent shelf. Other cards warm their detail on hover.
+        let credits: Vec<_> = self.library.data.recent.iter()
+            .take(12)
+            .filter(|track| !track.album.is_empty() && self.album_for_track(track).is_none())
+            .filter_map(|track| track.credits().into_iter().next())
+            .filter(|credit| !credit.name.is_empty() && seen.insert(mixes::identity(&credit.name)))
+            .take(6)
+            .collect();
+        for credit in credits {
+            let browse_id = (!credit.browse_id.is_empty()).then_some(credit.browse_id);
+            self.preload_artist(credit.name, browse_id, None);
         }
     }
     fn apply_artist_profile(
@@ -874,8 +861,7 @@ impl Desk {
                 }
                 let visible = self.page == Page::Artist(key);
                 let artist_name = entry.name.clone();
-                let preload_albums: Vec<ArtistRelease> = profile.albums.iter()
-                    .take(if visible { 4 } else { 0 }).cloned().collect();
+                let preload_album = visible.then(|| profile.albums.first().cloned()).flatten();
                 for release in profile.albums.iter().chain(&profile.singles) {
                     if release.title.is_empty() {
                         continue;
@@ -902,8 +888,8 @@ impl Desk {
                 entry.profile = Some(profile);
                 entry.error = None;
 
-                for release in preload_albums {
-                    self.preload_album(release, artist_name.clone());
+                if let Some(release) = preload_album {
+                    self.preload_album(release, artist_name);
                 }
                 if visible {
                     self.warm_index(0);
@@ -1465,9 +1451,18 @@ impl Desk {
         self.set_shuffle(self.shuffle.next());
     }
     fn edit<T>(&mut self, f: impl FnOnce(&mut Library) -> Result<T>) -> Option<T> {
-        self.library_index = Default::default();
+        let liked = self.library.data.liked.clone();
+        let playlists = self.library.data.playlists.clone();
+        let recent = self.library.data.recent.clone();
+        let followed = self.library.data.followed_artists.clone();
         match self.library.edit(f) {
             Ok(v) => {
+                let library = &self.library.data;
+                if !liked.same_snapshot(&library.liked) || !playlists.same_snapshot(&library.playlists) {
+                    self.library_index = Default::default();
+                } else if !recent.same_snapshot(&library.recent) || !followed.same_snapshot(&library.followed_artists) {
+                    self.library_index.invalidate_artists();
+                }
                 self.feedback.clear();
                 Some(v)
             }
@@ -1704,8 +1699,8 @@ impl Desk {
                 if let Some(first) = self.found.first().cloned()
                     && !first.artist.is_empty()
                 {
-                    let bid = (!first.artist_id.is_empty()).then(|| first.artist_id);
-                    self.preload_artist(first.artist, bid, None);
+                    let bid = (!first.artist_id.is_empty()).then(|| first.artist_id.clone());
+                    self.preload_artist(first.artist.clone(), bid, None);
                 }
             }
             Err(error) => {
@@ -1745,6 +1740,15 @@ impl Desk {
     }
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
+        if matches!(self.dialog, Some(Dialog::ProfileBannerCrop(_))) {
+            match k.key.as_str() {
+                "escape" => self.cancel_listener_banner_crop(),
+                "enter" => self.save_listener_banner_crop(),
+                _ => return,
+            }
+            cx.notify();
+            return;
+        }
         if k.key == "escape"
             && self.page == Page::Profile
             && self.dialog.is_none()
@@ -1976,7 +1980,7 @@ impl Desk {
                 self.found = self.library.data.liked.iter().take(60).cloned().collect();
                 self.albums.insert(0, AlbumPageState {
                     title: "Benchmark album".into(), artist: "Benchmark artist".into(),
-                    tracks: self.library.data.liked.clone(), ..Default::default()
+                    tracks: self.library.data.liked.to_vec(), ..Default::default()
                 });
                 self.artists.insert(0, ArtistPageState {
                     name: "Benchmark artist".into(), tracks: self.found.clone(),
@@ -1998,11 +2002,11 @@ impl Desk {
                     self.play(t);
                 }
             }
-            "fixture" => self.play(Track {
+            "fixture" => self.play(TrackData {
                 id: "fixture".into(),
                 title: "Local audio control".into(),
                 ..Default::default()
-            }),
+            }.into()),
             "toggle" => self.toggle(),
             "lyrics" => self.navigate(Page::Lyrics),
             "view" => match arg {
@@ -2315,7 +2319,7 @@ fn run() -> Result<()> {
                 day: today,
                 mixes: stored_mixes,
                 stations: stored_stations,
-            };
+            }.into();
             Ok(())
         });
         (mixes, stations)
@@ -2426,7 +2430,8 @@ fn run() -> Result<()> {
     Application::new()
         .with_assets(art::EmbeddedAssets)
         .run(move |cx: &mut App| {
-        if let Err(error) = fonts::load(cx.text_system()) {
+        let ui_font = library.data.ui_font;
+        if let Err(error) = fonts::load(cx.text_system(), ui_font) {
             eprintln!("Failed to load bundled fonts: {error}");
         }
         cx.on_window_closed(|cx| {
@@ -2617,6 +2622,8 @@ fn run() -> Result<()> {
                 }
                 let daily_day = library.data.daily.day;
                 let liked_ids = library.data.liked.iter().map(|t| t.id.clone()).collect();
+                let panes = view::DeskPanes::new(cx);
+                let playback_clock = cx.new(|_| ());
                 let mut desk = Desk {
                     focus,
                     page: Page::Home,
@@ -2683,6 +2690,9 @@ fn run() -> Result<()> {
                     player,
                     state: State::default(),
                     updated: Instant::now(),
+                    panes,
+                    loaded_ui_fonts: vec![ui_font],
+                    playback_clock,
                     tick: None,
                     raf_requested: false,
                     covers: Default::default(),
@@ -2711,8 +2721,7 @@ fn run() -> Result<()> {
                     benchmark,
                     benchmark_foreground,
                 };
-                desk.preload_library_artists();
-                desk.warm_mix_artists();
+                desk.warm_recent_albums();
                 desk.warm_mix_seeds();
                 desk
             });

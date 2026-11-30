@@ -1,14 +1,15 @@
 use super::*;
 use crate::library::{Library, Listen, ListenerBanner, unix_time};
 use chrono::{DateTime, Datelike, Local, Timelike};
-use gpui::{Background, BorderStyle, Point, size, transparent_black};
+use gpui::{Background, BorderStyle, EntityId, Point, Task, size, transparent_black};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     f32::consts::TAU,
     io::Read,
     path::Path,
     rc::Rc,
+    thread,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -17,6 +18,7 @@ const HISTORY_PAGE: usize = 8;
 const PROFILE_PREVIEW_ROWS: usize = 3;
 const ACTIVITY_BUCKETS: usize = 12;
 const PROFILE_ROW_ART: f32 = 30.;
+const BANNER_CENTER: [f32; 2] = [0.5, 0.5];
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Period {
@@ -86,6 +88,270 @@ enum ImageWork {
     Collage,
 }
 
+#[derive(Clone)]
+struct BannerSource {
+    bytes: Arc<[u8]>,
+    picture: BannerPicture,
+    aspect: f32,
+}
+
+#[derive(Clone)]
+enum BannerPicture {
+    Still(Arc<gpui::Image>),
+    Gif(Rc<RefCell<GifPlayback>>),
+}
+
+type GifFrame = (Arc<RenderImage>, Duration);
+
+#[derive(Default)]
+struct GifPlayback {
+    first: Option<Arc<RenderImage>>,
+    frame: Option<Arc<RenderImage>>,
+    until: Option<Instant>,
+    frames: Option<async_channel::Receiver<GifFrame>>,
+    pending: Option<Task<()>>,
+    views: Vec<EntityId>,
+    finished: bool,
+}
+
+impl GifPlayback {
+    fn stop(&mut self, window: &mut Window, keep_first: bool) {
+        self.pending = None;
+        self.frames = None;
+        self.until = None;
+        self.views.clear();
+        self.finished = false;
+        let previous = self.frame.take();
+        if keep_first {
+            if let Some(first) = &self.first
+                && previous.as_ref().is_some_and(|frame| frame.id != first.id)
+            {
+                window.update_streaming_image(first.id, first, previous.as_deref());
+            }
+        } else if let Some(frame) = self.first.take() {
+            let _ = window.drop_image(frame);
+        }
+    }
+
+    fn paint(
+        player: &Rc<RefCell<Self>>,
+        bytes: &Arc<[u8]>,
+        bounds: Bounds<Pixels>,
+        animate: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let visible = bounds.intersect(&window.content_mask().bounds);
+        if visible.size.width <= px(0.) || visible.size.height <= px(0.) {
+            return;
+        }
+        let mut state = player.borrow_mut();
+        if !animate && state.first.is_some()
+            && (state.frames.is_some() || state.frame.as_ref().is_some_and(|frame| Some(frame) != state.first.as_ref()))
+        {
+            state.stop(window, true);
+        }
+        if let Some(first) = &state.first {
+            let frame = if animate { state.frame.as_ref().unwrap_or(first) } else { first };
+            let _ = window.paint_streaming_image(bounds, first.id, frame);
+        }
+        if state.finished || (!animate && state.first.is_some()) {
+            return;
+        }
+        let view = window.current_view();
+        if !state.views.contains(&view) {
+            state.views.push(view);
+        }
+        if state.pending.is_some() {
+            return;
+        }
+        let rx = state
+            .frames
+            .get_or_insert_with(|| {
+                let (tx, rx) = async_channel::bounded(2);
+                let bytes = bytes.clone();
+                let _ = thread::Builder::new()
+                    .name("sona-banner".into())
+                    .spawn(move || decode_banner_frames(&bytes, tx));
+                rx
+            })
+            .clone();
+        let mut wait = state.until.map_or(Duration::ZERO, |until| {
+            until.saturating_duration_since(Instant::now())
+        });
+        let player = Rc::downgrade(player);
+        state.pending = Some(window.spawn(cx, async move |cx| {
+            let mut minute = unix_time() / 60;
+            loop {
+                if !wait.is_zero() {
+                    cx.background_executor().timer(wait).await;
+                }
+                let frame = rx.recv().await.ok();
+                let next = cx.update(|window, cx| {
+                    let player = player.upgrade()?;
+                    let mut state = player.borrow_mut();
+                    if window.is_minimized() {
+                        state.pending = None;
+                        state.frames = None;
+                        return None;
+                    }
+                    let Some((frame, delay)) = frame else {
+                        state.finished = true;
+                        state.pending = None;
+                        state.frames = None;
+                        return None;
+                    };
+                    let first_frame = state.first.is_none();
+                    let id = state.first.get_or_insert_with(|| frame.clone()).id;
+                    let painted = !first_frame
+                        && window.update_streaming_image(id, &frame, state.frame.as_deref());
+                    state.frame = Some(frame);
+                    let current_minute = unix_time() / 60;
+                    if !painted || minute != current_minute {
+                        for &view in &state.views {
+                            cx.notify(view);
+                        }
+                        minute = current_minute;
+                    }
+                    if !animate || (!painted && !first_frame) {
+                        state.pending = None;
+                        state.frames = None;
+                        return None;
+                    }
+                    let now = Instant::now();
+                    let frame_start = state.until
+                        .filter(|at| now.saturating_duration_since(*at) < delay)
+                        .unwrap_or(now);
+                    let until = frame_start + delay;
+                    state.until = Some(until);
+                    Some(until.saturating_duration_since(now))
+                });
+                let Ok(Some(next)) = next else { break };
+                wait = next;
+            }
+        }));
+    }
+}
+
+fn decode_banner_frames(bytes: &[u8], tx: async_channel::Sender<GifFrame>) {
+    use image::{AnimationDecoder, ImageDecoder};
+    loop {
+        let Ok(mut decoder) = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)) else {
+            return;
+        };
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(2048);
+        limits.max_image_height = Some(2048);
+        limits.max_alloc = Some(48 * 1024 * 1024);
+        if decoder.set_limits(limits).is_err() {
+            return;
+        }
+        let mut count = 0;
+        for frame in decoder.into_frames() {
+            if tx.is_closed() {
+                return;
+            }
+            let Ok(mut frame) = frame else { return };
+            let delay = Duration::from(frame.delay()).max(Duration::from_millis(1));
+            for pixel in frame.buffer_mut().chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+            let frame = Arc::new(RenderImage::new([frame]));
+            if tx.send_blocking((frame, delay)).is_err() {
+                return;
+            }
+            count += 1;
+        }
+        if count < 2 {
+            break;
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct BannerCrop {
+    source: BannerSource,
+    position: [f32; 2],
+    existing: bool,
+    drag: Option<(Point<Pixels>, [f32; 2])>,
+}
+
+impl BannerCrop {
+    fn new(source: BannerSource, position: [f32; 2], existing: bool) -> Self {
+        Self {
+            source,
+            position,
+            existing,
+            drag: None,
+        }
+    }
+}
+
+enum PickedProfileImage {
+    Avatar(Vec<u8>),
+    Banner {
+        bytes: Vec<u8>,
+        format: gpui::ImageFormat,
+        dimensions: (u32, u32),
+    },
+}
+
+impl BannerSource {
+    fn new(bytes: Arc<[u8]>, format: gpui::ImageFormat, dimensions: (u32, u32)) -> Self {
+        let picture = if format == gpui::ImageFormat::Gif {
+            BannerPicture::Gif(Rc::default())
+        } else {
+            BannerPicture::Still(Arc::new(gpui::Image::from_bytes(format, bytes.to_vec())))
+        };
+        Self {
+            bytes,
+            picture,
+            aspect: dimensions.0 as f32 / dimensions.1.max(1) as f32,
+        }
+    }
+
+    fn saved(bytes: Arc<[u8]>) -> Option<Self> {
+        let (format, render_format) = if bytes.starts_with(b"GIF8") {
+            (image::ImageFormat::Gif, gpui::ImageFormat::Gif)
+        } else {
+            (image::ImageFormat::Jpeg, gpui::ImageFormat::Jpeg)
+        };
+        let dimensions = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format)
+            .into_dimensions()
+            .ok()?;
+        Some(Self::new(bytes, render_format, dimensions))
+    }
+
+    fn picture(&self, fit: ObjectFit, reduce_motion: bool) -> AnyElement {
+        match &self.picture {
+            BannerPicture::Still(image) => img(image.clone()).size_full().object_fit(fit).into_any_element(),
+            BannerPicture::Gif(player) => {
+                let bytes = self.bytes.clone();
+                let player = player.clone();
+                canvas(|_, _, _| {}, move |bounds, _, window, cx| {
+                    GifPlayback::paint(&player, &bytes, bounds, !reduce_motion, window, cx);
+                })
+                .size_full()
+                .into_any_element()
+            }
+        }
+    }
+}
+
+impl BannerPicture {
+    fn release(self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Still(image) => {
+                if let Some(rendered) = image.clone().get_render_image(window, cx) {
+                    let _ = window.drop_image(rendered);
+                }
+                image.remove_asset(cx);
+            }
+            Self::Gif(player) => player.borrow_mut().stop(window, false),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ChartHover {
     index: usize,
@@ -114,11 +380,14 @@ impl ProfileImage {
 pub(crate) struct ListenerView {
     period: Period,
     tab: ProfileTab,
+    transition: Option<Instant>,
     show_time: bool,
     history_page: usize,
     stats: Option<(u64, Rc<Stats>)>,
+    stats_work: Option<Task<()>>,
     avatar: Option<Arc<gpui::Image>>,
-    banner: Option<Arc<gpui::Image>>,
+    banner: Option<BannerSource>,
+    retired_images: Vec<BannerPicture>,
     image_work: Option<ImageWork>,
     activity_hover: Option<ChartHover>,
     genre_preview: Option<GenrePreview>,
@@ -126,12 +395,18 @@ pub(crate) struct ListenerView {
 }
 
 impl ListenerView {
+    pub(super) fn minute_changed(&self) -> bool {
+        self.stats_work.is_none()
+            && self.stats.as_ref().is_some_and(|(at, _)| unix_time() / 60 != *at / 60)
+    }
+
     pub(crate) fn reset_genre_preview(&mut self) {
         self.genre_preview = None;
     }
 
     pub(crate) fn invalidate(&mut self) {
         self.stats = None;
+        self.stats_work = None;
         self.activity_hover = None;
     }
 }
@@ -201,8 +476,8 @@ fn collage_candidates(library: &Library, now: u64) -> Vec<Track> {
         .iter()
         .filter(|listen| listen.played_at <= now)
     {
-        if listener.tracks.contains_key(&listen.track_id) {
-            *counts.entry(listen.track_id.as_str()).or_default() += 1;
+        if listener.tracks.contains_key(listen.track_id.as_ref()) {
+            *counts.entry(listen.track_id.as_ref()).or_default() += 1;
         }
     }
     let ranked_tracks = ranking(counts);
@@ -269,12 +544,15 @@ impl Stats {
         let listener = &library.listener;
         let mut stats = Self::default();
         let start = period.start(now);
-        let first_echo = listener
-            .listens
-            .iter()
-            .filter(|item| item.played_at <= now && listener.tracks.contains_key(&item.track_id))
-            .map(|item| item.played_at)
-            .min();
+        let mut first_echo = None;
+        for item in listener.listens.iter() {
+            if item.played_at <= now
+                && first_echo.is_none_or(|first| item.played_at < first)
+                && listener.tracks.contains_key(item.track_id.as_ref())
+            {
+                first_echo = Some(item.played_at);
+            }
+        }
         let activity_start = if period == Period::All {
             first_echo.unwrap_or(now)
         } else {
@@ -291,7 +569,7 @@ impl Stats {
             if item.played_at < start || item.played_at > now {
                 continue;
             }
-            let Some(track) = listener.tracks.get(&item.track_id) else {
+            let Some(track) = listener.tracks.get(item.track_id.as_ref()) else {
                 continue;
             };
             let local = local_time(item.played_at);
@@ -319,7 +597,7 @@ impl Stats {
                 stats.hours[time.weekday().num_days_from_monday() as usize]
                     [time.hour() as usize] += 1;
             }
-            tracks.entry(item.track_id.as_str()).or_default()[bucket] += 1;
+            tracks.entry(item.track_id.as_ref()).or_default()[bucket] += 1;
             if stats.count > history_page * HISTORY_PAGE && stats.history.len() < HISTORY_PAGE {
                 stats.history.push((track.clone(), item.played_at));
             }
@@ -438,6 +716,21 @@ impl Stats {
     }
 }
 
+fn listener_stats(
+    library: &Library,
+    period: Period,
+    now: u64,
+    page: usize,
+) -> (Stats, usize) {
+    let stats = Stats::build(library, period, now, page);
+    let last_page = stats.count.div_ceil(HISTORY_PAGE).saturating_sub(1);
+    if page > last_page {
+        (Stats::build(library, period, now, last_page), last_page)
+    } else {
+        (stats, page)
+    }
+}
+
 fn elapsed_label(seconds: u64) -> String {
     match seconds {
         0..=59 => "Just now".to_owned(),
@@ -459,9 +752,9 @@ fn count_label(n: usize) -> String {
     displayed
 }
 
-fn normalized_profile_image(path: &Path, kind: ProfileImage) -> anyhow::Result<Vec<u8>> {
+fn read_profile_image(path: &Path, kind: ProfileImage) -> anyhow::Result<PickedProfileImage> {
     use anyhow::{Context as _, ensure};
-    use image::ImageDecoder;
+    use image::{AnimationDecoder, ImageDecoder};
     const MAX_BYTES: u64 = 20 * 1024 * 1024;
     let mut input = Vec::new();
     std::fs::File::open(path)?
@@ -471,6 +764,33 @@ fn normalized_profile_image(path: &Path, kind: ProfileImage) -> anyhow::Result<V
         input.len() as u64 <= MAX_BYTES,
         "Choose an image smaller than 20 MB"
     );
+    if kind == ProfileImage::Banner && input.starts_with(b"GIF8") {
+        let mut decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&input))?;
+        let dimensions @ (width, height) = decoder.dimensions();
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(2048);
+        limits.max_image_height = Some(2048);
+        limits.max_alloc = Some(48 * 1024 * 1024);
+        decoder
+            .set_limits(limits)
+            .context("Choose a GIF no larger than 2048 × 2048")?;
+        let mut pixels = 0;
+        for frame in decoder.into_frames() {
+            pixels += u64::from(width) * u64::from(height);
+            ensure!(
+                pixels <= 32_000_000,
+                "Choose a GIF with smaller dimensions or fewer frames"
+            );
+            frame.context("Could not read this GIF")?;
+        }
+        ensure!(pixels > 0, "This GIF contains no frames");
+        return Ok(PickedProfileImage::Banner {
+            bytes: input,
+            format: gpui::ImageFormat::Gif,
+            dimensions,
+        });
+    }
+
     let mut decoder = image::ImageReader::new(std::io::Cursor::new(input)).with_guessed_format()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
@@ -486,24 +806,58 @@ fn normalized_profile_image(path: &Path, kind: ProfileImage) -> anyhow::Result<V
     if let Some(orientation) = orientation {
         photo.apply_orientation(orientation);
     }
-    let (width, height) = match kind {
-        ProfileImage::Avatar => (192, 192),
-        ProfileImage::Banner => (1920, 420),
-    };
-    let crop_width = photo.width().min((photo.height() * width / height).max(1));
-    let crop_height = photo.height().min((photo.width() * height / width).max(1));
-    let cropped = photo
-        .crop_imm(
-            (photo.width() - crop_width) / 2,
-            (photo.height() - crop_height) / 2,
-            crop_width,
-            crop_height,
-        )
-        .resize_exact(width, height, image::imageops::FilterType::Triangle)
-        .to_rgb8();
+    let filter = image::imageops::FilterType::Triangle;
+    let output = match kind {
+        ProfileImage::Avatar => {
+            let side = photo.width().min(photo.height());
+            photo
+                .crop_imm(
+                    (photo.width() - side) / 2,
+                    (photo.height() - side) / 2,
+                    side,
+                    side,
+                )
+                .resize_exact(192, 192, filter)
+        }
+        ProfileImage::Banner if photo.width().max(photo.height()) > 1920 => {
+            photo.resize(1920, 1920, filter)
+        }
+        ProfileImage::Banner => photo,
+    }
+    .into_rgb8();
+    let dimensions = output.dimensions();
     let mut bytes = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 88).encode_image(&cropped)?;
-    Ok(bytes)
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 88).encode_image(&output)?;
+    Ok(match kind {
+        ProfileImage::Avatar => PickedProfileImage::Avatar(bytes),
+        ProfileImage::Banner => PickedProfileImage::Banner {
+            bytes,
+            format: gpui::ImageFormat::Jpeg,
+            dimensions,
+        },
+    })
+}
+
+fn banner_height(profile_width: f32) -> f32 {
+    if profile_width < 610. { 134. } else { 155. }
+}
+
+fn banner_cover(
+    source: &BannerSource,
+    aspect: f32,
+    position: [f32; 2],
+    reduce_motion: bool,
+) -> AnyElement {
+    let width = (source.aspect / aspect).max(1.);
+    let height = (aspect / source.aspect).max(1.);
+    div()
+        .absolute()
+        .w(relative(width))
+        .h(relative(height))
+        .left(relative((1. - width) * position[0]))
+        .top(relative((1. - height) * position[1]))
+        .child(source.picture(ObjectFit::Fill, reduce_motion))
+        .into_any_element()
 }
 
 fn section_heading(
@@ -513,11 +867,11 @@ fn section_heading(
 ) -> Div {
     home::surface()
         .min_w_0()
-        .px(px(17.))
-        .py(px(11.))
+        .px(px(16.))
+        .py(px(14.))
         .flex()
         .flex_col()
-        .gap(px(9.))
+        .gap(px(11.))
         .child(
             div()
                 .flex()
@@ -552,6 +906,62 @@ fn section_heading(
 
 fn section(title: &'static str, subtitle: impl Into<SharedString>) -> Div {
     section_heading(title, subtitle, None)
+}
+
+fn profile_inset() -> Div {
+    div()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgba(accent_rgba(0x19)))
+        .bg(rgba((palette().panel << 8) | 0xad))
+}
+
+fn empty_message(icon: Icon, title: &'static str, detail: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(11.))
+        .child(
+            div()
+                .size(px(34.))
+                .flex_shrink_0()
+                .rounded(px(9.))
+                .bg(rgba(accent_rgba(0x19)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(draw_icon(icon, 17., rgb(palette().accent).into())),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(text_px(14.))
+                        .line_height(px(17.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(text_px(12.))
+                        .line_height(px(16.))
+                        .text_color(rgb(palette().muted))
+                        .child(detail.into()),
+                ),
+        )
+}
+
+fn empty_panel(icon: Icon, title: &'static str, detail: &'static str) -> Div {
+    profile_inset()
+        .flex_1()
+        .flex()
+        .items_center()
+        .p(px(12.))
+        .child(empty_message(icon, title, detail))
 }
 
 fn duration_label(seconds: u64) -> String {
@@ -951,6 +1361,15 @@ fn activity_graph(
     };
     let buckets = &series[..period.activity_buckets()];
     let peak = buckets.iter().copied().max().unwrap_or(0);
+    if show_time && peak == 0 {
+        return section_heading("Echo activity", "Estimated listening time", Some(toggle)).child(
+            empty_panel(
+                Icon::Clock,
+                "No track lengths available",
+                "Switch to Echoes to see activity for this period.",
+            ),
+        );
+    }
     let unit = if show_time { 60 } else { 1 };
     let step = chart_step(peak.div_ceil(unit)) * unit;
     let axis_width = if show_time && step >= 900 {
@@ -1021,30 +1440,6 @@ fn activity_graph(
                     .flex_1()
                     .min_h(px(113.))
                     .child(line_chart(buckets, step * 4, true, active))
-                    .when(peak == 0, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    div()
-                                        .rounded_full()
-                                        .px_3()
-                                        .py_1()
-                                        .bg(rgb(palette().panel))
-                                        .text_xs()
-                                        .text_color(rgb(palette().muted))
-                                        .child(if show_time {
-                                            "No track lengths available"
-                                        } else {
-                                            "No echoes in this period"
-                                        }),
-                                ),
-                        )
-                    })
                     .when(stats.count > 0, |el| {
                         el.child(div().absolute().inset_0().mx(px(5.)).flex().children(
                             (0..buckets.len()).map(|bucket| {
@@ -1119,58 +1514,54 @@ fn activity_graph(
 }
 
 fn habit_color(echoes: usize, peak: usize) -> gpui::Rgba {
-    let alpha = if echoes == 0 {
-        0x0e
-    } else {
-        32 + (echoes as f32 / peak as f32).sqrt().mul_add(181., 0.) as u8
-    };
+    if echoes == 0 {
+        return rgba((palette().text << 8) | 0x12);
+    }
+    let alpha = 43 + (echoes as f32 / peak as f32).sqrt().mul_add(187., 0.) as u8;
     rgba(accent_rgba(alpha))
 }
 
 fn listening_habit(stats: &Stats, period: Period, now: u64) -> Div {
     let days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-    let period_label = if period == Period::Week {
+    let subtitle = if period == Period::Week {
         "Last 7 days · local time"
     } else {
         "By weekday · local time"
     };
+    let peak = stats.hours.iter().flatten().copied().max().unwrap_or(0);
     let Some((first, now)) = stats
         .observed_from
         .and_then(local_time)
         .zip(local_time(now))
+        .filter(|_| peak > 0)
     else {
-        return section("Listening habit", period_label)
-            .min_h(px(202.))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(palette().muted))
-                    .child("Your listening pattern appears after your first echo."),
-            );
+        return section("Listening habit", subtitle).child(empty_panel(
+            Icon::Clock,
+            "No hourly activity",
+            "Listening patterns appear as echoes are recorded.",
+        ));
     };
-    let peak = stats.hours.iter().flatten().copied().max().unwrap_or(0);
-    if peak == 0 {
-        return section("Listening habit", period_label)
-            .min_h(px(202.))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(palette().muted))
-                    .child("No listening recorded in this period."),
-            );
-    }
-    let active_days = stats.hours.map(|row| row.iter().any(|&count| count > 0));
-    let active_slots = stats
-        .hours
-        .iter()
-        .flatten()
-        .filter(|&&count| count > 0)
-        .count();
-    let compact = active_days.iter().filter(|&&active| active).count() <= 2 || active_slots <= 6;
 
     let first = first.naive_local();
     let now = now.naive_local();
-    let today = now.date().weekday().num_days_from_monday() as usize;
+    let today = now.weekday().num_days_from_monday() as usize;
+    let first_day = if period == Period::Week {
+        (today + 1) % 7
+    } else {
+        0
+    };
+    let ordered_days = (0..7).map(|i| (first_day + i) % 7);
+    let active_days: Vec<_> = ordered_days
+        .clone()
+        .filter(|&day| stats.hours[day].iter().any(|&count| count > 0))
+        .collect();
+    let sparse = active_days.len() <= 2;
+    let subtitle = if sparse {
+        "Active days · local time"
+    } else {
+        subtitle
+    };
+
     let mut observed = [[false; 24]; 7];
     for days_ago in 0..if period == Period::Week { 7 } else { 8 } {
         let date = now.date() - chrono::Days::new(days_ago);
@@ -1181,102 +1572,128 @@ fn listening_habit(stats: &Stats, period: Period, now: u64) -> Div {
             *slot |= start <= now && end > first;
         }
     }
-
-    let first_day = if period == Period::Week {
-        (today + 1) % 7
+    let rows: Vec<_> = if sparse {
+        active_days
     } else {
-        0
-    };
-    let rows: Vec<_> = (0..7)
-        .map(|i| (first_day + i) % 7)
-        .filter(|&day| {
-            if compact {
-                active_days[day]
-            } else {
+        ordered_days
+            .filter(|&day| {
                 observed[day].iter().any(|&visible| visible)
-            }
-        })
-        .collect();
-    let seen = |hour: usize| {
-        rows.iter()
-            .any(|&day| observed[day][hour] || stats.hours[day][hour] > 0)
+                    || stats.hours[day].iter().any(|&count| count > 0)
+            })
+            .collect()
     };
-    let occupied = |hour| rows.iter().any(|&day| stats.hours[day][hour] > 0);
-    let first_seen = (0..24).find(|&hour| seen(hour)).unwrap_or(0);
-    let last_seen = (0..24).rev().find(|&hour| seen(hour)).unwrap_or(23);
-    let (from, to) = if compact {
-        let first_echo = (0..24).find(|&hour| occupied(hour)).unwrap_or(first_seen);
-        let last_echo = (0..24)
-            .rev()
-            .find(|&hour| occupied(hour))
-            .unwrap_or(last_seen);
-        (
-            first_echo.saturating_sub(1).max(first_seen),
-            (last_echo + 1).min(last_seen),
-        )
-    } else {
-        (first_seen, last_seen)
-    };
-    let columns = to - from + 1;
-    let cell_height = match rows.len() {
-        1 => 26.,
-        2 => 21.,
-        3..=4 => 16.,
-        _ => 12.,
-    };
-    let tick_stride = match columns {
-        1..=7 => 1,
-        8..=13 => 2,
-        _ => 3,
-    };
+    let peak_slot = rows.iter().rev().find_map(|&day| {
+        stats.hours[day]
+            .iter()
+            .rposition(|&count| count == peak)
+            .map(|hour| (day, hour))
+    });
+    let tied = stats
+        .hours
+        .iter()
+        .flatten()
+        .filter(|&&count| count == peak)
+        .count()
+        > 1;
+
     let scale = div()
         .flex()
+        .flex_shrink_0()
         .items_center()
         .gap(px(3.))
         .pt(px(3.))
-        .text_size(text_px(9.5))
+        .text_size(text_px(10.))
         .text_color(rgb(palette().muted))
         .child("Low")
-        .children([0, 1, 4, 9, 16].map(|count| {
+        .children([1, 4, 9, 16].map(|count| {
             div()
                 .size(px(7.))
-                .rounded(px(1.6))
+                .rounded(px(2.))
                 .bg(habit_color(count, 16))
         }))
         .child("High")
         .into_any_element();
-    let subtitle = if compact {
-        "Active days · local time"
-    } else {
-        period_label
-    };
-    let label_column = || div().w(px(28.)).flex_shrink_0();
-    let grid_row = || div().flex().items_center().gap(px(3.));
-    section_heading("Listening habit", subtitle, Some(scale))
-        .min_h(px(202.))
-        .child(
-            div()
-                .w_full()
-                .max_w(px(28. + columns.max(3) as f32 * 47.))
-                .flex()
-                .flex_col()
-                .flex_1()
-                .justify_center()
-                .gap(px(if columns <= 7 { 4. } else { 3. }))
-                .children(rows.into_iter().map(|day| {
-                    grid_row()
+    let label_column = || div().w(px(29.)).flex_shrink_0();
+    let grid_row = || div().flex().items_center().gap(px(4.));
+    let band = || div().flex_1().min_w_0().flex().gap(px(2.));
+    section_heading("Listening habit", subtitle, Some(scale)).child(
+        profile_inset()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .px(px(10.))
+            .py(px(10.))
+            .gap(px(3.))
+            .when_some(peak_slot.filter(|_| sparse), |el, (day, hour)| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .mb(px(9.))
+                        .pb(px(9.))
+                        .border_b_1()
+                        .border_color(rgb(palette().border))
                         .child(
-                            label_column()
-                                .text_size(text_px(11.))
-                                .line_height(px(13.))
-                                .text_color(rgb(palette().muted))
-                                .child(days[day]),
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .child(
+                                    div()
+                                        .text_size(text_px(11.))
+                                        .line_height(px(13.))
+                                        .text_color(rgb(palette().muted))
+                                        .child(if tied {
+                                            "One of the peak hours"
+                                        } else {
+                                            "Peak hour"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(text_px(17.))
+                                        .line_height(px(20.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!("{} · {hour:02}:00", days[day])),
+                                ),
                         )
-                        .children((from..=to).map(|hour| {
-                            let cell = div().flex_1().min_w_0().h(px(cell_height));
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .px(px(8.))
+                                .py(px(4.))
+                                .bg(rgba(accent_rgba(0x20)))
+                                .text_size(text_px(11.))
+                                .text_color(rgb(palette().accent))
+                                .child(echo_count(peak)),
+                        ),
+                )
+            })
+            .children(rows.into_iter().map(|day| {
+                grid_row()
+                    .child(
+                        label_column()
+                            .text_size(text_px(11.))
+                            .line_height(px(13.))
+                            .text_color(rgb(palette().muted))
+                            .child(days[day]),
+                    )
+                    .children((0..4).map(|group| {
+                        band().children((group * 6..group * 6 + 6).map(|hour| {
+                            let cell = div()
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(if sparse { 20. } else { 12. }))
+                                .rounded(px(2.5));
                             let count = stats.hours[day][hour];
                             if !observed[day][hour] && count == 0 {
-                                return cell.into_any_element();
+                                return cell
+                                    .bg(rgba((palette().text << 8) | 0x07))
+                                    .into_any_element();
                             }
                             let current = period == Period::Week
                                 && day == today
@@ -1288,39 +1705,28 @@ fn listening_habit(stats: &Stats, period: Period, now: u64) -> Div {
                                 if current { " so far" } else { "" }
                             );
                             cell.id(("profile-hour", day * 24 + hour))
-                                .rounded(px(if columns <= 7 { 4. } else { 2.4 }))
                                 .bg(habit_color(count, peak))
                                 .when(current, |el| {
-                                    el.border_1().border_color(rgba(accent_rgba(0x64)))
+                                    el.border_1().border_color(rgba(accent_rgba(0x74)))
                                 })
+                                .hover(|el| el.bg(rgb(palette().accent_hover)))
                                 .tooltip(move |_, cx| {
                                     cx.new(|_| settings::SidebarTooltip(label.clone())).into()
                                 })
                                 .into_any_element()
                         }))
-                }))
-                .child(
-                    grid_row()
-                        .pt(px(4.))
-                        .child(label_column())
-                        .children((from..=to).map(|hour| {
-                            let tick = div()
-                                .flex_1()
-                                .min_w_0()
-                                .h(px(13.))
-                                .flex()
-                                .justify_center()
-                                .text_size(text_px(10.))
-                                .line_height(px(13.))
-                                .text_color(rgb(palette().muted));
-                            if (hour - from) % tick_stride == 0 {
-                                tick.child(format!("{hour:02}"))
-                            } else {
-                                tick
-                            }
-                        })),
-                ),
-        )
+                    }))
+            }))
+            .child(grid_row().pt(px(4.)).child(label_column()).children(
+                ["00:00", "06:00", "12:00", "18:00"].map(|label| {
+                    band()
+                        .text_size(text_px(11.))
+                        .line_height(px(13.))
+                        .text_color(rgb(palette().muted))
+                        .child(label)
+                }),
+            )),
+    )
 }
 
 fn paint_genre_ring(
@@ -1672,7 +2078,7 @@ fn genre_visual(
 
 fn genre_graph(stats: &Stats, narrow: bool, selected: Option<usize>, cx: &Context<Desk>) -> Div {
     let total: usize = stats.genres.iter().map(|(_, genre)| genre.echoes).sum();
-    let description = if stats.count == total && total != 0 {
+    let description = if stats.count == total || total == 0 {
         "Share of echoes by genre".to_owned()
     } else {
         format!(
@@ -1682,12 +2088,11 @@ fn genre_graph(stats: &Stats, narrow: bool, selected: Option<usize>, cx: &Contex
         )
     };
     if total == 0 {
-        return section("Genre spread", description).min_h(px(202.)).child(
-            div()
-                .text_sm()
-                .text_color(rgb(palette().muted))
-                .child("Genre information appears here as it becomes available."),
-        );
+        return section("Genre spread", description).child(empty_panel(
+            Icon::Grid,
+            "No genre data yet",
+            "Tracks with known genres will appear here.",
+        ));
     }
     section("Genre spread", description)
         .min_h(px(202.))
@@ -1754,7 +2159,7 @@ fn metric(
                         .child(label),
                 ),
         )
-        .when(show_chart, |el| {
+        .when(show_chart && values.iter().any(|&value| value > 0), |el| {
             el.child(
                 div()
                     .w(relative(0.29))
@@ -1809,18 +2214,18 @@ fn rank_bar(count: usize, max: usize) -> Div {
 }
 
 fn profile_list_row(kind: &'static str, index: usize) -> Stateful<Div> {
-    div()
+    profile_inset()
         .id((kind, index))
-        .h(px(43.))
-        .px(px(7.))
+        .h(px(44.))
+        .px(px(8.))
         .flex()
         .items_center()
         .gap(px(9.))
-        .when(index > 0, |el| {
-            el.border_t_1().border_color(rgb(palette().border))
-        })
         .cursor_pointer()
-        .hover(|el| el.bg(rgb(palette().hover)))
+        .hover(|el| {
+            el.bg(rgb(palette().hover))
+                .border_color(rgba(accent_rgba(0x3d)))
+        })
 }
 
 fn profile_list_position(index: usize) -> Div {
@@ -1830,7 +2235,7 @@ fn profile_list_position(index: usize) -> Div {
         .text_xs()
         .text_center()
         .text_color(rgb(palette().muted))
-        .child(format!("{:02}", index + 1))
+        .child((index + 1).to_string())
 }
 
 fn profile_list_title(title: impl Into<SharedString>, subtitle: Option<SharedString>) -> Div {
@@ -2275,7 +2680,7 @@ impl Desk {
         let avatar = self.listener_view.avatar.get_or_insert_with(|| {
             Arc::new(gpui::Image::from_bytes(
                 gpui::ImageFormat::Jpeg,
-                bytes.clone(),
+                bytes.bytes().to_vec(),
             ))
         });
         img(avatar.clone())
@@ -2336,9 +2741,11 @@ impl Desk {
         if self
             .edit(move |library| {
                 let listener = Arc::make_mut(&mut library.listener);
-                listener.tracks.insert(id.clone(), track);
+                if listener.tracks.get(&id) != Some(&track) {
+                    listener.tracks.insert(id.clone(), track);
+                }
                 listener.listens.push(Listen {
-                    track_id: id,
+                    track_id: id.into(),
                     played_at,
                 });
                 Ok(())
@@ -2379,7 +2786,7 @@ impl Desk {
             .iter()
             .rev()
             .filter(|echo| echo.played_at >= start)
-            .filter_map(|echo| library.listener.tracks.get(&echo.track_id))
+            .filter_map(|echo| library.listener.tracks.get(echo.track_id.as_ref()))
             .filter(|track| seen_tracks.insert(track.id.as_str()))
             .take(24)
             .filter(|track| recording_genre(library, &track.id).is_none())
@@ -2476,12 +2883,35 @@ impl Desk {
         }
         if self
             .edit(|library| {
-                Arc::make_mut(&mut library.listener).avatar.clear();
+                Arc::make_mut(&mut library.listener).avatar = Default::default();
                 Ok(())
             })
             .is_some()
         {
-            self.listener_view.avatar = None;
+            self.clear_profile_avatar();
+        }
+    }
+
+    fn clear_profile_avatar(&mut self) {
+        if let Some(avatar) = self.listener_view.avatar.take() {
+            self.listener_view.retired_images.push(BannerPicture::Still(avatar));
+        }
+    }
+
+    fn clear_profile_banner(&mut self) {
+        if let Some(source) = self.listener_view.banner.take() {
+            self.listener_view.retired_images.push(source.picture);
+        }
+    }
+
+    pub(super) fn update_profile_media(&mut self, window: &mut Window, cx: &mut App) {
+        for picture in self.listener_view.retired_images.drain(..) {
+            picture.release(window, cx);
+        }
+        if self.page != Page::Profile
+            && let Some(BannerSource { picture: BannerPicture::Gif(player), .. }) = &self.listener_view.banner
+        {
+            player.borrow_mut().stop(window, false);
         }
     }
 
@@ -2494,7 +2924,7 @@ impl Desk {
                 })
                 .is_some()
         {
-            self.listener_view.banner = None;
+            self.clear_profile_banner();
         }
     }
 
@@ -2505,7 +2935,8 @@ impl Desk {
         let candidates = collage_candidates(&self.library.data, unix_time());
         if candidates.len() < 2 {
             self.add_notification(
-                "Listen to tracks with different cover art to create a collage.".into(),
+                "Listen to tracks with at least two different covers to create an amalgamation."
+                    .into(),
             );
             return;
         }
@@ -2531,16 +2962,18 @@ impl Desk {
                     Ok(bytes) => {
                         if s.edit(|library| {
                             let listener = Arc::make_mut(&mut library.listener);
-                            listener.banner_collage = bytes;
+                            listener.banner_collage = bytes.into();
                             listener.banner_style = Some(ListenerBanner::Collage);
                             Ok(())
                         })
                         .is_some()
                         {
-                            s.listener_view.banner = None;
+                            s.clear_profile_banner();
                         }
                     }
-                    Err(error) => s.add_notification(format!("Could not create collage. {error}")),
+                    Err(error) => {
+                        s.add_notification(format!("Could not create the amalgamation. {error}"))
+                    }
                 }
                 cx.notify();
             });
@@ -2568,7 +3001,7 @@ impl Desk {
             let photo = match selected {
                 Some(Ok(path)) => Some(
                     cx.background_executor()
-                        .spawn(async move { normalized_profile_image(&path, kind) })
+                        .spawn(async move { read_profile_image(&path, kind) })
                         .await,
                 ),
                 Some(Err(error)) => Some(Err(error)),
@@ -2577,24 +3010,25 @@ impl Desk {
             let _ = weak.update(cx, move |s, cx| {
                 s.listener_view.image_work = None;
                 match photo {
-                    Some(Ok(bytes)) => {
+                    Some(Ok(PickedProfileImage::Avatar(bytes))) => {
                         if s.edit(|library| {
-                            let listener = Arc::make_mut(&mut library.listener);
-                            match kind {
-                                ProfileImage::Avatar => listener.avatar = bytes,
-                                ProfileImage::Banner => {
-                                    listener.banner = bytes;
-                                    listener.banner_style = Some(ListenerBanner::Uploaded);
-                                }
-                            }
+                            Arc::make_mut(&mut library.listener).avatar = bytes.into();
                             Ok(())
                         })
                         .is_some()
                         {
-                            match kind {
-                                ProfileImage::Avatar => s.listener_view.avatar = None,
-                                ProfileImage::Banner => s.listener_view.banner = None,
-                            }
+                            s.clear_profile_avatar();
+                        }
+                    }
+                    Some(Ok(PickedProfileImage::Banner { bytes, format, dimensions })) => {
+                        if s.page == Page::Profile && s.dialog.is_none() {
+                            let source = BannerSource::new(bytes.into(), format, dimensions);
+                            s.feedback.clear();
+                            s.dialog = Some(Dialog::ProfileBannerCrop(BannerCrop::new(
+                                source,
+                                BANNER_CENTER,
+                                false,
+                            )));
                         }
                     }
                     Some(Err(error)) => {
@@ -2608,21 +3042,308 @@ impl Desk {
         .detach();
     }
 
-    fn profile_banner(&mut self) -> Arc<gpui::Image> {
+    fn profile_banner(&mut self) -> BannerSource {
+        const DEFAULT: &[u8] = include_bytes!("../../assets/profile-banner.jpg");
         let listener = &self.library.data.listener;
         self.listener_view
             .banner
             .get_or_insert_with(|| {
                 let bytes = match listener.active_banner() {
-                    ListenerBanner::Default => {
-                        include_bytes!("../../assets/profile-banner.jpg").to_vec()
-                    }
-                    ListenerBanner::Uploaded => listener.banner.clone(),
-                    ListenerBanner::Collage => listener.banner_collage.clone(),
+                    ListenerBanner::Default => DEFAULT.into(),
+                    ListenerBanner::Uploaded => listener.banner.bytes(),
+                    ListenerBanner::Collage => listener.banner_collage.bytes(),
                 };
-                Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Jpeg, bytes))
+                BannerSource::saved(bytes)
+                    .unwrap_or_else(|| BannerSource::saved(DEFAULT.into()).unwrap())
             })
             .clone()
+    }
+
+    pub(super) fn reposition_listener_banner(&mut self) {
+        if self.listener_view.image_work.is_none()
+            && self.library.data.listener.active_banner() == ListenerBanner::Uploaded
+        {
+            let position = self
+                .library
+                .data
+                .listener
+                .banner_position
+                .unwrap_or(BANNER_CENTER);
+            let source = self.profile_banner();
+            self.feedback.clear();
+            self.dialog = Some(Dialog::ProfileBannerCrop(BannerCrop::new(
+                source, position, true,
+            )));
+        }
+    }
+
+    pub(crate) fn cancel_listener_banner_crop(&mut self) {
+        if let Some(Dialog::ProfileBannerCrop(crop)) = self.dialog.take()
+            && !crop.existing
+        {
+            self.listener_view.retired_images.push(crop.source.picture);
+        }
+        self.feedback.clear();
+    }
+
+    pub(crate) fn save_listener_banner_crop(&mut self) {
+        let Some(Dialog::ProfileBannerCrop(crop)) = self.dialog.as_ref().cloned() else {
+            return;
+        };
+        if self
+            .edit(|library| {
+                let listener = Arc::make_mut(&mut library.listener);
+                if !crop.existing {
+                    listener.banner = crop.source.bytes.clone().into();
+                }
+                listener.banner_position = Some(crop.position);
+                listener.banner_style = Some(ListenerBanner::Uploaded);
+                Ok(())
+            })
+            .is_some()
+        {
+            if !crop.existing {
+                self.clear_profile_banner();
+                self.listener_view.banner = Some(crop.source);
+            }
+            self.dialog = None;
+        }
+    }
+
+    pub(super) fn render_banner_crop(
+        &self,
+        crop: BannerCrop,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let viewport = window.viewport_size();
+        let profile_width =
+            (f32::from(viewport.width) / UI_SCALE - self.sidebar_width(window)).max(1.);
+        let aspect = profile_width / banner_height(profile_width);
+        let editor_width = (viewport.width - px(64.)).min(px(720.));
+        let editor_height = (viewport.height - px(185.)).clamp(px(95.), px(320.));
+        let photo_width = editor_width.min(editor_height * crop.source.aspect);
+        let photo_height = photo_width / crop.source.aspect;
+        let frame = size(
+            photo_width.min(photo_height * aspect),
+            photo_height.min(photo_width / aspect),
+        );
+        let overflow = [photo_width - frame.width, photo_height - frame.height];
+        let offset = point(
+            overflow[0] * crop.position[0],
+            overflow[1] * crop.position[1],
+        );
+        let movable = overflow.iter().any(|&length| length > px(1.));
+        let photo_bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
+        let measure = photo_bounds.clone();
+        let shade = || div().absolute().bg(rgba(0x06060bb3));
+        let caption = if movable {
+            "Drag the frame to choose what appears in your profile."
+        } else {
+            "This image already fits the profile banner."
+        };
+        let reduce_motion = self.library.data.lyrics.reduce_motion;
+        let preview = div()
+            .id("profile-banner-crop-photo")
+            .relative()
+            .w(photo_width)
+            .h(photo_height)
+            .overflow_hidden()
+            .child(crop.source.picture(ObjectFit::Contain, reduce_motion))
+            .child(
+                canvas(
+                    move |bounds, _, _| measure.set(Some(bounds)),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(shade().left_0().right_0().top_0().h(offset.y))
+            .child(
+                shade()
+                    .left_0()
+                    .right_0()
+                    .top(offset.y + frame.height)
+                    .bottom_0(),
+            )
+            .child(shade().top_0().bottom_0().left_0().w(offset.x))
+            .child(
+                shade()
+                    .top_0()
+                    .bottom_0()
+                    .left(offset.x + frame.width)
+                    .right_0(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(offset.x)
+                    .top(offset.y)
+                    .w(frame.width)
+                    .h(frame.height)
+                    .border_2()
+                    .border_color(rgb(palette().accent)),
+            )
+            .when(movable, |mut el| {
+                el.style().mouse_cursor = Some(if crop.drag.is_some() {
+                    gpui::CursorStyle::ClosedHand
+                } else {
+                    gpui::CursorStyle::OpenHand
+                });
+                el.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
+                        if let Some(Dialog::ProfileBannerCrop(current)) = &mut s.dialog
+                            && let Some(photo_bounds) = photo_bounds.get()
+                        {
+                            let target = event.position - photo_bounds.origin;
+                            let selected = Bounds {
+                                origin: offset,
+                                size: frame,
+                            };
+                            if !selected.contains(&target) {
+                                let centered =
+                                    [target.x - frame.width * 0.5, target.y - frame.height * 0.5];
+                                for (axis, position) in current.position.iter_mut().enumerate() {
+                                    if overflow[axis] > px(1.) {
+                                        *position = (centered[axis] / overflow[axis]).clamp(0., 1.);
+                                    }
+                                }
+                            }
+                            current.drag = Some((event.position, current.position));
+                            cx.notify();
+                        }
+                    }),
+                )
+            });
+        let release =
+            |s: &mut Self, _: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>| {
+                if let Some(Dialog::ProfileBannerCrop(crop)) = &mut s.dialog
+                    && crop.drag.take().is_some()
+                {
+                    cx.notify();
+                }
+            };
+        let control = |id: &'static str, label: &'static str, primary: bool| {
+            div()
+                .id(id)
+                .px(px(12.))
+                .py(px(7.))
+                .rounded(px(6.))
+                .text_sm()
+                .cursor_pointer()
+                .when(!primary, |el| el.hover(|el| el.bg(rgb(palette().hover))))
+                .when(primary, |el| {
+                    el.bg(rgb(palette().accent))
+                        .text_color(rgb(palette().on_accent))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .hover(|el| el.bg(rgb(palette().accent_hover)))
+                })
+                .child(label)
+        };
+        div()
+            .id("profile-banner-crop")
+            .w(editor_width + px(36.))
+            .max_w_full()
+            .p(px(18.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgb(palette().outline))
+            .bg(rgb(palette().modal))
+            .shadow_2xl()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_move(cx.listener(move |s, event: &gpui::MouseMoveEvent, _, cx| {
+                if let Some(Dialog::ProfileBannerCrop(crop)) = &mut s.dialog
+                    && let Some((origin, initial)) = crop.drag
+                    && event.dragging()
+                {
+                    let delta = event.position - origin;
+                    for (axis, distance) in [delta.x, delta.y].into_iter().enumerate() {
+                        if overflow[axis] > px(1.) {
+                            crop.position[axis] =
+                                (initial[axis] + distance / overflow[axis]).clamp(0., 1.);
+                        }
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(release))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(release))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Position profile background"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(palette().muted))
+                            .child(caption),
+                    ),
+            )
+            .child(
+                div()
+                    .h(editor_height)
+                    .rounded(px(7.))
+                    .bg(rgb(palette().panel))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(preview),
+            )
+            .when(!self.feedback.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0xff8e88))
+                        .child(self.feedback.clone()),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(div().when(movable, |el| {
+                        el.child(control("profile-banner-center", "Center", false).on_click(
+                            cx.listener(|s, _, _, cx| {
+                                if let Some(Dialog::ProfileBannerCrop(crop)) = &mut s.dialog {
+                                    crop.position = BANNER_CENTER;
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.))
+                            .child(control("profile-banner-cancel", "Cancel", false).on_click(
+                                cx.listener(|s, _, _, cx| {
+                                    s.cancel_listener_banner_crop();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                control("profile-banner-save", "Save background", true).on_click(
+                                    cx.listener(|s, _, _, cx| {
+                                        s.save_listener_banner_crop();
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn listener_track_row(
@@ -2679,6 +3400,8 @@ impl Desk {
     fn switch_profile_tab(&mut self, tab: ProfileTab) {
         if self.listener_view.tab != tab {
             self.listener_view.tab = tab;
+            self.listener_view.transition =
+                (!self.library.data.lyrics.reduce_motion).then(Instant::now);
             self.listener_view.activity_hover = None;
             self.listener_view.reset_genre_preview();
             if self.listener_view.history_page != 0 {
@@ -2686,6 +3409,18 @@ impl Desk {
                 self.listener_view.invalidate();
             }
             self.scroll.set_offset(point(px(0.), px(0.)));
+        }
+    }
+
+    fn set_profile_period(&mut self, period: Period) {
+        if self.listener_view.period != period {
+            self.listener_view.period = period;
+            self.listener_view.history_page = 0;
+            self.listener_view.invalidate();
+            self.listener_view.reset_genre_preview();
+            self.listener_view.transition =
+                (!self.library.data.lyrics.reduce_motion).then(Instant::now);
+            self.backfill_listener_genres();
         }
     }
 
@@ -2702,8 +3437,9 @@ impl Desk {
             .rounded_full()
             .flex_shrink_0()
             .border_1()
-            .border_color(rgba(accent_rgba(0x9a)))
+            .border_color(rgba(accent_rgba(0x75)))
             .bg(rgb(palette().panel))
+            .shadow_md()
             .cursor_pointer()
             .hover(|el| el.border_color(rgb(palette().accent)))
             .tooltip(move |_, cx| {
@@ -2769,20 +3505,32 @@ impl Desk {
             div()
                 .id("profile-name")
                 .min_w_0()
-                .truncate()
+                .flex()
+                .items_center()
+                .gap(px(9.))
                 .cursor_pointer()
-                .text_size(text_px(if narrow { 28. } else { 38. }))
-                .font_weight(FontWeight::BOLD)
                 .hover(|el| el.text_color(rgb(palette().accent)))
                 .tooltip(|_, cx| {
                     cx.new(|_| settings::SidebarTooltip("Edit profile name".into()))
                         .into()
                 })
-                .child(if username.is_empty() {
-                    "Profile".to_owned()
-                } else {
-                    username.clone()
-                })
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(text_px(if narrow { 29. } else { 40. }))
+                        .line_height(px(if narrow { 37. } else { 49. }))
+                        .font_weight(FontWeight::BOLD)
+                        .child(if username.is_empty() {
+                            "Profile".to_owned()
+                        } else {
+                            username.clone()
+                        }),
+                )
+                .child(div().flex_shrink_0().child(draw_icon(
+                    Icon::Edit,
+                    13.,
+                    rgb(palette().muted).into(),
+                )))
                 .on_click(cx.listener(move |s, _, window, cx| {
                     let mut input = Input::default();
                     input.set(username.clone(), true);
@@ -2815,7 +3563,7 @@ impl Desk {
             .flex()
             .items_center()
             .min_w_0()
-            .pr(px(38.))
+            .pr(px(114.))
             .gap(px(if narrow { 13. } else { 21. }))
             .child(avatar)
             .child(
@@ -2832,23 +3580,21 @@ impl Desk {
                             .child(name)
                             .when(editing, |el| el.child(save_name).child(cancel_name)),
                     )
-                    .child(
-                        div()
-                            .text_size(text_px(14.))
-                            .text_color(rgb(palette().muted))
-                            .child(if editing {
-                                "Enter to save · Esc to cancel"
-                            } else {
-                                "Listener profile"
-                            }),
-                    ),
+                    .when(editing, |el| {
+                        el.child(
+                            div()
+                                .text_size(text_px(13.))
+                                .text_color(rgb(palette().muted))
+                                .child("Enter to save · Esc to cancel"),
+                        )
+                    }),
             );
         let tab = self.listener_view.tab;
         let tabs = div()
             .flex()
             .min_w_0()
             .flex_wrap()
-            .gap(px(if narrow { 1. } else { 5. }))
+            .gap(px(if narrow { 2. } else { 5. }))
             .children(
                 [
                     ProfileTab::Overview,
@@ -2862,9 +3608,11 @@ impl Desk {
                     let active = tab == choice;
                     div()
                         .id(("profile-tab", choice as usize))
-                        .relative()
-                        .h(px(34.))
-                        .px(px(if narrow { 7. } else { 19. }))
+                        .h(px(32.))
+                        .px(px(if narrow { 7. } else { 15. }))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(transparent_black())
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2875,18 +3623,15 @@ impl Desk {
                         } else {
                             palette().muted
                         }))
-                        .hover(|el| el.text_color(rgb(palette().text)))
                         .when(active, |el| {
-                            el.font_weight(FontWeight::SEMIBOLD).child(
-                                div()
-                                    .absolute()
-                                    .bottom_0()
-                                    .left(px(8.))
-                                    .right(px(8.))
-                                    .h(px(3.))
-                                    .rounded_t_md()
-                                    .bg(rgb(palette().accent)),
-                            )
+                            el.font_weight(FontWeight::SEMIBOLD)
+                                .border_color(rgba(accent_rgba(0x45)))
+                                .bg(rgba(accent_rgba(0x23)))
+                        })
+                        .when(!active, |el| {
+                            el.hover(|el| {
+                                el.text_color(rgb(palette().text)).bg(rgb(palette().hover))
+                            })
                         })
                         .child(choice.label())
                         .on_click(cx.listener(move |s, _, _, cx| {
@@ -2903,8 +3648,8 @@ impl Desk {
             .p(px(3.))
             .rounded(px(9.))
             .border_1()
-            .border_color(rgba(0xffffff24))
-            .bg(rgba(0x1313188b))
+            .border_color(rgb(palette().border))
+            .bg(rgb(palette().panel))
             .children(
                 [Period::Week, Period::Month, Period::All]
                     .into_iter()
@@ -2924,90 +3669,99 @@ impl Desk {
                                 palette().text
                             }))
                             .when(selected, |el| el.bg(rgb(palette().accent)))
-                            .when(!selected, |el| el.hover(|el| el.bg(rgba(0xffffff16))))
+                            .when(!selected, |el| el.hover(|el| el.bg(rgb(palette().hover))))
                             .child(choice.label())
                             .on_click(cx.listener(move |s, _, _, cx| {
-                                if s.listener_view.period != choice {
-                                    s.listener_view.period = choice;
-                                    s.listener_view.history_page = 0;
-                                    s.listener_view.invalidate();
-                                    s.backfill_listener_genres();
-                                    cx.notify();
-                                }
+                                s.set_profile_period(choice);
+                                cx.notify();
                             }))
                     }),
             );
-        let filters = (tab != ProfileTab::Collections).then(|| {
-            div()
-                .when(!stacked, |el| el.pb(px(8.)))
-                .child(filters)
-                .into_any_element()
-        });
-        let tabs = Some(tabs.into_any_element());
-        let navigation = if stacked {
-            [filters, tabs]
-        } else {
-            [tabs, filters]
-        };
         let banner_style = self.library.data.listener.active_banner();
-        let default_banner = banner_style == ListenerBanner::Default;
         let banner = self.profile_banner();
+        let banner_art = if banner_style == ListenerBanner::Uploaded {
+            banner_cover(
+                &banner,
+                width / banner_height(width),
+                self.library
+                    .data
+                    .listener
+                    .banner_position
+                    .unwrap_or(BANNER_CENTER),
+                self.library.data.lyrics.reduce_motion,
+            )
+        } else {
+            banner.picture(
+                if banner_style == ListenerBanner::Collage {
+                    ObjectFit::Fill
+                } else {
+                    ObjectFit::Cover
+                },
+                self.library.data.lyrics.reduce_motion,
+            )
+        };
         let panel = palette().panel;
         let working = self.listener_view.image_work;
-        let banner_button = profile_icon_button(
-            "profile-banner-options",
-            if working == Some(ImageWork::Collage) {
-                Icon::Grid
-            } else {
-                Icon::Edit
-            },
-            match working {
-                Some(ImageWork::Collage) => "Creating listening collage…",
-                Some(ImageWork::Pick(ProfileImage::Banner)) => "Choosing a banner…",
-                _ => "Change banner",
-            },
-            cx.listener(|s, event: &ClickEvent, _, cx| {
+        let banner_button = div()
+            .id("profile-banner-options")
+            .absolute()
+            .right(px(inset))
+            .top(px(if narrow { 14. } else { 17. }))
+            .h(px(31.))
+            .px(px(9.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgba(0xffffff3a))
+            .bg(rgba(0x111119e6))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_size(text_px(13.))
+            .child(draw_icon(Icon::Edit, 13., rgb(palette().text).into()))
+            .child(match working {
+                Some(ImageWork::Collage) => "Creating…",
+                Some(ImageWork::Pick(ProfileImage::Banner)) => "Choosing…",
+                _ => "Background",
+            })
+            .when(working.is_none(), |el| {
+                el.cursor_pointer().hover(|el| el.bg(rgb(palette().hover)))
+            })
+            .on_click(cx.listener(move |s, event: &ClickEvent, window, cx| {
                 if s.listener_view.image_work.is_none() {
-                    let below = event.position() + point(px(7.), px(20.));
+                    let below = point(
+                        window.viewport_size().width - px(inset),
+                        event.position().y + px(20.),
+                    );
                     s.dialog = Some(Dialog::ProfileBanner(below));
                     cx.notify();
                 }
-            }),
-        )
-        .absolute()
-        .right(px(inset))
-        .top(px(if narrow { 14. } else { 17. }))
-        .border_color(rgba(0xffffff3a))
-        .bg(rgba(0x111119c9))
-        .when(working.is_some(), |el| el.cursor_default());
+            }));
         div()
             .relative()
             .overflow_hidden()
             .child(
                 div()
                     .absolute()
-                    .inset_0()
+                    .left_0()
+                    .right_0()
+                    .top_0()
+                    .h(px(banner_height(width)))
                     .overflow_hidden()
-                    .child(
-                        img(banner)
-                            .size_full()
-                            .object_fit(if banner_style == ListenerBanner::Collage {
-                                ObjectFit::Fill
-                            } else {
-                                ObjectFit::Cover
-                            })
-                            .when(default_banner, |el| {
-                                el.relative().top(px(29. - width * 0.11))
-                            }),
-                    )
+                    .bg(linear_gradient(
+                        105.,
+                        linear_color_stop(rgb(panel), 0.2),
+                        linear_color_stop(rgb(palette().home_glow), 1.),
+                    ))
+                    .child(banner_art)
                     .child(div().absolute().inset_0().bg(linear_gradient(
                         90.,
-                        linear_color_stop(rgb(panel), 0.),
-                        linear_color_stop(rgba((panel << 8) | 0x14), 0.56),
+                        linear_color_stop(rgba((panel << 8) | 0xf0), 0.14),
+                        linear_color_stop(rgba((panel << 8) | 0x0c), 0.82),
                     )))
                     .child(div().absolute().inset_0().bg(linear_gradient(
                         180.,
-                        linear_color_stop(rgba((panel << 8) | 0x04), 0.45),
+                        linear_color_stop(rgba((panel << 8) | 0x04), 0.47),
                         linear_color_stop(rgb(panel), 1.),
                     ))),
             )
@@ -3015,19 +3769,19 @@ impl Desk {
                 div()
                     .relative()
                     .px(px(inset))
-                    .pt(px(if narrow { 15. } else { 17. }))
+                    .pt(px(if narrow { 17. } else { 22. }))
                     .child(identity)
                     .child(
-                        div()
-                            .mt(px(if narrow { 9. } else { 8. }))
+                        home::surface()
+                            .mt(px(if narrow { 12. } else { 16. }))
+                            .p(px(5.))
                             .flex()
                             .justify_between()
                             .gap(px(6.))
                             .when(stacked, |el| el.flex_col().items_start())
-                            .when(!stacked, |el| el.items_end())
-                            .border_b_1()
-                            .border_color(rgb(palette().border))
-                            .children(navigation.into_iter().flatten()),
+                            .when(!stacked, |el| el.items_center())
+                            .child(tabs)
+                            .when(tab != ProfileTab::Collections, |el| el.child(filters)),
                     ),
             )
             .child(banner_button)
@@ -3160,6 +3914,79 @@ impl Desk {
         )
     }
 
+    fn profile_empty(&self, has_history: bool, cx: &Context<Self>) -> Div {
+        let (title, detail, action) = if has_history {
+            (
+                "No echoes in this period",
+                "Choose a wider date range to see your listening history.".to_owned(),
+                "View all time",
+            )
+        } else {
+            (
+                "Your listening starts here",
+                format!(
+                    "Play a track for at least {} seconds to record your first echo and start building your listening stats.",
+                    crate::player::MIN_LISTEN_SECONDS
+                ),
+                "Browse music",
+            )
+        };
+        home::surface()
+            .border_color(rgba(accent_rgba(0x2e)))
+            .bg(linear_gradient(
+                120.,
+                linear_color_stop(
+                    rgb(theme::mix_color(palette().card[0], palette().accent, 0.10)),
+                    0.,
+                ),
+                linear_color_stop(rgb(palette().card[1]), 0.83),
+            ))
+            .min_h(px(98.))
+            .px(px(20.))
+            .py(px(20.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                empty_message(Icon::Radio, title, detail)
+                    .min_w_0()
+                    .max_w(px(520.)),
+            )
+            .child(
+                div()
+                    .id("profile-empty-action")
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .flex_shrink_0()
+                    .px(px(12.))
+                    .py(px(7.))
+                    .rounded(px(7.))
+                    .bg(rgb(palette().accent))
+                    .text_color(rgb(palette().on_accent))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(text_px(13.))
+                    .cursor_pointer()
+                    .hover(|el| el.bg(rgb(palette().accent_hover)))
+                    .child(action)
+                    .child(draw_icon(
+                        Icon::Forward,
+                        10.,
+                        rgb(palette().on_accent).into(),
+                    ))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if has_history {
+                            s.set_profile_period(Period::All);
+                        } else {
+                            s.navigate(Page::Browse);
+                        }
+                        cx.notify();
+                    })),
+            )
+    }
+
     pub(super) fn render_listener(
         &mut self,
         compact: bool,
@@ -3184,37 +4011,65 @@ impl Desk {
         let heading = self.profile_heading(width, inset, cx);
         let dashboard = div().flex().flex_col().child(heading);
         let mut body = div()
+            .relative()
             .px(px(inset))
-            .pt(px(12.))
+            .pt(px(14.))
             .pb(px(16.))
             .flex()
             .flex_col()
-            .gap(px(11.));
+            .gap(px(13.));
+        if let Some(started) = self.listener_view.transition {
+            let t = started.elapsed().as_secs_f32() / 0.18;
+            if t < 1. && !self.library.data.lyrics.reduce_motion {
+                window.request_animation_frame();
+                self.raf_requested = true;
+                let remaining = (1. - t).powi(3);
+                body = body.top(px(5. * remaining)).opacity(1. - 0.32 * remaining);
+            } else {
+                self.listener_view.transition = None;
+            }
+        }
         if tab == ProfileTab::Collections {
             return dashboard
                 .child(body.child(self.profile_shortcuts(tab, compact, wide, window, cx)));
         }
-        if self
-            .listener_view
-            .stats
-            .as_ref()
-            .is_none_or(|(at, _)| now / 60 != *at / 60)
-        {
+        let stale = self.listener_view.stats.as_ref().is_none_or(|(at, _)| now / 60 != *at / 60);
+        if stale && self.listener_view.stats_work.is_none() {
             let page = self.listener_view.history_page;
-            let mut stats = Stats::build(&self.library.data, period, now, page);
-            if stats.history.is_empty() && page > 0 {
-                self.listener_view.history_page =
-                    stats.count.div_ceil(HISTORY_PAGE).saturating_sub(1);
-                stats = Stats::build(
-                    &self.library.data,
-                    period,
-                    now,
-                    self.listener_view.history_page,
-                );
+            if self.library.data.listener.listens.len() > 4096 {
+                let library = self.library.data.clone();
+                self.listener_view.stats_work = Some(cx.spawn(async move |weak, cx| {
+                    let (stats, page) = cx.background_executor()
+                        .spawn(async move { listener_stats(&library, period, now, page) })
+                        .await;
+                    let _ = weak.update(cx, |desk, cx| {
+                        desk.listener_view.history_page = page;
+                        desk.listener_view.stats = Some((now, Rc::new(stats)));
+                        desk.listener_view.stats_work = None;
+                        cx.notify();
+                    });
+                }));
+            } else {
+                let (stats, page) = listener_stats(&self.library.data, period, now, page);
+                self.listener_view.history_page = page;
+                self.listener_view.stats = Some((now, Rc::new(stats)));
             }
-            self.listener_view.stats = Some((now, Rc::new(stats)));
         }
-        let stats = Rc::clone(&self.listener_view.stats.as_ref().unwrap().1);
+        let Some((_, stats)) = &self.listener_view.stats else {
+            return dashboard.child(body.child(empty_panel(
+                Icon::Clock,
+                "Loading listening stats…",
+                "Reading your echo history.",
+            )));
+        };
+        let stats = Rc::clone(stats);
+        if stats.count == 0 {
+            if tab == ProfileTab::Library {
+                body = body.child(self.profile_shortcuts(tab, compact, wide, window, cx));
+            }
+            return dashboard
+                .child(body.child(self.profile_empty(stats.observed_from.is_some(), cx)));
+        }
         let bucket_count = period.activity_buckets();
         let pair = |left: AnyElement, right: AnyElement| {
             div()
@@ -3355,15 +4210,17 @@ impl Desk {
                     div()
                         .flex()
                         .gap(px(12.))
-                        .child(activity.w(relative(0.45)))
-                        .child(genres.flex_1())
-                        .child(habit.flex_1()),
+                        .child(activity.w(relative(0.42)))
+                        .child(habit.flex_1())
+                        .child(genres.flex_1()),
                 )
-            } else {
+            } else if paired {
                 body.child(activity).child(pair(
-                    genres.flex_1().into_any_element(),
                     habit.flex_1().into_any_element(),
+                    genres.flex_1().into_any_element(),
                 ))
+            } else {
+                body.child(habit).child(activity).child(genres)
             };
         } else if tab == ProfileTab::Activity {
             body = body.child(activity_graph(
@@ -3381,7 +4238,7 @@ impl Desk {
         if overview || matches!(tab, ProfileTab::Library | ProfileTab::Insights) {
             let row_limit = if overview { PROFILE_PREVIEW_ROWS } else { 6 };
             let peak = stats.tracks.first().map_or(1, |row| row.1);
-            let mut track_rows = div().flex().flex_col();
+            let mut track_rows = div().flex().flex_col().gap(px(4.));
             for (i, (track, count)) in stats.tracks.iter().take(row_limit).enumerate() {
                 track_rows = track_rows.child(self.listener_track_row(
                     i,
@@ -3393,18 +4250,11 @@ impl Desk {
                     cx,
                 ));
             }
-            if stats.tracks.is_empty() {
-                track_rows = track_rows.child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(palette().muted))
-                        .child("No tracks in this period"),
-                );
-            }
             let tracks = section_heading(
                 "Top tracks",
                 "Echoes per song",
-                overview.then(|| self.profile_more(ProfileTab::Library, "profile-more-tracks", cx)),
+                (overview && stats.tracks.len() > row_limit)
+                    .then(|| self.profile_more(ProfileTab::Library, "profile-more-tracks", cx)),
             )
             .flex_1()
             .child(track_rows);
@@ -3413,7 +4263,7 @@ impl Desk {
             let artists = section_heading(
                 "Top artists",
                 "Includes credited collaborators",
-                overview
+                (overview && stats.artists.len() > row_limit)
                     .then(|| self.profile_more(ProfileTab::Insights, "profile-more-artists", cx)),
             )
             .flex_1()
@@ -3421,6 +4271,7 @@ impl Desk {
                 div()
                     .flex()
                     .flex_col()
+                    .gap(px(4.))
                     .children(stats.artists.iter().take(row_limit).enumerate().map(
                         |(i, (artist, count))| {
                             let name = artist.name.clone();
@@ -3445,12 +4296,11 @@ impl Desk {
                         },
                     ))
                     .when(stats.artists.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(palette().muted))
-                                .child("No artists in this period"),
-                        )
+                        el.child(empty_panel(
+                            Icon::Person,
+                            "No credited artists",
+                            "Echoes with artist credits will appear here.",
+                        ))
                     }),
             );
             if overview && wide {
@@ -3482,7 +4332,7 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut rows = div().flex().flex_col();
+        let mut rows = div().flex().flex_col().gap(px(4.));
         for (index, (track, at)) in stats
             .history
             .iter()
@@ -3506,20 +4356,10 @@ impl Desk {
         let mut history = section_heading(
             "Echo history",
             "Most recent first",
-            overview.then(|| self.profile_more(ProfileTab::Activity, "profile-more-history", cx)),
+            (overview && stats.count > PROFILE_PREVIEW_ROWS)
+                .then(|| self.profile_more(ProfileTab::Activity, "profile-more-history", cx)),
         )
         .child(rows);
-        if stats.count == 0 {
-            return history.child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(palette().muted))
-                    .child(format!(
-                        "An echo is recorded after {} seconds of playback.",
-                        crate::player::MIN_LISTEN_SECONDS
-                    )),
-            );
-        }
         let history_pages = stats.count.div_ceil(HISTORY_PAGE);
         if !overview && history_pages > 1 {
             let page = self.listener_view.history_page;

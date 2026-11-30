@@ -70,9 +70,8 @@ static SOFT_LIFT_LUT: LazyLock<[u8; 256]> =
     LazyLock::new(|| std::array::from_fn(|v| (v as f32 * 1.34 + 12.).min(255.) as u8));
 
 impl TheaterArtwork {
-    pub fn new(cover: &Arc<RenderImage>, blur: Blur, amount: u16) -> Option<Self> {
-        profile_scope!("new");
-        use image::{Frame, ImageBuffer, Rgba, RgbaImage, imageops};
+    fn prepare(cover: &RenderImage) -> Option<(Arc<RenderImage>, [u32; 3])> {
+        use image::{Frame, ImageBuffer, Rgba, imageops};
         let size = cover.size(0);
         let source = ImageBuffer::<Rgba<u8>, _>::from_raw(
             size.width.0 as u32,
@@ -97,6 +96,20 @@ impl TheaterArtwork {
             let lift = |value: u8| (f32::from(value) * 0.80 + 26.).min(232.) as u32;
             (lift(r) << 16) | (lift(g) << 8) | lift(b)
         });
+        Some((Arc::new(RenderImage::new([Frame::new(small)])), colors))
+    }
+
+    pub fn new(
+        cover: &Arc<RenderImage>,
+        blur: Blur,
+        amount: u16,
+        prepared: Option<(Arc<RenderImage>, [u32; 3])>,
+    ) -> Option<Self> {
+        profile_scope!("new");
+        use image::{Frame, ImageBuffer, Rgba, RgbaImage, imageops};
+        let (preview, colors) = prepared.or_else(|| Self::prepare(cover))?;
+        let bytes = preview.as_bytes(0)?;
+        let small = ImageBuffer::<Rgba<u8>, _>::from_raw(144, 144, bytes)?;
         let amount = amount.min(160);
         let strength = f32::from(amount) / 5.5;
         let blurred = match blur {
@@ -105,14 +118,21 @@ impl TheaterArtwork {
             Blur::Directional => {
                 let src = small.as_raw();
                 let mut streaks_raw = vec![0u8; 144 * 144 * 4];
+                // Each tap's horizontal and vertical coordinates are independent.
+                // Keep the original float rounding and edge clamp on both axes.
+                let offsets = |axis_scale: f32, stride: usize| -> [[usize; 13]; 144] {
+                    std::array::from_fn(|pos| std::array::from_fn(|tap| {
+                        let step = (tap as i32 - 6) as f32 * strength / 4.;
+                        (pos as f32 + step * axis_scale).clamp(0., 143.) as usize * stride
+                    }))
+                };
+                let columns = offsets(1., 4);
+                let rows = offsets(0.45, 144 * 4);
                 for y in 0..144 {
                     for x in 0..144 {
                         let mut sum = [0_u32; 4];
-                        for tap in -6..=6 {
-                            let step = tap as f32 * strength / 4.;
-                            let sx = (x as f32 + step).clamp(0., 143.) as usize;
-                            let sy = (y as f32 + step * 0.45).clamp(0., 143.) as usize;
-                            let idx = (sy * 144 + sx) * 4;
+                        for tap in 0..13 {
+                            let idx = rows[y][tap] + columns[x][tap];
                             sum[0] += u32::from(src[idx]);
                             sum[1] += u32::from(src[idx + 1]);
                             sum[2] += u32::from(src[idx + 2]);
@@ -163,13 +183,13 @@ impl TheaterArtwork {
                 Some(base)
             }
         };
-        let resolved_ref = blurred.as_ref().unwrap_or(&small);
+        let resolved_bytes = blurred.as_ref().map_or(bytes, |image| image.as_raw());
         let mask = &*SOFT_FADE_MASK;
         let lut = &*SOFT_LIFT_LUT;
         let mut soft_raw = vec![0u8; 144 * 144 * 4];
         for ((dst, src), &smooth) in soft_raw
             .chunks_exact_mut(4)
-            .zip(resolved_ref.as_raw().chunks_exact(4))
+            .zip(resolved_bytes.chunks_exact(4))
             .zip(mask.iter())
         {
             dst[0] = lut[usize::from(src[0])];
@@ -192,7 +212,7 @@ impl TheaterArtwork {
             amount,
             image,
             soft: Arc::new(RenderImage::new([Frame::new(soft)])),
-            preview: Arc::new(RenderImage::new([Frame::new(small)])),
+            preview,
             colors,
             loaded: std::time::Instant::now(),
         })

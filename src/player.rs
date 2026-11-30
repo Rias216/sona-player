@@ -1137,10 +1137,10 @@ impl Player {
                 {
                     let sb = self.standby.take().unwrap();
                     if track.title == track.id && sb.track.title != sb.track.id {
-                        track.title = sb.track.title;
+                        track.title = sb.track.title.clone();
                     }
                     if track.artist.is_empty() && !sb.track.artist.is_empty() {
-                        track.artist = sb.track.artist;
+                        track.artist = sb.track.artist.clone();
                     }
                     let duration = if sb.duration > 0. {
                         sb.duration
@@ -1217,7 +1217,7 @@ impl Player {
                         .as_ref()
                         .is_some_and(|downloads| downloads.path(&track.id).is_some())
                 {
-                    let _ = self.warm_tx.send(track.id);
+                    let _ = self.warm_tx.send(track.id.clone());
                 }
             }
             Message::WarmSearch(ids) => {
@@ -1609,6 +1609,31 @@ pub fn start(
     data_dir: Option<PathBuf>,
 ) -> (Sender<Message>, thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
+    let worker_tx = tx.clone();
+    let worker = thread::Builder::new()
+        .name("sona-player".into())
+        .spawn(move || run_player(ui, benchmark, fixture, net, data_dir, worker_tx, rx))
+        .expect("start player");
+    (tx, worker)
+}
+
+fn run_player(
+    ui: UiSender<Event>,
+    benchmark: bool,
+    fixture: Option<Url>,
+    net: NetClient,
+    data_dir: Option<PathBuf>,
+    tx: Sender<Message>,
+    rx: Receiver<Message>,
+) {
+    let init = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+    if let Err(error) = init {
+        let _ = ui.send_blocking(Event::Player(State {
+            status: format!("Could not initialize Windows audio: {error}"),
+            ..State::default()
+        }));
+        return;
+    }
     let (resolve, jobs) = mpsc::channel::<(u64, Request)>();
     let (preload_tx, preload_jobs) = mpsc::channel::<PreloadJob>();
     let (warm_tx, warm_jobs) = mpsc::channel::<String>();
@@ -1638,15 +1663,8 @@ pub fn start(
         }
     });
 
-    // Initialize WASAPI + Media Foundation on an MTA thread so the caller's UI thread stays STA.
-    let tx_eng = tx.clone();
-    let engine = thread::spawn(move || {
-        ensure_com_mta();
-        AudioEngine::start(tx_eng).ok().map(Arc::new)
-    })
-    .join()
-    .ok()
-    .flatten();
+    // WASAPI and Media Foundation can initialize while the UI opens.
+    let engine = AudioEngine::start(tx.clone()).ok().map(Arc::new);
 
     // Dedicated MTA thread to close discarded MediaPlayers without stalling playback switches.
     let disposal_handle = thread::spawn(move || {
@@ -1843,26 +1861,14 @@ pub fn start(
         benchmark,
     };
 
-    let worker = thread::spawn(
-        move || match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
-            Ok(()) => {
-                player.run(rx);
-                drop(disposal_handle.join());
-                unsafe { RoUninitialize() };
-            }
-            Err(err) => {
-                let mut player = player;
-                player.idle(&format!("Could not initialize Windows audio: {err}"));
-                drop(player);
-                let _ = disposal_handle.join();
-            }
-        },
-    );
-    (tx, worker)
+    player.run(rx);
+    let _ = disposal_handle.join();
+    unsafe { RoUninitialize() };
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::catalog::TrackData;
     use super::*;
 
     fn write_test_wav(path: &std::path::Path, seconds: u32) {
@@ -1910,11 +1916,11 @@ mod tests {
             panic!("timed out waiting for player state");
         };
 
-        tx.send(Message::Play(Track {
+        tx.send(Message::Play(TrackData {
             id: "fixture".into(),
             title: "Fixture".into(),
             ..Default::default()
-        }))
+        }.into()))
         .unwrap();
         let st = wait_until(&|s| s.playing);
         assert!((st.duration - 10.0).abs() < 0.5);
@@ -2035,19 +2041,19 @@ mod tests {
             panic!("timed out waiting for player state");
         };
 
-        tx.send(Message::Play(Track {
+        tx.send(Message::Play(TrackData {
             id: "fixture".into(),
             title: "Track A".into(),
             ..Default::default()
-        }))
+        }.into()))
         .unwrap();
         wait_until(&|s| s.playing);
 
-        let track_b = Track {
+        let track_b: Track = TrackData {
             id: "standby_b".into(),
             title: "standby_b".into(),
             ..Default::default()
-        };
+        }.into();
         tx.send(Message::Preload(Some(track_b.clone()))).unwrap();
         let job = preload_jobs.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(job.track.id, "standby_b");
@@ -2094,12 +2100,12 @@ mod tests {
         );
 
         if let Some(engine) = &engine {
-            let next = Track {
+            let next: Track = TrackData {
                 id: "blend_return".into(),
                 title: "Track A".into(),
                 duration: 6,
                 ..Default::default()
-            };
+            }.into();
             prepared_cache.put(
                 PreparedAudio::from_wav(next.id.clone(), &wav_a, engine.mix_format(), 0.0, 2.25)
                     .unwrap(),

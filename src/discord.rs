@@ -569,6 +569,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Rpc<T> {
 
 #[cfg(test)]
 mod tests {
+    use crate::catalog::TrackData;
     use super::*;
     use tokio::net::windows::named_pipe::ServerOptions;
 
@@ -584,13 +585,13 @@ mod tests {
             .create(&path)?;
         let (desired, receiver) = watch::channel(Desired::Off);
         let worker = tokio::spawn(run_pipe(path, receiver, |_| {}));
-        let track = Track {
+        let track = TrackData {
             id: "abc123_XYZ9".into(),
             title: "Window Light".into(),
             artist: "Trial Artist • Trial Album".into(),
             thumbnail: "https://example.com/cover.png".into(),
-            ..Track::default()
-        };
+            ..Default::default()
+        }.into();
         let activity =
             Activity::new(&track, 39.0, 180.0, Some("An original line for testing.")).unwrap();
         let (start, end) = activity.timestamps.unwrap();

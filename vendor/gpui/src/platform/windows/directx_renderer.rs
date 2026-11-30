@@ -8,7 +8,7 @@ use ::util::ResultExt;
 use anyhow::{Context, Result};
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HWND, RECT, S_OK},
         Graphics::{
             Direct3D::*,
             Direct3D11::*,
@@ -45,7 +45,8 @@ pub(crate) struct DirectXRenderer {
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
-    font_info: &'static FontInfo,
+    path_vertices: Vec<PathRasterizationSprite>,
+    needs_full_redraw: bool,
 }
 
 /// Direct3D objects
@@ -64,16 +65,23 @@ struct DirectXResources {
     render_target: ManuallyDrop<ID3D11Texture2D>,
     render_target_view: [Option<ID3D11RenderTargetView>; 1],
 
-    // Path intermediate textures (with MSAA)
-    path_intermediate_texture: ID3D11Texture2D,
-    path_intermediate_srv: [Option<ID3D11ShaderResourceView>; 1],
-    path_intermediate_msaa_texture: ID3D11Texture2D,
-    path_intermediate_msaa_view: [Option<ID3D11RenderTargetView>; 1],
+    path_targets: Option<PathTargets>,
+    rasterizer: ID3D11RasterizerState,
+    scissor_rasterizer: ID3D11RasterizerState,
 
     // Cached window size and viewport
     width: u32,
     height: u32,
     viewport: [D3D11_VIEWPORT; 1],
+}
+
+struct PathTargets {
+    width: u32,
+    height: u32,
+    resolved: ID3D11Texture2D,
+    srv: [Option<ID3D11ShaderResourceView>; 1],
+    msaa: ID3D11Texture2D,
+    msaa_view: [Option<ID3D11RenderTargetView>; 1],
 }
 
 struct DirectXRenderPipelines {
@@ -140,7 +148,10 @@ impl DirectXRenderer {
 
         let resources = DirectXResources::new(&devices, 1, 1, hwnd, disable_direct_composition)
             .context("Creating DirectX resources")?;
-        let globals = DirectXGlobalElements::new(&devices.device)
+        let globals = DirectXGlobalElements::new(
+            &devices.device,
+            &GlobalParams::new(Self::get_font_info(), resources.width, resources.height),
+        )
             .context("Creating DirectX global elements")?;
         let pipelines = DirectXRenderPipelines::new(&devices.device)
             .context("Creating DirectX render pipelines")?;
@@ -164,7 +175,8 @@ impl DirectXRenderer {
             globals,
             pipelines,
             direct_composition,
-            font_info: Self::get_font_info(),
+            path_vertices: Vec::new(),
+            needs_full_redraw: true,
         })
     }
 
@@ -172,20 +184,7 @@ impl DirectXRenderer {
         self.atlas.clone()
     }
 
-    fn pre_draw(&self, clear: bool) -> Result<()> {
-        update_buffer(
-            &self.devices.device_context,
-            self.globals.global_params_buffer[0].as_ref().unwrap(),
-            &[GlobalParams {
-                gamma_ratios: self.font_info.gamma_ratios,
-                viewport_size: [
-                    self.resources.viewport[0].Width,
-                    self.resources.viewport[0].Height,
-                ],
-                grayscale_enhanced_contrast: self.font_info.grayscale_enhanced_contrast,
-                _pad: 0,
-            }],
-        )?;
+    fn pre_draw(&self, clear: bool, scissor: Option<RECT>) {
         unsafe {
             if clear {
                 self.devices.device_context.ClearRenderTargetView(
@@ -199,13 +198,31 @@ impl DirectXRenderer {
             self.devices
                 .device_context
                 .RSSetViewports(Some(&self.resources.viewport));
+            if let Some(scissor) = scissor {
+                self.devices.device_context.RSSetState(&self.resources.scissor_rasterizer);
+                self.devices.device_context.RSSetScissorRects(Some(&[scissor]));
+            }
         }
-        Ok(())
     }
 
     #[inline]
-    fn present(&mut self) -> Result<()> {
-        let result = unsafe { self.resources.swap_chain.Present(0, DXGI_PRESENT(0)) };
+    fn present(&mut self, dirty: Option<RECT>) -> Result<()> {
+        let result = unsafe {
+            if let Some(mut rect) = dirty {
+                self.resources.swap_chain.Present1(
+                    0,
+                    DXGI_PRESENT(0),
+                    &DXGI_PRESENT_PARAMETERS {
+                        DirtyRectsCount: 1,
+                        pDirtyRects: &mut rect,
+                        ..Default::default()
+                    },
+                )
+            } else {
+                self.resources.swap_chain.Present(0, DXGI_PRESENT(0))
+            }
+        };
+        self.needs_full_redraw = result != S_OK;
         result.ok().context("Presenting swap chain failed")
     }
 
@@ -258,7 +275,10 @@ impl DirectXRenderer {
             self.hwnd,
             disable_direct_composition,
         )?;
-        let globals = DirectXGlobalElements::new(&devices.device)?;
+        let globals = DirectXGlobalElements::new(
+            &devices.device,
+            &GlobalParams::new(Self::get_font_info(), resources.width, resources.height),
+        )?;
         let pipelines = DirectXRenderPipelines::new(&devices.device)?;
 
         let direct_composition = if disable_direct_composition {
@@ -277,6 +297,7 @@ impl DirectXRenderer {
         self.globals = globals;
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
+        self.needs_full_redraw = true;
 
         unsafe {
             self.devices
@@ -286,7 +307,27 @@ impl DirectXRenderer {
         Ok(())
     }
 
-    pub(crate) fn draw(&mut self, scene: &Scene) -> Result<()> {
+    pub(crate) fn draw(&mut self, scene: &Scene, damage: SceneDamage) -> Result<()> {
+        let damage = if self.needs_full_redraw { SceneDamage::Full } else { damage };
+        if matches!(damage, SceneDamage::None) {
+            return Ok(());
+        }
+        if scene.paths.is_empty() {
+            self.resources.path_targets = None;
+        }
+        let full_rect = RECT {
+            left: 0,
+            top: 0,
+            right: self.resources.width as i32,
+            bottom: self.resources.height as i32,
+        };
+        let target = Bounds {
+            origin: Point::default(),
+            size: size(
+                ScaledPixels(self.resources.width as f32),
+                ScaledPixels(self.resources.height as f32),
+            ),
+        };
         let mut batches = scene.batches();
         let first = batches.next();
         // The first quad replaces every channel of every pixel in the target.
@@ -294,14 +335,7 @@ impl DirectXRenderer {
         let opaque_base = match &first {
             Some(PrimitiveBatch::Quads(quads)) => {
                 let base = &quads[0];
-                let target = Bounds {
-                    origin: Point::default(),
-                    size: size(
-                        ScaledPixels(self.resources.width as f32),
-                        ScaledPixels(self.resources.height as f32),
-                    ),
-                };
-                base.bounds == target
+                base.bounds.intersect(&target) == target
                     && base.content_mask.bounds.intersect(&target) == target
                     && base.background.tag == BackgroundTag::Solid
                     && base.background.solid.a == 1.0
@@ -310,15 +344,55 @@ impl DirectXRenderer {
             }
             _ => false,
         };
-        self.pre_draw(!opaque_base)?;
-        for batch in first.into_iter().chain(batches) {
+        let dirty = match damage {
+            SceneDamage::Region(bounds) if opaque_base => {
+                // Include a pixel around fractional edges and replay the opaque base inside
+                // the scissor. DXGI can preserve the rest of the previous flip-model frame.
+                let rect = bounds.dilate(ScaledPixels(1.)).intersect(&target);
+                if rect.is_empty() {
+                    return Ok(());
+                }
+                let rect = RECT {
+                    left: rect.left().0.floor() as i32,
+                    top: rect.top().0.floor() as i32,
+                    right: rect.right().0.ceil() as i32,
+                    bottom: rect.bottom().0.ceil() as i32,
+                };
+                (rect != full_rect).then_some(rect)
+            }
+            _ => None,
+        };
+        let region = dirty.map(|rect| Bounds::from_corners(
+            point(ScaledPixels(rect.left as f32), ScaledPixels(rect.top as f32)),
+            point(ScaledPixels(rect.right as f32), ScaledPixels(rect.bottom as f32)),
+        ));
+        // A failed draw must be followed by a complete repaint.
+        self.needs_full_redraw = true;
+        self.pre_draw(!opaque_base, dirty);
+        let result = self.draw_batches(scene, first.into_iter().chain(batches), region, dirty);
+        if dirty.is_some() {
+            // Glyph rasterization shares this context and its own render target.
+            unsafe { self.devices.device_context.RSSetState(&self.resources.rasterizer) };
+        }
+        result?;
+        self.present(dirty)
+    }
+
+    fn draw_batches<'a>(
+        &mut self,
+        scene: &Scene,
+        batches: impl Iterator<Item = PrimitiveBatch<'a>>,
+        region: Option<Bounds<ScaledPixels>>,
+        scissor: Option<RECT>,
+    ) -> Result<()> {
+        for batch in batches {
+            if region.as_ref().is_some_and(|region| !batch.intersects(region)) {
+                continue;
+            }
             match batch {
                 PrimitiveBatch::Shadows(shadows) => self.draw_shadows(shadows),
                 PrimitiveBatch::Quads(quads) => self.draw_quads(quads),
-                PrimitiveBatch::Paths(paths) => {
-                    self.draw_paths_to_intermediate(paths)?;
-                    self.draw_paths_from_intermediate(paths)
-                }
+                PrimitiveBatch::Paths(paths) => self.draw_paths(paths, scissor),
                 PrimitiveBatch::Underlines(underlines) => self.draw_underlines(underlines),
                 PrimitiveBatch::MonochromeSprites {
                     texture_id,
@@ -338,7 +412,7 @@ impl DirectXRenderer {
                     scene.polychrome_sprites.len(),
                     scene.surfaces.len(),))?;
         }
-        self.present()
+        Ok(())
     }
 
     pub(crate) fn resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
@@ -347,6 +421,7 @@ impl DirectXRenderer {
         if self.resources.width == width && self.resources.height == height {
             return Ok(());
         }
+        self.needs_full_redraw = true;
         self.resources.width = width;
         self.resources.height = height;
 
@@ -375,6 +450,15 @@ impl DirectXRenderer {
         self.resources
             .recreate_resources(&self.devices, width, height)?;
         unsafe {
+            let params = GlobalParams::new(Self::get_font_info(), width, height);
+            self.devices.device_context.UpdateSubresource(
+                self.globals.global_params_buffer[0].as_ref().unwrap(),
+                0,
+                None,
+                (&params as *const GlobalParams).cast(),
+                0,
+                0,
+            );
             self.devices
                 .device_context
                 .OMSetRenderTargets(Some(&self.resources.render_target_view), None);
@@ -421,73 +505,124 @@ impl DirectXRenderer {
         )
     }
 
-    fn draw_paths_to_intermediate(&mut self, paths: &[Path<ScaledPixels>]) -> Result<()> {
-        if paths.is_empty() {
+    fn draw_paths(&mut self, paths: &[Path<ScaledPixels>], frame_scissor: Option<RECT>) -> Result<()> {
+        let Some(first) = paths.first() else {
+            return Ok(());
+        };
+        let resources = &mut *self.resources;
+        let window_bounds = Bounds {
+            origin: Point::default(),
+            size: size(
+                ScaledPixels(resources.width as f32),
+                ScaledPixels(resources.height as f32),
+            ),
+        };
+        let bounds = paths[1..]
+            .iter()
+            .fold(first.clipped_bounds(), |bounds, path| {
+                bounds.union(&path.clipped_bounds())
+            })
+            .intersect(&window_bounds);
+        if bounds.size.width.0 <= 0.0 || bounds.size.height.0 <= 0.0 {
             return Ok(());
         }
+        // Resolve only the pixels that can contain this batch. Integer offsets
+        // preserve the original sample positions at fractional path edges.
+        let origin = point(
+            ScaledPixels(bounds.left().0.floor()),
+            ScaledPixels(bounds.top().0.floor()),
+        );
+        let width = ((bounds.right().0.ceil() - origin.x.0) as u32)
+            .next_multiple_of(64)
+            .min(resources.width);
+        let height = ((bounds.bottom().0.ceil() - origin.y.0) as u32)
+            .next_multiple_of(64)
+            .min(resources.height);
+        let targets = &mut resources.path_targets;
+        if targets.as_ref().is_none_or(|t| t.width < width || t.height < height) {
+            let width = targets.as_ref().map_or(width, |t| t.width.max(width));
+            let height = targets.as_ref().map_or(height, |t| t.height.max(height));
+            let (resolved, srv) = create_path_intermediate_texture(&self.devices.device, width, height)?;
+            let (msaa, msaa_view) = create_path_intermediate_msaa_texture_and_view(
+                &self.devices.device,
+                width,
+                height,
+            )?;
+            *targets = Some(PathTargets { width, height, resolved, srv, msaa, msaa_view });
+        }
+        let targets = targets.as_ref().unwrap();
+        let viewport = [D3D11_VIEWPORT {
+            Width: width as f32,
+            Height: height as f32,
+            MaxDepth: 1.0,
+            ..Default::default()
+        }];
+        let target_size = size(ScaledPixels(width as f32), ScaledPixels(height as f32));
 
         // Clear intermediate MSAA texture
         unsafe {
             self.devices.device_context.ClearRenderTargetView(
-                self.resources.path_intermediate_msaa_view[0]
-                    .as_ref()
-                    .unwrap(),
+                targets.msaa_view[0].as_ref().unwrap(),
                 &[0.0; 4],
             );
             // Set intermediate MSAA texture as render target
             self.devices
                 .device_context
-                .OMSetRenderTargets(Some(&self.resources.path_intermediate_msaa_view), None);
+                .OMSetRenderTargets(Some(&targets.msaa_view), None);
+            if frame_scissor.is_some() {
+                self.devices.device_context.RSSetScissorRects(Some(&[RECT {
+                    left: 0,
+                    top: 0,
+                    right: width as i32,
+                    bottom: height as i32,
+                }]));
+            }
         }
 
-        // Collect all vertices and sprites for a single draw call
-        let mut vertices = Vec::new();
-
+        self.path_vertices.clear();
         for path in paths {
-            vertices.extend(path.vertices.iter().map(|v| PathRasterizationSprite {
+            let bounds = path.clipped_bounds();
+            self.path_vertices.extend(path.vertices.iter().map(|v| PathRasterizationSprite {
                 xy_position: v.xy_position,
                 st_position: v.st_position,
                 color: path.color,
-                bounds: path.clipped_bounds(),
+                bounds,
+                target_origin: origin,
+                target_size,
             }));
         }
 
         self.pipelines.path_rasterization_pipeline.update_buffer(
             &self.devices.device,
             &self.devices.device_context,
-            &vertices,
+            &self.path_vertices,
         )?;
         self.pipelines.path_rasterization_pipeline.draw(
             &self.devices.device_context,
-            &self.resources.viewport,
+            &viewport,
             &self.globals.global_params_buffer,
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-            vertices.len() as u32,
+            self.path_vertices.len() as u32,
             1,
         )?;
 
         // Resolve MSAA to non-MSAA intermediate texture
         unsafe {
             self.devices.device_context.ResolveSubresource(
-                &self.resources.path_intermediate_texture,
+                &targets.resolved,
                 0,
-                &self.resources.path_intermediate_msaa_texture,
+                &targets.msaa,
                 0,
                 RENDER_TARGET_FORMAT,
             );
             // Restore main render target
             self.devices
                 .device_context
-                .OMSetRenderTargets(Some(&self.resources.render_target_view), None);
+                .OMSetRenderTargets(Some(&resources.render_target_view), None);
+            if let Some(scissor) = frame_scissor {
+                self.devices.device_context.RSSetScissorRects(Some(&[scissor]));
+            }
         }
-
-        Ok(())
-    }
-
-    fn draw_paths_from_intermediate(&mut self, paths: &[Path<ScaledPixels>]) -> Result<()> {
-        let Some(first_path) = paths.first() else {
-            return Ok(());
-        };
 
         // When copying paths from the intermediate texture to the drawable,
         // each pixel must only be copied once, in case of transparent paths.
@@ -496,19 +631,16 @@ impl DirectXRenderer {
         // disjoint, so we can copy each path's bounds individually. If this
         // batch combines different draw orders, we perform a single copy
         // for a minimal spanning rect.
-        let sprites = if paths.last().unwrap().order == first_path.order {
+        let sprites = if paths.last().unwrap().order == first.order {
             paths
                 .iter()
                 .map(|path| PathSprite {
                     bounds: path.clipped_bounds(),
+                    target_origin: origin,
                 })
                 .collect::<Vec<_>>()
         } else {
-            let mut bounds = first_path.clipped_bounds();
-            for path in paths.iter().skip(1) {
-                bounds = bounds.union(&path.clipped_bounds());
-            }
-            vec![PathSprite { bounds }]
+            vec![PathSprite { bounds, target_origin: origin }]
         };
 
         self.pipelines.path_sprite_pipeline.update_buffer(
@@ -520,12 +652,18 @@ impl DirectXRenderer {
         // Draw the sprites with the path texture
         self.pipelines.path_sprite_pipeline.draw_with_texture(
             &self.devices.device_context,
-            &self.resources.path_intermediate_srv,
-            &self.resources.viewport,
+            &targets.srv,
+            &resources.viewport,
             &self.globals.global_params_buffer,
             &self.globals.sampler,
             sprites.len() as u32,
-        )
+        )?;
+        // The same texture can be the destination of the next path resolve.
+        unsafe {
+            self.devices.device_context.VSSetShaderResources(0, Some(&[None]));
+            self.devices.device_context.PSSetShaderResources(0, Some(&[None]));
+        }
+        Ok(())
     }
 
     fn draw_underlines(&mut self, underlines: &[Underline]) -> Result<()> {
@@ -697,25 +835,20 @@ impl DirectXResources {
             )?
         };
 
-        let (
-            render_target,
-            render_target_view,
-            path_intermediate_texture,
-            path_intermediate_srv,
-            path_intermediate_msaa_texture,
-            path_intermediate_msaa_view,
-            viewport,
-        ) = create_resources(devices, &swap_chain, width, height)?;
-        set_rasterizer_state(&devices.device, &devices.device_context)?;
+        let (render_target, render_target_view) =
+            create_render_target_and_its_view(&swap_chain, &devices.device)?;
+        let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
+        let rasterizer = create_rasterizer_state(&devices.device, false)?;
+        let scissor_rasterizer = create_rasterizer_state(&devices.device, true)?;
+        unsafe { devices.device_context.RSSetState(&rasterizer) };
 
         Ok(ManuallyDrop::new(Self {
             swap_chain,
             render_target,
             render_target_view,
-            path_intermediate_texture,
-            path_intermediate_msaa_texture,
-            path_intermediate_msaa_view,
-            path_intermediate_srv,
+            path_targets: None,
+            rasterizer,
+            scissor_rasterizer,
             viewport,
             width,
             height,
@@ -729,22 +862,12 @@ impl DirectXResources {
         width: u32,
         height: u32,
     ) -> Result<()> {
-        let (
-            render_target,
-            render_target_view,
-            path_intermediate_texture,
-            path_intermediate_srv,
-            path_intermediate_msaa_texture,
-            path_intermediate_msaa_view,
-            viewport,
-        ) = create_resources(devices, &self.swap_chain, width, height)?;
+        let (render_target, render_target_view) =
+            create_render_target_and_its_view(&self.swap_chain, &devices.device)?;
         self.render_target = render_target;
         self.render_target_view = render_target_view;
-        self.path_intermediate_texture = path_intermediate_texture;
-        self.path_intermediate_msaa_texture = path_intermediate_msaa_texture;
-        self.path_intermediate_msaa_view = path_intermediate_msaa_view;
-        self.path_intermediate_srv = path_intermediate_srv;
-        self.viewport = viewport;
+        self.path_targets = None;
+        self.viewport = set_viewport(&devices.device_context, width as f32, height as f32);
         Ok(())
     }
 }
@@ -837,17 +960,20 @@ impl DirectComposition {
 }
 
 impl DirectXGlobalElements {
-    pub fn new(device: &ID3D11Device) -> Result<Self> {
+    pub fn new(device: &ID3D11Device, params: &GlobalParams) -> Result<Self> {
         let global_params_buffer = unsafe {
             let desc = D3D11_BUFFER_DESC {
                 ByteWidth: std::mem::size_of::<GlobalParams>() as u32,
-                Usage: D3D11_USAGE_DYNAMIC,
+                Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..Default::default()
+            };
+            let data = D3D11_SUBRESOURCE_DATA {
+                pSysMem: (params as *const GlobalParams).cast(),
                 ..Default::default()
             };
             let mut buffer = None;
-            device.CreateBuffer(&desc, None, Some(&mut buffer))?;
+            device.CreateBuffer(&desc, Some(&data), Some(&mut buffer))?;
             [buffer]
         };
 
@@ -883,6 +1009,17 @@ struct GlobalParams {
     viewport_size: [f32; 2],
     grayscale_enhanced_contrast: f32,
     _pad: u32,
+}
+
+impl GlobalParams {
+    fn new(font: &FontInfo, width: u32, height: u32) -> Self {
+        Self {
+            gamma_ratios: font.gamma_ratios,
+            viewport_size: [width as f32, height as f32],
+            grayscale_enhanced_contrast: font.grayscale_enhanced_contrast,
+            _pad: 0,
+        }
+    }
 }
 
 struct PipelineState<T> {
@@ -1012,12 +1149,15 @@ struct PathRasterizationSprite {
     st_position: Point<f32>,
     color: Background,
     bounds: Bounds<ScaledPixels>,
+    target_origin: Point<ScaledPixels>,
+    target_size: Size<ScaledPixels>,
 }
 
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct PathSprite {
     bounds: Bounds<ScaledPixels>,
+    target_origin: Point<ScaledPixels>,
 }
 
 impl Drop for DirectXRenderer {
@@ -1099,39 +1239,6 @@ fn create_swap_chain(
         unsafe { dxgi_factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None) }?;
     unsafe { dxgi_factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) }?;
     Ok(swap_chain)
-}
-
-#[inline]
-fn create_resources(
-    devices: &DirectXRendererDevices,
-    swap_chain: &IDXGISwapChain1,
-    width: u32,
-    height: u32,
-) -> Result<(
-    ManuallyDrop<ID3D11Texture2D>,
-    [Option<ID3D11RenderTargetView>; 1],
-    ID3D11Texture2D,
-    [Option<ID3D11ShaderResourceView>; 1],
-    ID3D11Texture2D,
-    [Option<ID3D11RenderTargetView>; 1],
-    [D3D11_VIEWPORT; 1],
-)> {
-    let (render_target, render_target_view) =
-        create_render_target_and_its_view(swap_chain, &devices.device)?;
-    let (path_intermediate_texture, path_intermediate_srv) =
-        create_path_intermediate_texture(&devices.device, width, height)?;
-    let (path_intermediate_msaa_texture, path_intermediate_msaa_view) =
-        create_path_intermediate_msaa_texture_and_view(&devices.device, width, height)?;
-    let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
-    Ok((
-        render_target,
-        render_target_view,
-        path_intermediate_texture,
-        path_intermediate_srv,
-        path_intermediate_msaa_texture,
-        path_intermediate_msaa_view,
-        viewport,
-    ))
 }
 
 #[inline]
@@ -1234,7 +1341,10 @@ fn set_viewport(
 }
 
 #[inline]
-fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Result<()> {
+fn create_rasterizer_state(
+    device: &ID3D11Device,
+    scissor: bool,
+) -> Result<ID3D11RasterizerState> {
     let desc = D3D11_RASTERIZER_DESC {
         FillMode: D3D11_FILL_SOLID,
         CullMode: D3D11_CULL_NONE,
@@ -1243,17 +1353,13 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
         DepthBiasClamp: 0.0,
         SlopeScaledDepthBias: 0.0,
         DepthClipEnable: true.into(),
-        ScissorEnable: false.into(),
+        ScissorEnable: scissor.into(),
         MultisampleEnable: true.into(),
         AntialiasedLineEnable: false.into(),
     };
-    let rasterizer_state = unsafe {
-        let mut state = None;
-        device.CreateRasterizerState(&desc, Some(&mut state))?;
-        state.unwrap()
-    };
-    unsafe { device_context.RSSetState(&rasterizer_state) };
-    Ok(())
+    let mut state = None;
+    unsafe { device.CreateRasterizerState(&desc, Some(&mut state)) }?;
+    Ok(state.unwrap())
 }
 
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc
@@ -1412,7 +1518,7 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
     Ok(())
 }
 
-const BUFFER_COUNT: usize = 3;
+const BUFFER_COUNT: usize = 2;
 
 pub(crate) mod shader_resources {
     use anyhow::Result;

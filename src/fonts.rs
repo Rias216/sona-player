@@ -47,34 +47,51 @@ impl UiFont {
             _ => self.family(),
         }
     }
+
+    fn faces(self) -> [Cow<'static, [u8]>; 4] {
+        macro_rules! faces {
+            ($dir:literal, $name:literal, $ext:literal) => {
+                faces!($dir, $name, $ext; "Regular", "Medium", "SemiBold", "Bold")
+            };
+            ($dir:literal, $name:literal, $ext:literal; $($weight:literal),+) => {
+                [$(Cow::Borrowed(include_bytes!(concat!(
+                    "../assets/fonts/", $dir, "/", $name, "-", $weight, ".", $ext
+                )).as_slice())),+]
+            };
+        }
+        match self {
+            Self::Figtree => faces!("figtree_ttf", "Figtree", "ttf"),
+            Self::GeistOtf => faces!("geist_otf", "Geist", "otf"),
+            Self::InstrumentSans => faces!("instrument_ttf", "InstrumentSans", "ttf"),
+            Self::InterOtf => faces!("inter_otf", "Inter", "otf"),
+            Self::InterTtf => faces!("inter_ttf", "Inter", "ttf"),
+            Self::PlusJakartaSans => faces!("jakarta_ttf", "PlusJakartaSans", "ttf"),
+            Self::Onest => faces!("onest_ttf", "Onest", "ttf"),
+        }
+    }
 }
 
-pub fn load(text_system: &TextSystem) -> anyhow::Result<()> {
+fn roboto() -> Cow<'static, [u8]> {
+    Cow::Borrowed(include_bytes!("../assets/fonts/Roboto-Variable.ttf"))
+}
+
+pub(crate) fn load(text_system: &TextSystem, font: UiFont) -> anyhow::Result<()> {
     profile_scope!("load");
-    text_system.add_fonts(embedded())
+    let mut fonts = vec![roboto()];
+    fonts.extend(font.faces());
+    text_system.add_fonts(fonts)
+}
+
+pub(crate) fn load_ui_fonts(
+    text_system: &TextSystem,
+    fonts: impl IntoIterator<Item = UiFont>,
+) -> anyhow::Result<()> {
+    profile_scope!("load_ui_fonts");
+    text_system.add_fonts(fonts.into_iter().flat_map(UiFont::faces).collect())
 }
 
 pub(crate) fn embedded() -> Vec<Cow<'static, [u8]>> {
-    macro_rules! faces {
-        ($dir:literal, $name:literal, $ext:literal) => {
-            faces!($dir, $name, $ext; "Regular", "Medium", "SemiBold", "Bold")
-        };
-        ($dir:literal, $name:literal, $ext:literal; $($weight:literal),+) => {
-            [$(Cow::Borrowed(include_bytes!(concat!(
-                "../assets/fonts/", $dir, "/", $name, "-", $weight, ".", $ext
-            )).as_slice())),+]
-        };
-    }
-
-    let mut fonts = vec![Cow::Borrowed(
-        include_bytes!("../assets/fonts/Roboto-Variable.ttf").as_slice(),
-    )];
-    fonts.extend(faces!("figtree_ttf", "Figtree", "ttf"));
-    fonts.extend(faces!("geist_otf", "Geist", "otf"));
-    fonts.extend(faces!("instrument_ttf", "InstrumentSans", "ttf"));
-    fonts.extend(faces!("inter_otf", "Inter", "otf"));
-    fonts.extend(faces!("inter_ttf", "Inter", "ttf"));
-    fonts.extend(faces!("jakarta_ttf", "PlusJakartaSans", "ttf"));
-    fonts.extend(faces!("onest_ttf", "Onest", "ttf"));
+    let mut fonts = vec![roboto()];
+    fonts.extend(UiFont::OPTIONS.into_iter().flat_map(UiFont::faces));
     fonts
 }

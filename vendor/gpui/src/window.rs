@@ -6,7 +6,7 @@ use crate::{
     Context, Corners, CursorStyle, Decorations, DevicePixels, DispatchActionListener,
     DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity, EntityId, EventEmitter,
     FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, Hsla, InputHandler, IsZero,
-    KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId,
+    ImageId, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId,
     LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent,
     MouseMoveEvent, MouseUpEvent, Path, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
     PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, PromptButton, PromptLevel, Quad,
@@ -45,7 +45,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering::{Relaxed, SeqCst}},
+        atomic::{AtomicUsize, Ordering::SeqCst},
     },
     time::{Duration, Instant},
 };
@@ -100,18 +100,18 @@ struct WindowInvalidatorInner {
 #[derive(Clone)]
 pub(crate) struct WindowInvalidator {
     inner: Rc<RefCell<WindowInvalidatorInner>>,
-    frame_requested: Option<Arc<AtomicBool>>,
+    request_frame: Option<Rc<dyn Fn()>>,
 }
 
 impl WindowInvalidator {
-    pub fn new(frame_requested: Option<Arc<AtomicBool>>) -> Self {
+    pub fn new(request_frame: Option<Rc<dyn Fn()>>) -> Self {
         WindowInvalidator {
             inner: Rc::new(RefCell::new(WindowInvalidatorInner {
                 dirty: true,
                 draw_phase: DrawPhase::None,
                 dirty_views: FxHashSet::default(),
             })),
-            frame_requested,
+            request_frame,
         }
     }
 
@@ -140,8 +140,8 @@ impl WindowInvalidator {
     }
 
     fn request_frame(&self) {
-        if let Some(requested) = &self.frame_requested {
-            requested.store(true, Relaxed);
+        if let Some(request) = &self.request_frame {
+            request();
         }
     }
 
@@ -684,6 +684,7 @@ pub(crate) struct Frame {
     pub(crate) mouse_listeners: Vec<Option<AnyMouseListener>>,
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
+    images: Vec<ImageId>,
     pub(crate) hitboxes: Vec<Hitbox>,
     pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
@@ -712,6 +713,8 @@ pub(crate) struct PrepaintStateIndex {
 #[derive(Clone, Default)]
 pub(crate) struct PaintIndex {
     scene_index: usize,
+    image_index: usize,
+    window_control_index: usize,
     mouse_listeners_index: usize,
     input_handlers_index: usize,
     cursor_styles_index: usize,
@@ -730,6 +733,7 @@ impl Frame {
             mouse_listeners: Vec::new(),
             dispatch_tree,
             scene: Scene::default(),
+            images: Vec::new(),
             hitboxes: Vec::new(),
             window_control_hitboxes: Vec::new(),
             deferred_draws: Vec::new(),
@@ -755,6 +759,7 @@ impl Frame {
         self.mouse_listeners.clear();
         self.dispatch_tree.clear();
         self.scene.clear();
+        self.images.clear();
         self.input_handlers.clear();
         self.tooltip_requests.clear();
         self.cursor_styles.clear();
@@ -835,6 +840,7 @@ pub struct Window {
     pub(crate) platform_window: Box<dyn PlatformWindow>,
     display_id: Option<DisplayId>,
     sprite_atlas: Arc<dyn PlatformAtlas>,
+    retired_images: FxHashMap<ImageId, usize>,
     text_system: Arc<WindowTextSystem>,
     rem_size: Pixels,
     /// The stack of override values for the window's rem size.
@@ -855,6 +861,8 @@ pub struct Window {
     pub(crate) image_cache_stack: Vec<AnyImageCache>,
     pub(crate) rendered_frame: Frame,
     pub(crate) next_frame: Frame,
+    #[cfg(target_os = "windows")]
+    frame_damage: Cell<crate::SceneDamage>,
     next_hitbox_id: HitboxId,
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
@@ -998,7 +1006,7 @@ impl Window {
         let scale_factor = platform_window.scale_factor();
         let appearance = platform_window.appearance();
         let text_system = Arc::new(WindowTextSystem::new(cx.text_system().clone()));
-        let invalidator = WindowInvalidator::new(platform_window.frame_request_flag());
+        let invalidator = WindowInvalidator::new(platform_window.frame_request_callback());
         let active = Rc::new(Cell::new(platform_window.is_active()));
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
@@ -1048,7 +1056,7 @@ impl Window {
 
                 // Keep presenting the current scene for 1 extra second since the
                 // last input to prevent the display from underclocking the refresh rate.
-                let recent_input = active.get()
+                let recent_input = !cfg!(target_os = "windows") && active.get()
                     && last_input_timestamp.get().elapsed() < Duration::from_secs(1);
                 let needs_present = request_frame_options.require_presentation
                     || needs_present.get()
@@ -1061,7 +1069,12 @@ impl Window {
                     measure("frame duration", || {
                         handle
                             .update(&mut cx, |_, window, cx| {
-                                let arena_clear_needed = window.draw(cx);
+                                if request_frame_options.force_render {
+                                    window.refreshing = true;
+                                    #[cfg(target_os = "windows")]
+                                    window.frame_damage.set(crate::SceneDamage::Full);
+                                }
+                                let arena_clear_needed = window.draw_frame(cx);
                                 window.present();
                                 // drop the arena elements after present to reduce latency
                                 arena_clear_needed.clear();
@@ -1227,6 +1240,7 @@ impl Window {
             platform_window,
             display_id,
             sprite_atlas,
+            retired_images: FxHashMap::default(),
             text_system,
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
@@ -1242,6 +1256,8 @@ impl Window {
             requested_autoscroll: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
+            #[cfg(target_os = "windows")]
+            frame_damage: Cell::new(crate::SceneDamage::Full),
             next_frame_callbacks,
             next_hitbox_id: HitboxId(0),
             next_tooltip_id: TooltipId::default(),
@@ -1929,6 +1945,12 @@ impl Window {
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        let clear = self.draw_frame(cx);
+        self.invalidator.request_frame();
+        clear
+    }
+
+    fn draw_frame(&mut self, cx: &mut App) -> ArenaClearNeeded {
         self.invalidate_entities();
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
@@ -1953,11 +1975,24 @@ impl Window {
         self.text_system().finish_frame();
         self.next_frame.finish(&mut self.rendered_frame);
 
+        #[cfg(target_os = "windows")]
+        if !matches!(self.frame_damage.get(), crate::SceneDamage::Full) {
+            let damage = self.next_frame.scene.damage_from(&self.rendered_frame.scene);
+            self.frame_damage.set(self.frame_damage.get().union(damage));
+        }
+
         self.invalidator.set_phase(DrawPhase::Focus);
         let previous_focus_path = self.rendered_frame.focus_path();
         let previous_window_active = self.rendered_frame.window_active;
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
         self.next_frame.clear();
+        self.retired_images.retain(|&id, &mut frame_count| {
+            if self.rendered_frame.images.contains(&id) {
+                return true;
+            }
+            remove_image_tiles(&*self.sprite_atlas, id, frame_count);
+            false
+        });
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
 
@@ -1993,7 +2028,6 @@ impl Window {
         self.refreshing = false;
         self.invalidator.set_phase(DrawPhase::None);
         self.needs_present.set(true);
-        self.invalidator.request_frame();
 
         ArenaClearNeeded
     }
@@ -2023,6 +2057,10 @@ impl Window {
 
     #[profiling::function]
     fn present(&self) {
+        #[cfg(target_os = "windows")]
+        self.platform_window
+            .draw_with_damage(&self.rendered_frame.scene, self.frame_damage.take());
+        #[cfg(not(target_os = "windows"))]
         self.platform_window.draw(&self.rendered_frame.scene);
         self.needs_present.set(false);
         profiling::finish_frame!();
@@ -2299,6 +2337,8 @@ impl Window {
     pub(crate) fn paint_index(&self) -> PaintIndex {
         PaintIndex {
             scene_index: self.next_frame.scene.len(),
+            image_index: self.next_frame.images.len(),
+            window_control_index: self.next_frame.window_control_hitboxes.len(),
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
             input_handlers_index: self.next_frame.input_handlers.len(),
             cursor_styles_index: self.next_frame.cursor_styles.len(),
@@ -2309,6 +2349,13 @@ impl Window {
     }
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+        self.next_frame.images.extend_from_slice(
+            &self.rendered_frame.images[range.start.image_index..range.end.image_index],
+        );
+        self.next_frame.window_control_hitboxes.extend_from_slice(
+            &self.rendered_frame.window_control_hitboxes
+                [range.start.window_control_index..range.end.window_control_index],
+        );
         self.next_frame.cursor_styles.extend(
             self.rendered_frame.cursor_styles
                 [range.start.cursor_styles_index..range.end.cursor_styles_index]
@@ -2517,19 +2564,16 @@ impl Window {
     /// Note that the multiple calls to this method will only result in one `Asset::load` call at a
     /// time.
     pub fn use_asset<A: Asset>(&mut self, source: &A::Source, cx: &mut App) -> Option<A::Output> {
-        let (task, is_first) = cx.fetch_asset::<A>(source);
+        let (task, _) = cx.fetch_asset::<A>(source);
         task.clone().now_or_never().or_else(|| {
-            if is_first {
-                let entity_id = self.current_view();
-                self.spawn(cx, {
-                    let task = task.clone();
-                    async move |cx| {
-                        task.await;
-
-                        cx.on_next_frame(move |_, cx| {
-                            cx.notify(entity_id);
-                        });
-                    }
+            if let Some(views) = cx.watch_asset::<A>(source, self.current_view()) {
+                cx.spawn(async move |cx| {
+                    task.await;
+                    let _ = cx.update(|cx| {
+                        for view in views.take() {
+                            cx.notify(view);
+                        }
+                    });
                 })
                 .detach();
             }
@@ -2886,7 +2930,7 @@ impl Window {
         path.color = color.opacity(opacity);
         self.next_frame
             .scene
-            .insert_primitive(path.scale(scale_factor));
+            .insert_primitive(path.into_scaled(scale_factor));
     }
 
     /// Paint an underline into the scene for the next frame at the current z-index.
@@ -3152,14 +3196,74 @@ impl Window {
         frame_index: usize,
         grayscale: bool,
     ) -> Result<()> {
+        self.paint_image_data(bounds, corner_radii, &data, RenderImageParams {
+            image_id: data.id,
+            frame_index,
+        }, grayscale)
+    }
+
+    /// Paints the current pixels of a streaming image under a stable atlas identity.
+    #[cfg(target_os = "windows")]
+    pub fn paint_streaming_image(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_id: ImageId,
+        frame: &RenderImage,
+    ) -> Result<()> {
+        self.paint_image_data(bounds, Corners::default(), frame, RenderImageParams {
+            image_id,
+            frame_index: 0,
+        }, false)
+    }
+
+    /// Updates the existing atlas tile and schedules a paint of its changed pixels.
+    /// Returns false when the image needs to be placed by the regular paint phase.
+    #[cfg(target_os = "windows")]
+    pub fn update_streaming_image(
+        &self,
+        image_id: ImageId,
+        frame: &RenderImage,
+        previous: Option<&RenderImage>,
+    ) -> bool {
+        let Some(pixels) = frame.as_bytes(0) else { return false };
+        let size = frame.size(0);
+        let previous = previous.and_then(|frame| frame.as_bytes(0).filter(|_| frame.size(0) == size));
+        let changed = changed_image_pixels(pixels, previous, size);
+        let key = RenderImageParams { image_id, frame_index: 0 }.into();
+        let Some(tile) = self.sprite_atlas.replace_image(&key, size, changed, pixels) else {
+            return false;
+        };
+        let (visible, damage) = self.rendered_frame.scene.damage_for_image(&tile, changed);
+        if !matches!(damage, crate::SceneDamage::None) {
+            self.frame_damage.set(self.frame_damage.get().union(damage));
+            if self.invalidator.not_drawing() {
+                self.needs_present.set(true);
+                self.invalidator.request_frame();
+            }
+        }
+        visible
+    }
+
+    /// Whether Windows has minimized this window.
+    #[cfg(target_os = "windows")]
+    pub fn is_minimized(&self) -> bool {
+        self.platform_window.is_minimized()
+    }
+
+    fn paint_image_data(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: &RenderImage,
+        params: RenderImageParams,
+        grayscale: bool,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
         let bounds = bounds.scale(scale_factor);
-        let params = RenderImageParams {
-            image_id: data.id,
-            frame_index,
-        };
+        let frame_index = params.frame_index;
+        let image_id = params.image_id;
 
         let tile = self
             .sprite_atlas
@@ -3189,6 +3293,7 @@ impl Window {
             tile,
             opacity,
         });
+        self.next_frame.images.push(image_id);
         Ok(())
     }
 
@@ -3214,13 +3319,11 @@ impl Window {
 
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
-        for frame_index in 0..data.frame_count() {
-            let params = RenderImageParams {
-                image_id: data.id,
-                frame_index,
-            };
-
-            self.sprite_atlas.remove(&params.clone().into());
+        // Cached views can replay the preceding scene without painting the image again.
+        if !self.invalidator.not_drawing() || self.rendered_frame.images.contains(&data.id) {
+            self.retired_images.insert(data.id, data.frame_count());
+        } else {
+            remove_image_tiles(&*self.sprite_atlas, data.id, data.frame_count());
         }
 
         Ok(())
@@ -4640,6 +4743,66 @@ impl Window {
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_modifiers(&mut self, modifiers: Modifiers) {
         self.modifiers = modifiers;
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn changed_image_pixels(
+    pixels: &[u8],
+    previous: Option<&[u8]>,
+    size: Size<DevicePixels>,
+) -> Bounds<DevicePixels> {
+    let full = Bounds::new(Point::default(), size);
+    let Some(previous) = previous.filter(|previous| previous.len() == pixels.len()) else {
+        return full;
+    };
+    if full.is_empty() {
+        return full;
+    }
+    let width = size.width.0 as usize;
+    let stride = width * 4;
+    let mut left = width;
+    let mut right = 0;
+    let mut top = size.height.0 as usize;
+    let mut bottom = 0;
+    for (row, (before, after)) in previous.chunks_exact(stride)
+        .zip(pixels.chunks_exact(stride))
+        .enumerate()
+    {
+        if before == after {
+            continue;
+        }
+        top = top.min(row);
+        bottom = row + 1;
+        let differs = |(a, b): (&[u8], &[u8])| a != b;
+        let prefix = left * 4;
+        if let Some(x) = before[..prefix].chunks_exact(4)
+            .zip(after[..prefix].chunks_exact(4))
+            .position(differs)
+        {
+            left = x;
+        }
+        let suffix = right * 4;
+        if let Some(x) = before[suffix..].chunks_exact(4)
+            .zip(after[suffix..].chunks_exact(4))
+            .rev()
+            .position(differs)
+        {
+            right = width - x;
+        }
+    }
+    if bottom == 0 {
+        return Bounds::default();
+    }
+    Bounds::from_corners(
+        point(DevicePixels(left as i32), DevicePixels(top as i32)),
+        point(DevicePixels(right as i32), DevicePixels(bottom as i32)),
+    )
+}
+
+fn remove_image_tiles(atlas: &dyn PlatformAtlas, image_id: ImageId, frame_count: usize) {
+    for frame_index in 0..frame_count {
+        atlas.remove(&RenderImageParams { image_id, frame_index }.into());
     }
 }
 

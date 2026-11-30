@@ -1,14 +1,120 @@
-use crate::catalog::{RelatedArtist, Track};
+use crate::catalog::{RelatedArtist, Track, TrackData};
 use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, display::Base64Display, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
+    borrow::Cow,
+    collections::HashSet,
+    fmt, fs,
     io::{BufWriter, Write},
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
     thread::{self, JoinHandle},
     time::{Duration, SystemTime},
 };
+
+// The writer holds immutable snapshots while edits copy only the collections they change.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Shared<T>(Arc<T>);
+
+impl<T> Shared<T> {
+    pub fn same_snapshot(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl<T> From<T> for Shared<T> {
+    fn from(value: T) -> Self {
+        Self(Arc::new(value))
+    }
+}
+
+impl<T> Deref for Shared<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Clone> DerefMut for Shared<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<'a, T> IntoIterator for &'a Shared<T>
+where
+    &'a T: IntoIterator,
+{
+    type Item = <&'a T as IntoIterator>::Item;
+    type IntoIter = <&'a T as IntoIterator>::IntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.as_ref().into_iter()
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct ProfileImageBytes(Arc<[u8]>);
+
+impl ProfileImageBytes {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn bytes(&self) -> Arc<[u8]> {
+        self.0.clone()
+    }
+}
+
+impl From<Vec<u8>> for ProfileImageBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes.into())
+    }
+}
+
+impl From<Arc<[u8]>> for ProfileImageBytes {
+    fn from(bytes: Arc<[u8]>) -> Self {
+        Self(bytes)
+    }
+}
+
+impl Serialize for ProfileImageBytes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&Base64Display::new(&self.0, &STANDARD))
+    }
+}
+
+impl<'de> Deserialize<'de> for ProfileImageBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ImageVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ImageVisitor {
+            type Value = ProfileImageBytes;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("base64 image data or a byte array")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                STANDARD.decode(value).map(Into::into).map_err(E::custom)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut bytes = Vec::new();
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    bytes.push(byte);
+                }
+                Ok(bytes.into())
+            }
+        }
+
+        deserializer.deserialize_any(ImageVisitor)
+    }
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -122,13 +228,13 @@ where
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Library {
-    pub liked: Vec<Track>,
-    pub playlists: Vec<Playlist>,
+    pub liked: Shared<Vec<Track>>,
+    pub playlists: Shared<Vec<Playlist>>,
     pub night_drive_saved: bool,
-    pub recent: Vec<Track>,
+    pub recent: Shared<Vec<Track>>,
     pub listener: Arc<ListenerProfile>,
     pub resume: Option<ResumePoint>,
-    pub followed_artists: Vec<FollowedArtist>,
+    pub followed_artists: Shared<Vec<FollowedArtist>>,
     pub sidebar: SidebarPreferences,
     pub ui_font: crate::fonts::UiFont,
     pub theme: Theme,
@@ -137,7 +243,7 @@ pub struct Library {
     pub lyrics: crate::lyrics::Preferences,
     pub discord: crate::discord::Preferences,
     pub taste: crate::mixes::Taste,
-    pub daily: DailySnapshot,
+    pub daily: Shared<DailySnapshot>,
     pub playback: PlaybackPreferences,
     #[serde(deserialize_with = "deserialize_search_history")]
     pub search_history: Vec<SearchHistoryEntry>,
@@ -147,18 +253,21 @@ pub struct Library {
 #[serde(default)]
 pub struct ListenerProfile {
     pub username: String,
-    pub avatar: Vec<u8>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub banner: Vec<u8>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub banner_collage: Vec<u8>,
+    #[serde(skip_serializing_if = "ProfileImageBytes::is_empty")]
+    pub avatar: ProfileImageBytes,
+    #[serde(skip_serializing_if = "ProfileImageBytes::is_empty")]
+    pub banner: ProfileImageBytes,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub banner_position: Option<[f32; 2]>,
+    #[serde(skip_serializing_if = "ProfileImageBytes::is_empty")]
+    pub banner_collage: ProfileImageBytes,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub banner_style: Option<ListenerBanner>,
-    pub tracks: std::collections::HashMap<String, Track>,
+    pub tracks: Shared<std::collections::HashMap<String, Track>>,
     #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
-    pub recording_genres: std::collections::HashMap<String, Option<String>>,
-    #[serde(alias = "scrobbles")]
-    pub listens: Vec<Listen>,
+    pub recording_genres: Shared<std::collections::HashMap<String, Option<String>>>,
+    #[serde(alias = "scrobbles", deserialize_with = "deserialize_listens")]
+    pub listens: Shared<Vec<Listen>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,8 +294,43 @@ impl ListenerProfile {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Listen {
-    pub track_id: String,
+    pub track_id: Arc<str>,
     pub played_at: u64,
+}
+
+fn deserialize_listens<'de, D: serde::Deserializer<'de>>(data: D) -> Result<Shared<Vec<Listen>>, D::Error> {
+    #[derive(Deserialize)]
+    struct Entry<'a> {
+        #[serde(borrow)]
+        track_id: Cow<'a, str>,
+        played_at: u64,
+    }
+
+    struct Listens;
+    impl<'de> serde::de::Visitor<'de> for Listens {
+        type Value = Shared<Vec<Listen>>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a list of listening events")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut ids = HashSet::<Arc<str>>::new();
+            let mut listens = Vec::new();
+            while let Some(entry) = seq.next_element::<Entry<'de>>()? {
+                let track_id = if let Some(id) = ids.get(entry.track_id.as_ref()) {
+                    id.clone()
+                } else {
+                    let id: Arc<str> = Arc::from(entry.track_id.as_ref());
+                    ids.insert(id.clone());
+                    id
+                };
+                listens.push(Listen { track_id, played_at: entry.played_at });
+            }
+            Ok(listens.into())
+        }
+    }
+    data.deserialize_seq(Listens)
 }
 
 pub fn unix_time() -> u64 {
@@ -506,7 +650,7 @@ pub struct ResumePoint {
 pub struct Playlist {
     pub id: u64,
     pub name: String,
-    pub tracks: Vec<Track>,
+    pub tracks: Shared<Vec<Track>>,
     #[serde(default)]
     pub favorite: bool,
 }
@@ -621,11 +765,12 @@ impl Collection {
             .copied()
             .find(|byte| !byte.is_ascii_whitespace());
         if first != Some(b'[') {
-            return serde_json::from_slice(&bytes).context("Could not read the Sona library");
+            return Track::with_shared_metadata(|| serde_json::from_slice(&bytes))
+                .context("Could not read the Sona library");
         }
 
         // Earlier versions stored Saved tracks as a bare JSON array.
-        let mut tracks: Vec<Track> =
+        let mut tracks: Vec<TrackData> =
             serde_json::from_slice(&bytes).context("Could not read the Sona library")?;
         for track in &mut tracks {
             let mut parts = track.artist.split(" • ");
@@ -646,7 +791,7 @@ impl Collection {
             }
         }
         Ok(Library {
-            liked: tracks,
+            liked: tracks.into_iter().map(Track::from).collect::<Vec<_>>().into(),
             ..Default::default()
         })
     }
@@ -724,7 +869,7 @@ impl Library {
         self.playlists.push(Playlist {
             id,
             name: name.trim().into(),
-            tracks: track.into_iter().collect(),
+            tracks: track.into_iter().collect::<Vec<_>>().into(),
             favorite: false,
         });
         Ok(id)

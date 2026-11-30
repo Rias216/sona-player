@@ -545,7 +545,7 @@ pub struct App {
     pub(crate) active_drag: Option<AnyDrag>,
     pub(crate) background_executor: BackgroundExecutor,
     pub(crate) foreground_executor: ForegroundExecutor,
-    pub(crate) loading_assets: FxHashMap<(TypeId, u64), Box<dyn Any>>,
+    loading_assets: FxHashMap<(TypeId, u64), AssetEntry>,
     asset_source: Arc<dyn AssetSource>,
     pub(crate) svg_renderer: SvgRenderer,
     http_client: Arc<dyn HttpClient>,
@@ -589,6 +589,11 @@ pub struct App {
     #[cfg(any(test, feature = "test-support", debug_assertions))]
     pub(crate) name: Option<&'static str>,
     quitting: bool,
+}
+
+struct AssetEntry {
+    task: Box<dyn Any>,
+    waiting_views: Option<Rc<RefCell<FxHashSet<EntityId>>>>,
 }
 
 impl App {
@@ -2006,21 +2011,32 @@ impl App {
     /// time, and the results of this call will be cached
     pub fn fetch_asset<A: Asset>(&mut self, source: &A::Source) -> (Shared<Task<A::Output>>, bool) {
         let asset_id = (TypeId::of::<A>(), hash(source));
-        let mut is_first = false;
-        let task = self
-            .loading_assets
-            .remove(&asset_id)
-            .map(|boxed_task| *boxed_task.downcast::<Shared<Task<A::Output>>>().unwrap())
-            .unwrap_or_else(|| {
-                is_first = true;
-                let future = A::load(source.clone(), self);
+        if let Some(entry) = self.loading_assets.get(&asset_id) {
+            let task = entry.task.downcast_ref::<Shared<Task<A::Output>>>().unwrap();
+            return (task.clone(), false);
+        }
+        let future = A::load(source.clone(), self);
+        let task = self.background_executor().spawn(future).shared();
+        self.loading_assets.insert(asset_id, AssetEntry {
+            task: Box::new(task.clone()),
+            waiting_views: None,
+        });
+        (task, true)
+    }
 
-                self.background_executor().spawn(future).shared()
-            });
-
-        self.loading_assets.insert(asset_id, Box::new(task.clone()));
-
-        (task, is_first)
+    pub(crate) fn watch_asset<A: Asset>(
+        &mut self,
+        source: &A::Source,
+        view: EntityId,
+    ) -> Option<Rc<RefCell<FxHashSet<EntityId>>>> {
+        let entry = self.loading_assets.get_mut(&(TypeId::of::<A>(), hash(source)))?;
+        if let Some(views) = &entry.waiting_views {
+            views.borrow_mut().insert(view);
+            return None;
+        }
+        let views = Rc::new(RefCell::new(FxHashSet::from_iter([view])));
+        entry.waiting_views = Some(views.clone());
+        Some(views)
     }
 
     /// Obtain a new [`FocusHandle`], which allows you to track and manipulate the keyboard focus

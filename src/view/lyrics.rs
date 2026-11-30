@@ -1941,10 +1941,13 @@ impl Desk {
                 .is_none_or(|art| (art.id, art.blur, art.amount) != key)
         {
             let cover = Arc::clone(cover);
+            let prepared = self.theater.artwork.as_ref()
+                .filter(|art| art.id == cover.id)
+                .map(|art| (art.preview.clone(), art.colors));
             let task = cx.spawn_in(window, async move |weak, cx| {
                 let artwork = cx
                     .background_executor()
-                    .spawn(async move { art::TheaterArtwork::new(&cover, blur, amount) })
+                    .spawn(async move { art::TheaterArtwork::new(&cover, blur, amount, prepared) })
                     .await;
                 if let Some(artwork) = artwork {
                     let _ = weak.update_in(cx, |desk, window, cx| {
@@ -1956,9 +1959,10 @@ impl Desk {
                         {
                             return;
                         }
+                        let preview_id = artwork.preview.id;
                         if let Some(old) = desk.theater.artwork.replace(artwork) {
                             for image in [old.image, old.soft, old.preview] {
-                                if image.id != old.id {
+                                if image.id != old.id && image.id != preview_id {
                                     cx.drop_image(image, Some(window));
                                 }
                             }
@@ -1987,10 +1991,6 @@ impl Desk {
                 progress(art.loaded, look.fade_ms).min(entrance)
             })
         };
-        if entrance < 1. || (cover.is_some() && art_visibility < 1.) || morphing || reactive {
-            window.request_animation_frame();
-            self.raf_requested = true;
-        }
         let mut interaction = [0., 0.];
         let bounds = self.theater.scroll.bounds();
         if look.interactive
@@ -2019,6 +2019,9 @@ impl Desk {
             pulse,
             false,
         );
+        if entrance < 1. || (cover.is_some() && art_visibility < 1.) || morphing || reactive {
+            self.request_playback_frame(window);
+        }
         let mut pane = div()
             .id("theater")
             .relative()
@@ -2159,8 +2162,7 @@ impl Desk {
         if !reduced
             && (departing || loading && version.is_none() || self.theater.lyric_reveal.is_some())
         {
-            window.request_animation_frame();
-            self.raf_requested = true;
+            self.request_playback_frame(window);
         }
         if departing || version.is_none() && loading {
             content = content.child(self.theater_lyric_loader(reduced, window));
@@ -2431,12 +2433,8 @@ impl Desk {
         } else {
             progress(switched, look.highlight_ms.min(800) + 20)
         };
-        if follow
-            && !self.raf_requested
-            && (slide < 1. || highlight < 1. || (boundary < 1. && previous_focus != focus))
-        {
-            window.request_animation_frame();
-            self.raf_requested = true;
+        if follow && (slide < 1. || highlight < 1. || (boundary < 1. && previous_focus != focus)) {
+            self.request_playback_frame(window);
         }
         let inactive = (f32::from(look.inactive_opacity.min(100)) * 0.62).round() / 100.;
         let glow = if look.ambient_text {
@@ -2603,10 +2601,11 @@ impl Desk {
             let trailing = bottom + offsets[version.lines.len()] - offsets[range.end];
             let offsets = offsets.clone();
             let rendered = range.clone();
+            let clock = self.playback_clock.entity_id();
             return view
                 .on_children_prepainted(move |_, window, _| {
                     if visible_lyrics(&offsets, top, &scroll) != rendered {
-                        window.request_animation_frame();
+                        window.on_next_frame(move |_, cx| cx.notify(clock));
                     }
                 })
                 .id("theater-lines")

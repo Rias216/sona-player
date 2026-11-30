@@ -3,13 +3,23 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     collections::HashSet,
+    ops::{Deref, DerefMut},
     sync::{Arc, Mutex},
 };
 use url::Url;
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
-pub struct Track {
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct Track(Arc<TrackData>);
+
+thread_local! {
+    static LIBRARY_TRACKS: RefCell<Option<HashSet<Arc<TrackData>>>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
+pub struct TrackData {
     pub id: String,
     pub title: String,
     pub artist: String,
@@ -27,7 +37,7 @@ pub struct Track {
     pub thumbnail: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 pub struct ArtistCredit {
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -87,7 +97,44 @@ pub struct AlbumDetails {
     pub tracks: Vec<Track>,
 }
 
-impl Track {
+impl From<TrackData> for Track {
+    fn from(data: TrackData) -> Self {
+        Self(Arc::new(data))
+    }
+}
+
+impl<'de> Deserialize<'de> for Track {
+    fn deserialize<D: serde::Deserializer<'de>>(data: D) -> Result<Self, D::Error> {
+        let data = TrackData::deserialize(data)?;
+        Ok(Self(LIBRARY_TRACKS.with_borrow_mut(|tracks| {
+            let Some(tracks) = tracks else {
+                return Arc::new(data);
+            };
+            if let Some(track) = tracks.get(&data) {
+                return track.clone();
+            }
+            let track = Arc::new(data);
+            tracks.insert(track.clone());
+            track
+        })))
+    }
+}
+
+impl Deref for Track {
+    type Target = TrackData;
+
+    fn deref(&self) -> &TrackData {
+        &self.0
+    }
+}
+
+impl DerefMut for Track {
+    fn deref_mut(&mut self) -> &mut TrackData {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl TrackData {
     pub fn album_release(&self) -> Option<ArtistRelease> {
         (!self.album_id.is_empty() && !self.album.is_empty()).then(|| ArtistRelease {
             browse_id: self.album_id.clone(),
@@ -141,6 +188,20 @@ impl Track {
                     .take(if inferred { usize::MAX } else { 0 }),
             )
     }
+}
+
+impl Track {
+    /// Shares identical track records for this load and releases the temporary index afterward.
+    pub(crate) fn with_shared_metadata<T>(load: impl FnOnce() -> T) -> T {
+        struct Restore(Option<HashSet<Arc<TrackData>>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                LIBRARY_TRACKS.with_borrow_mut(|tracks| *tracks = self.0.take());
+            }
+        }
+        let _restore = Restore(LIBRARY_TRACKS.replace(Some(HashSet::new())));
+        load()
+    }
 
     pub fn from_link(input: &str) -> Option<Self> {
         let url = Url::parse(input).ok()?;
@@ -158,11 +219,14 @@ impl Track {
         {
             return None;
         }
-        Some(Self {
-            title: id.clone(),
-            id,
-            ..Default::default()
-        })
+        Some(
+            TrackData {
+                title: id.clone(),
+                id,
+                ..Default::default()
+            }
+            .into(),
+        )
     }
 }
 
@@ -297,7 +361,7 @@ fn parse_track_row(row: &Value) -> Option<(Track, String)> {
         None,
     );
     Some((
-        Track {
+        TrackData {
             id: id.into(),
             title,
             artist,
@@ -307,7 +371,8 @@ fn parse_track_row(row: &Value) -> Option<(Track, String)> {
             album_id,
             duration,
             thumbnail,
-        },
+        }
+        .into(),
         plays,
     ))
 }
@@ -392,22 +457,25 @@ fn walk_radio(value: &Value, seen: &mut HashSet<String>, tracks: &mut Vec<Track>
                 seconds.checked_mul(60)?.checked_add(part.parse().ok()?)
             })
             .unwrap_or(0);
-        tracks.push(Track {
-            id: id.into(),
-            title,
-            artist,
-            artist_id,
-            artist_credits,
-            album: album.into(),
-            album_id: album_id.into(),
-            duration,
-            thumbnail: pick_thumb(
-                row.pointer("/thumbnail/thumbnails")
-                    .and_then(Value::as_array),
-                96,
-                None,
-            ),
-        });
+        tracks.push(
+            TrackData {
+                id: id.into(),
+                title,
+                artist,
+                artist_id,
+                artist_credits,
+                album: album.into(),
+                album_id: album_id.into(),
+                duration,
+                thumbnail: pick_thumb(
+                    row.pointer("/thumbnail/thumbnails")
+                        .and_then(Value::as_array),
+                    96,
+                    None,
+                ),
+            }
+            .into(),
+        );
     } else if let Some(object) = value.as_object() {
         for child in object.values() {
             walk_radio(child, seen, tracks);
@@ -1028,16 +1096,16 @@ mod tests {
     #[test]
     fn track_from_link_parses_supported_urls_and_rejects_invalid() {
         assert_eq!(
-            Track::from_link("https://music.youtube.com/watch?v=5NV6Rdv1a3I").map(|t| t.id),
+            Track::from_link("https://music.youtube.com/watch?v=5NV6Rdv1a3I").map(|t| t.id.clone()),
             Some("5NV6Rdv1a3I".into())
         );
         assert_eq!(
             Track::from_link("https://www.youtube.com/watch?v=LfgNorryffc&list=PL123")
-                .map(|t| t.id),
+                .map(|t| t.id.clone()),
             Some("LfgNorryffc".into())
         );
         assert_eq!(
-            Track::from_link("https://youtu.be/dX3k_QDnzHE").map(|t| t.id),
+            Track::from_link("https://youtu.be/dX3k_QDnzHE").map(|t| t.id.clone()),
             Some("dX3k_QDnzHE".into())
         );
         assert!(Track::from_link("https://example.com/watch?v=5NV6Rdv1a3I").is_none());

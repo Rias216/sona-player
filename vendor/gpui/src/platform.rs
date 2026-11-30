@@ -488,8 +488,12 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn toggle_fullscreen(&self);
     fn is_fullscreen(&self) -> bool;
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>);
-    fn frame_request_flag(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+    fn frame_request_callback(&self) -> Option<Rc<dyn Fn()>> {
         None
+    }
+    #[cfg(target_os = "windows")]
+    fn is_minimized(&self) -> bool {
+        false
     }
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>);
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>);
@@ -501,6 +505,10 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_close(&self, callback: Box<dyn FnOnce()>);
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn draw(&self, scene: &Scene);
+    #[cfg(target_os = "windows")]
+    fn draw_with_damage(&self, scene: &Scene, _damage: crate::SceneDamage) {
+        self.draw(scene);
+    }
     fn completed_frame(&self) {}
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
 
@@ -768,6 +776,16 @@ pub(crate) trait PlatformAtlas: Send + Sync {
         key: &AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>>;
+    #[cfg(target_os = "windows")]
+    fn replace_image(
+        &self,
+        _key: &AtlasKey,
+        _size: Size<DevicePixels>,
+        _changed: Bounds<DevicePixels>,
+        _pixels: &[u8],
+    ) -> Option<AtlasTile> {
+        None
+    }
     fn remove(&self, key: &AtlasKey);
 }
 

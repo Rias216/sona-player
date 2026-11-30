@@ -13,108 +13,120 @@ const HOME_EXIT_SECS: f32 = 0.20;
 const LIBRARY_CARD_HEIGHT: f32 = 74.;
 const LIBRARY_CARD_GAP: f32 = 16.;
 
-fn home_wave(animated: bool, frame_pending: Rc<Cell<bool>>) -> impl IntoElement {
+fn home_gradient() -> gpui::Background {
+    linear_gradient(
+        165.,
+        linear_color_stop(rgb(palette().home_glow), 0.),
+        linear_color_stop(rgb(palette().panel), 1.),
+    )
+}
+
+fn paint_home_wave(
+    bounds: Bounds<Pixels>,
+    animated: bool,
+    frame_pending: &Rc<Cell<bool>>,
+    view: gpui::EntityId,
+    window: &mut Window,
+    cx: &mut App,
+) {
     static CLOCK: LazyLock<Instant> = LazyLock::new(Instant::now);
     let color = palette().home_line;
-    canvas(
-        |_, _, _| {},
-        move |bounds, _, window, cx| {
-            let visible = bounds.intersect(&window.content_mask().bounds);
-            if visible.size.width <= px(0.) || visible.size.height <= px(0.) {
-                return;
-            }
-            let elapsed = if animated {
-                if !frame_pending.replace(true) {
-                    let delay =
-                        Duration::from_millis(if window.is_window_active() { 40 } else { 125 });
-                    let pending = Rc::downgrade(&frame_pending);
-                    let view = window.current_view();
-                    let timer = cx.background_executor().timer(delay);
-                    window
-                        .spawn(cx, async move |cx| {
-                            timer.await;
-                            if let Some(pending) = pending.upgrade() {
-                                pending.set(false);
-                                let _ = cx.update(|_, cx| cx.notify(view));
-                            }
-                        })
-                        .detach();
-                }
-                CLOCK.elapsed().as_secs_f64()
-            } else {
-                0.
-            };
-            let drift = |period: f64, offset: f32| {
-                ((elapsed % period / period) as f32 * std::f32::consts::TAU + offset).sin()
-            };
-            let at = |x: f32, y: f32| {
-                bounds.origin + point(bounds.size.width * x, bounds.size.height * y)
-            };
-            let glow = 0.94 + 0.12 * drift(67., 0.7);
-            let tinted = |alpha: f32| rgba((color << 8) | (alpha * glow).round() as u32);
+    let visible = bounds.intersect(&window.content_mask().bounds);
+    if visible.size.width <= px(0.) || visible.size.height <= px(0.) {
+        return;
+    }
+    let elapsed = if animated {
+        if !frame_pending.replace(true) {
+            let delay =
+                Duration::from_millis(if window.is_window_active() { 40 } else { 125 });
+            let pending = Rc::downgrade(frame_pending);
+            let timer = cx.background_executor().timer(delay);
+            window
+                .spawn(cx, async move |cx| {
+                    timer.await;
+                    if let Some(pending) = pending.upgrade() {
+                        pending.set(false);
+                        let _ = cx.update(|_, cx| cx.notify(view));
+                    }
+                })
+                .detach();
+        }
+        CLOCK.elapsed().as_secs_f64()
+    } else {
+        0.
+    };
+    let drift = |period: f64, offset: f32| {
+        ((elapsed % period / period) as f32 * std::f32::consts::TAU + offset).sin()
+    };
+    let at = |x: f32, y: f32| {
+        bounds.origin + point(bounds.size.width * x, bounds.size.height * y)
+    };
+    let glow = 0.94 + 0.12 * drift(67., 0.7);
+    let tinted = |alpha: f32| rgba((color << 8) | (alpha * glow).round() as u32);
 
-            let crest_x = 0.52 + 0.29 * drift(83., 0.72);
-            let crest_y = 0.48 + 0.24 * drift(57., 0.6);
-            let ridge_left = drift(71., -0.9);
-            let ridge_right = drift(97., 1.5);
-            let ridge = |width| {
-                let mut path = gpui::PathBuilder::stroke(px(width));
-                path.move_to(at(-0.12, 0.62 + 0.38 * ridge_left));
-                path.cubic_bezier_to(
-                    at(crest_x, crest_y),
-                    at(0.04, 0.88 - 0.50 * ridge_right),
-                    at(crest_x - 0.18, crest_y),
-                );
-                path.cubic_bezier_to(
-                    at(1.12, 0.55 - 0.41 * ridge_right),
-                    at(crest_x + 0.22, crest_y),
-                    at(0.93, 0.84 + 0.41 * ridge_left),
-                );
-                path.build()
-            };
-            for (width, alpha) in [(60., 3.), (28., 5.), (8., 8.), (1.3, 25.)] {
-                if let Ok(path) = ridge(width) {
-                    window.paint_path(path, tinted(alpha));
-                }
-            }
+    let crest_x = 0.52 + 0.29 * drift(83., 0.72);
+    let crest_y = 0.48 + 0.24 * drift(57., 0.6);
+    let ridge_left = drift(71., -0.9);
+    let ridge_right = drift(97., 1.5);
+    let ridge = |width| {
+        let mut path = gpui::PathBuilder::stroke(px(width));
+        path.move_to(at(-0.12, 0.62 + 0.38 * ridge_left));
+        path.cubic_bezier_to(
+            at(crest_x, crest_y),
+            at(0.04, 0.88 - 0.50 * ridge_right),
+            at(crest_x - 0.18, crest_y),
+        );
+        path.cubic_bezier_to(
+            at(1.12, 0.55 - 0.41 * ridge_right),
+            at(crest_x + 0.22, crest_y),
+            at(0.93, 0.84 + 0.41 * ridge_left),
+        );
+        path.build()
+    };
+    for (width, alpha) in [(60., 3.), (28., 5.), (8., 8.), (1.3, 25.)] {
+        if let Ok(path) = ridge(width) {
+            window.paint_path(path, tinted(alpha));
+        }
+    }
 
-            let center_x = 0.5 + 0.31 * drift(53., -0.8) + 0.08 * drift(89., 0.3);
-            let center_y = 0.5 + 0.23 * drift(43., -0.95) + 0.09 * drift(73., 1.4);
-            let tilt = 0.48 * drift(61., 1.85);
-            let left_bend = 0.53 * drift(47., -0.5);
-            let right_bend = 0.53 * drift(79., 0.5);
-            let tangent = 0.28 * drift(59., 1.2);
-            let strand = |width| {
-                let mut path = gpui::PathBuilder::stroke(px(width));
-                path.move_to(at(-0.13, 0.58 + tilt + left_bend * 0.45));
-                path.cubic_bezier_to(
-                    at(center_x, center_y),
-                    at((center_x - 0.34).max(-0.07), center_y + left_bend),
-                    at(center_x - 0.15, center_y + tangent),
-                );
-                path.cubic_bezier_to(
-                    at(1.13, 0.46 - tilt + right_bend * 0.45),
-                    at(center_x + 0.15, center_y - tangent),
-                    at((center_x + 0.34).min(1.07), center_y + right_bend),
-                );
-                path.build()
-            };
-            for (width, alpha) in [(44., 3.), (20., 6.), (6., 12.), (1.1, 96.)] {
-                if let Ok(path) = strand(width) {
-                    window.paint_path(path, tinted(alpha));
-                }
-            }
-        },
-    )
-    .absolute()
-    .inset_0()
-    .size_full()
+    let center_x = 0.5 + 0.31 * drift(53., -0.8) + 0.08 * drift(89., 0.3);
+    let center_y = 0.5 + 0.23 * drift(43., -0.95) + 0.09 * drift(73., 1.4);
+    let tilt = 0.48 * drift(61., 1.85);
+    let left_bend = 0.53 * drift(47., -0.5);
+    let right_bend = 0.53 * drift(79., 0.5);
+    let tangent = 0.28 * drift(59., 1.2);
+    let strand = |width| {
+        let mut path = gpui::PathBuilder::stroke(px(width));
+        path.move_to(at(-0.13, 0.58 + tilt + left_bend * 0.45));
+        path.cubic_bezier_to(
+            at(center_x, center_y),
+            at((center_x - 0.34).max(-0.07), center_y + left_bend),
+            at(center_x - 0.15, center_y + tangent),
+        );
+        path.cubic_bezier_to(
+            at(1.13, 0.46 - tilt + right_bend * 0.45),
+            at(center_x + 0.15, center_y - tangent),
+            at((center_x + 0.34).min(1.07), center_y + right_bend),
+        );
+        path.build()
+    };
+    for (width, alpha) in [(44., 3.), (20., 6.), (6., 12.), (1.1, 96.)] {
+        if let Ok(path) = strand(width) {
+            window.paint_path(path, tinted(alpha));
+        }
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct LibraryIndex {
     artists: Option<Rc<[ArtistEntry]>>,
     albums: Option<Rc<[Track]>>,
+}
+
+impl LibraryIndex {
+    pub(crate) fn invalidate_artists(&mut self) {
+        self.artists = None;
+    }
 }
 
 struct ArtistEntry {
@@ -295,12 +307,14 @@ impl ShelfMotion {
 pub(crate) struct HomeMotion {
     shelves: HashMap<&'static str, ShelfMotion>,
     wave_frame_pending: Rc<Cell<bool>>,
+    wave_bounds: Rc<Cell<Option<(Bounds<Pixels>, Bounds<Pixels>)>>>,
 }
 
 impl HomeMotion {
     pub(crate) fn reset(&mut self) {
         self.shelves.clear();
         self.wave_frame_pending = Rc::default();
+        self.wave_bounds = Rc::default();
     }
 }
 
@@ -835,7 +849,7 @@ impl Desk {
             )
     }
 
-    fn home_tracks(&self, pages: &[Page], limit: usize) -> Vec<(Page, usize, Track)> {
+    fn home_tracks<'a>(&'a self, pages: &'a [Page]) -> impl Iterator<Item = (Page, usize, &'a Track)> + 'a {
         let mut seen = HashSet::new();
         pages
             .iter()
@@ -846,10 +860,7 @@ impl Desk {
                     .enumerate()
                     .map(move |(index, track)| (page, index, track))
             })
-            .filter(|(_, _, track)| seen.insert(track.id.as_str()))
-            .take(limit)
-            .map(|(page, index, track)| (page, index, track.clone()))
-            .collect()
+            .filter(move |(_, _, track)| seen.insert(track.id.as_str()))
     }
 
     fn home_shortcut(
@@ -931,10 +942,10 @@ impl Desk {
 
         let limit: usize = if columns == 2 { 6 } else { 8 };
         let sources = [Page::Recent, Page::Liked, Page::Home, Page::Featured];
-        for (page, index, track) in self.home_tracks(&sources, limit.saturating_sub(cards.len())) {
+        for (page, index, track) in self.home_tracks(&sources).take(limit.saturating_sub(cards.len())) {
             cards.push((
                 format!("quick:{}", track.id),
-                HomeTileKind::QuickTrack { page, index, track },
+                HomeTileKind::QuickTrack { page, index, track: track.clone() },
             ));
         }
         self.animated_shelf(
@@ -1016,9 +1027,9 @@ impl Desk {
         let artists = Self::artist_links("home-track-artists", &track.credits_cow(), cx);
         let card = if art_size.is_some() {
             artwork_tile(
-                (ElementId::from("home-track"), track.id),
+                (ElementId::from("home-track"), track.id.clone()),
                 group.clone(),
-                track.title,
+                track.title.clone(),
                 artists,
                 cover
                     .relative()
@@ -1027,8 +1038,8 @@ impl Desk {
             )
         } else {
             quick_tile(
-                (ElementId::from("quick-track"), track.id),
-                track.title,
+                (ElementId::from("quick-track"), track.id.clone()),
+                track.title.clone(),
                 artists,
                 cover,
                 icon,
@@ -1629,7 +1640,10 @@ impl Desk {
     ) -> Div {
         let mut shelves = div().flex().flex_col().gap(px(22.));
         let displayed_ids: Vec<String> = if self.library.data.recent.is_empty() {
-            let starters = self.home_tracks(&[Page::Home, Page::Featured], columns);
+            let starters: Vec<_> = self.home_tracks(&[Page::Home, Page::Featured])
+                .take(columns)
+                .map(|(page, index, track)| (page, index, track.clone()))
+                .collect();
             let ids: Vec<String> = starters.iter().map(|(_, _, t)| t.id.clone()).collect();
             if !starters.is_empty() {
                 let cards =
@@ -1666,10 +1680,10 @@ impl Desk {
         };
 
         let featured: Vec<_> = self
-            .home_tracks(&[Page::Featured], usize::MAX)
-            .into_iter()
+            .home_tracks(&[Page::Featured])
             .filter(|(_, _, track)| !displayed_ids.iter().any(|shown_id| shown_id == &track.id))
             .take(columns)
+            .map(|(page, index, track)| (page, index, track.clone()))
             .collect();
         if featured.is_empty() {
             shelves
@@ -1748,6 +1762,23 @@ impl Desk {
         })
     }
 
+    pub(super) fn home_backdrop(&self) -> impl IntoElement + use<> {
+        let geometry = self.home_motion.wave_bounds.clone();
+        let pending = self.home_motion.wave_frame_pending.clone();
+        let clock = self.playback_clock.entity_id();
+        let animated = !self.library.data.lyrics.reduce_motion
+            && (!self.benchmark || self.benchmark_foreground);
+        canvas(|_, _, _| {}, move |_, _, window, cx| {
+            if let Some((bounds, mask)) = geometry.get() {
+                window.with_content_mask(Some(gpui::ContentMask { bounds: mask }), |window| {
+                    window.paint_quad(gpui::fill(bounds, home_gradient()));
+                    paint_home_wave(bounds, animated, &pending, clock, window, cx);
+                });
+            }
+        })
+        .absolute().inset_0().size_full()
+    }
+
     pub(super) fn render_home(
         &mut self,
         narrow: bool,
@@ -1774,7 +1805,14 @@ impl Desk {
         );
         let listening =
             self.home_listening_shelves(width, track_columns, card_size(track_columns), window, cx);
-        let animate_wave = !self.library.data.lyrics.reduce_motion
+        let geometry = self.home_motion.wave_bounds.clone();
+        // The transition fades the whole page together. Once it settles, the
+        // backdrop can repaint behind the cached, transparent content pane.
+        let transitioning = self.page_transition.is_some_and(|(started, _)| {
+            started.elapsed().as_secs_f32() < 0.20 && !self.library.data.lyrics.reduce_motion
+        });
+        let pending = self.home_motion.wave_frame_pending.clone();
+        let animated = !self.library.data.lyrics.reduce_motion
             && (!self.benchmark || self.benchmark_foreground);
         let sections = div()
             .px(px(inset))
@@ -1802,15 +1840,14 @@ impl Desk {
                     .px(px(inset))
                     .pt(px(14.))
                     .pb(px(17.))
-                    .bg(linear_gradient(
-                        165.,
-                        linear_color_stop(rgb(palette().home_glow), 0.),
-                        linear_color_stop(rgb(palette().panel), 1.),
-                    ))
-                    .child(home_wave(
-                        animate_wave,
-                        self.home_motion.wave_frame_pending.clone(),
-                    ))
+                    .when(transitioning, |el| el.bg(home_gradient()))
+                    .child(canvas(move |bounds, window, _| {
+                        geometry.set((!transitioning).then(|| (bounds, window.content_mask().bounds)));
+                    }, move |bounds, _, window, cx| {
+                        if transitioning {
+                            paint_home_wave(bounds, animated, &pending, window.current_view(), window, cx);
+                        }
+                    }).absolute().inset_0().size_full())
                     .child(
                         div()
                             .relative()

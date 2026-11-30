@@ -260,7 +260,7 @@ pub fn worker(
         while let Ok(seed) = rx.recv_blocking() {
             let matches = lookup(&catalog, &seed);
             if updates
-                .send_blocking(Event::Audience(seed.id, matches))
+                .send_blocking(Event::Audience(seed.id.clone(), matches))
                 .is_err()
             {
                 break;

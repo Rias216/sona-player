@@ -3,7 +3,7 @@ pub mod audience;
 use crate::{
     Desk,
     catalog::{Catalog, Track},
-    library::Library,
+    library::{Library, Shared},
     player::Event,
 };
 use anyhow::Result;
@@ -19,11 +19,11 @@ use url::Url;
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Taste {
-    pub plays: HashMap<String, u32>,
-    pub tempos: HashMap<String, f32>,
-    pub genres: HashMap<String, Vec<String>>,
-    pub radio_cache: HashMap<String, Vec<Track>>,
-    pub audience: HashMap<String, audience::Matches>,
+    pub plays: Shared<HashMap<String, u32>>,
+    pub tempos: Shared<HashMap<String, f32>>,
+    pub genres: Shared<HashMap<String, Vec<String>>>,
+    pub radio_cache: Shared<HashMap<String, Vec<Track>>>,
+    pub audience: Shared<HashMap<String, audience::Matches>>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -734,10 +734,9 @@ impl Desk {
                 day,
                 mixes,
                 stations,
-            };
+            }.into();
             Ok(())
         });
-        self.warm_mix_artists();
     }
 
     pub fn warm_mix_seeds(&mut self) {
@@ -747,11 +746,14 @@ impl Desk {
             .recent
             .iter()
             .chain(&self.library.data.liked)
-            .take(12)
+            .take(6)
             .cloned()
             .collect();
-        for track in seeds.into_iter().take(6) {
-            if !self.mix_discovery.requested.contains(&track.id) && !track.artist.is_empty() {
+        for track in seeds {
+            if !self.mix_discovery.requested.contains(&track.id)
+                && !self.library.data.taste.radio_cache.contains_key(&track.id)
+                && !track.artist.is_empty()
+            {
                 let id = track.id.clone();
                 if self.mix_jobs.try_send(MixJob::Radio(track.clone())).is_ok() {
                     self.mix_discovery.requested.insert(id);
@@ -1300,17 +1302,18 @@ pub fn build_endless_queue(
 
 #[cfg(test)]
 mod tests {
+    use crate::catalog::TrackData;
     use super::*;
 
     fn track(id: &str, artist: &str, album: &str, duration: u32) -> Track {
-        Track {
+        TrackData {
             id: id.into(),
             title: id.into(),
             artist: artist.into(),
             album: album.into(),
             duration,
             ..Default::default()
-        }
+        }.into()
     }
 
     #[test]
@@ -1374,7 +1377,7 @@ mod tests {
         discovery.radio.insert(old.id.clone(), vec![first.clone()]);
         discovery.radio.insert(new.id.clone(), vec![second.clone()]);
         let mut library = Library::default();
-        library.taste.radio_cache.clone_from(&discovery.radio);
+        library.taste.radio_cache = discovery.radio.clone().into();
         let next = |session: &SessionTaste| {
             build_endless_queue(
                 session,

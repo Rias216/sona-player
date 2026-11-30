@@ -28,6 +28,8 @@ pub(crate) struct Scene {
     pub(crate) shadows: Vec<Shadow>,
     pub(crate) quads: Vec<Quad>,
     pub(crate) paths: Vec<Path<ScaledPixels>>,
+    // Paths are sorted for drawing; replay operations refer to insertion IDs.
+    path_indices: Vec<usize>,
     pub(crate) underlines: Vec<Underline>,
     pub(crate) monochrome_sprites: Vec<MonochromeSprite>,
     pub(crate) polychrome_sprites: Vec<PolychromeSprite>,
@@ -40,6 +42,7 @@ impl Scene {
         self.primitive_bounds.clear();
         self.layer_stack.clear();
         self.paths.clear();
+        self.path_indices.clear();
         self.shadows.clear();
         self.quads.clear();
         self.underlines.clear();
@@ -50,6 +53,86 @@ impl Scene {
 
     pub fn len(&self) -> usize {
         self.paint_operations.len()
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn damage_from(&self, previous: &Self) -> SceneDamage {
+        let new = &self.paint_operations;
+        let old = &previous.paint_operations;
+        let same = |(a, b): (&PaintOperation, &PaintOperation)| {
+            a.same_paint(b, self, previous)
+        };
+        let prefix = new.iter().zip(old).take_while(|&(a, b)| same((a, b))).count();
+        let new = &new[prefix..];
+        let old = &old[prefix..];
+        let suffix = new.iter().rev().zip(old.iter().rev())
+            .take_while(|&(a, b)| same((a, b))).count();
+        let new = &new[..new.len() - suffix];
+        let old = &old[..old.len() - suffix];
+
+        let mut damage = SceneDamage::None;
+        if new.len() == old.len() {
+            for (a, b) in new.iter().zip(old) {
+                if !same((a, b)) {
+                    damage = damage.union(a.damage(self)).union(b.damage(previous));
+                }
+            }
+        } else {
+            for operation in new {
+                damage = damage.union(operation.damage(self));
+            }
+            for operation in old {
+                damage = damage.union(operation.damage(previous));
+            }
+        }
+        damage
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn damage_for_image(
+        &self,
+        tile: &AtlasTile,
+        changed: Bounds<crate::DevicePixels>,
+    ) -> (bool, SceneDamage) {
+        let mut visible = false;
+        let mut damage = SceneDamage::None;
+        let source = (!changed.is_empty()).then(|| {
+            // Account for the adjacent texels read by bilinear sampling.
+            let filtered = changed.dilate(crate::DevicePixels(1));
+            let atlas = filtered + tile.bounds.origin;
+            let image = filtered.intersect(&Bounds::new(Point::default(), tile.bounds.size));
+            (atlas, image)
+        });
+        for sprite in &self.polychrome_sprites {
+            if sprite.tile.texture_id != tile.texture_id {
+                continue;
+            }
+            let bounds = sprite.bounds.intersect(&sprite.content_mask.bounds);
+            if bounds.is_empty() {
+                continue;
+            }
+            if sprite.tile == *tile {
+                visible = true;
+                if let Some((_, image)) = source {
+                    let width = tile.bounds.size.width.0 as f32;
+                    let height = tile.bounds.size.height.0 as f32;
+                    let map = |p: Point<crate::DevicePixels>| {
+                        sprite.bounds.origin + point(
+                            sprite.bounds.size.width * (p.x.0 as f32 / width),
+                            sprite.bounds.size.height * (p.y.0 as f32 / height),
+                        )
+                    };
+                    let rect = Bounds::from_corners(map(image.origin), map(image.bottom_right()))
+                        .intersect(&bounds);
+                    if !rect.is_empty() {
+                        damage = damage.union(SceneDamage::Region(rect));
+                    }
+                }
+            } else if source.is_some_and(|(atlas, _)| atlas.intersects(&sprite.tile.bounds)) {
+                damage = damage.union(SceneDamage::Region(bounds));
+            }
+        }
+        (visible, damage)
     }
 
     pub fn push_layer(&mut self, bounds: Bounds<ScaledPixels>) {
@@ -79,6 +162,13 @@ impl Scene {
             .last()
             .copied()
             .unwrap_or_else(|| self.primitive_bounds.insert(clipped_bounds));
+        if let Primitive::Path(mut path) = primitive {
+            path.order = order;
+            path.id = PathId(self.paths.len());
+            self.paint_operations.push(PaintOperation::Path(path.id));
+            self.paths.push(path);
+            return;
+        }
         match &mut primitive {
             Primitive::Shadow(shadow) => {
                 shadow.order = order;
@@ -88,11 +178,7 @@ impl Scene {
                 quad.order = order;
                 self.quads.push(quad.clone());
             }
-            Primitive::Path(path) => {
-                path.order = order;
-                path.id = PathId(self.paths.len());
-                self.paths.push(path.clone());
-            }
+            Primitive::Path(_) => unreachable!(),
             Primitive::Underline(underline) => {
                 underline.order = order;
                 self.underlines.push(underline.clone());
@@ -118,6 +204,9 @@ impl Scene {
         for operation in &prev_scene.paint_operations[range] {
             match operation {
                 PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
+                PaintOperation::Path(id) => {
+                    self.insert_primitive(prev_scene.paths[prev_scene.path_indices[id.0]].clone())
+                }
                 PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
                 PaintOperation::EndLayer => self.pop_layer(),
             }
@@ -128,6 +217,10 @@ impl Scene {
         self.shadows.sort_by_key(|shadow| shadow.order);
         self.quads.sort_by_key(|quad| quad.order);
         self.paths.sort_by_key(|path| path.order);
+        self.path_indices.resize(self.paths.len(), 0);
+        for (index, path) in self.paths.iter().enumerate() {
+            self.path_indices[path.id.0] = index;
+        }
         self.underlines.sort_by_key(|underline| underline.order);
         self.monochrome_sprites
             .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
@@ -191,11 +284,68 @@ pub(crate) enum PrimitiveKind {
 
 pub(crate) enum PaintOperation {
     Primitive(Primitive),
+    Path(PathId),
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,
 }
 
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Default)]
+pub(crate) enum SceneDamage {
+    #[default]
+    None,
+    Region(Bounds<ScaledPixels>),
+    Full,
+}
+
+#[cfg(target_os = "windows")]
+impl SceneDamage {
+    pub(crate) fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Full, _) | (_, Self::Full) => Self::Full,
+            (Self::None, damage) | (damage, Self::None) => damage,
+            (Self::Region(a), Self::Region(b)) => Self::Region(a.union(&b)),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl PaintOperation {
+    fn same_paint(&self, other: &Self, scene: &Scene, previous: &Scene) -> bool {
+        match (self, other) {
+            (Self::Primitive(a), Self::Primitive(b)) => a == b,
+            (Self::StartLayer(a), Self::StartLayer(b)) => a == b,
+            (Self::EndLayer, Self::EndLayer) => true,
+            (Self::Path(a), Self::Path(b)) => {
+                let a = &scene.paths[scene.path_indices[a.0]];
+                let b = &previous.paths[previous.path_indices[b.0]];
+                a.order == b.order && a.bounds == b.bounds && a.content_mask == b.content_mask
+                    && a.color == b.color && a.vertices == b.vertices
+            }
+            _ => false,
+        }
+    }
+
+    fn damage(&self, scene: &Scene) -> SceneDamage {
+        let bounds = match self {
+            Self::Path(id) => scene.paths[scene.path_indices[id.0]].clipped_bounds(),
+            Self::Primitive(primitive) => match primitive {
+                Primitive::Shadow(shadow) => shadow.painted_bounds(),
+                Primitive::MonochromeSprite(sprite) => sprite.painted_bounds(),
+                _ => primitive.bounds().intersect(&primitive.content_mask().bounds),
+            },
+            Self::StartLayer(_) | Self::EndLayer => return SceneDamage::Full,
+        };
+        if bounds.is_empty() {
+            SceneDamage::None
+        } else {
+            SceneDamage::Region(bounds)
+        }
+    }
+}
+
 #[derive(Clone)]
+#[cfg_attr(target_os = "windows", derive(PartialEq))]
 pub(crate) enum Primitive {
     Shadow(Shadow),
     Quad(Quad),
@@ -448,7 +598,30 @@ pub(crate) enum PrimitiveBatch<'a> {
     Surfaces(&'a [PaintSurface]),
 }
 
+#[cfg(target_os = "windows")]
+impl PrimitiveBatch<'_> {
+    pub(crate) fn intersects(&self, region: &Bounds<ScaledPixels>) -> bool {
+        let intersects = |bounds: &Bounds<ScaledPixels>, mask: &ContentMask<ScaledPixels>| {
+            region.intersects(bounds) && region.intersects(&mask.bounds)
+        };
+        match self {
+            Self::Shadows(items) => items.iter().any(|item| region.intersects(&item.painted_bounds())),
+            Self::Quads(items) => items.iter().any(|item| intersects(&item.bounds, &item.content_mask)),
+            Self::Paths(items) => items.iter().any(|item| intersects(&item.bounds, &item.content_mask)),
+            Self::Underlines(items) => items.iter().any(|item| intersects(&item.bounds, &item.content_mask)),
+            Self::MonochromeSprites { sprites, .. } => sprites.iter().any(|item| {
+                region.intersects(&item.content_mask.bounds) && region.intersects(&item.painted_bounds())
+            }),
+            Self::PolychromeSprites { sprites, .. } => {
+                sprites.iter().any(|item| intersects(&item.bounds, &item.content_mask))
+            }
+            Self::Surfaces(items) => items.iter().any(|item| intersects(&item.bounds, &item.content_mask)),
+        }
+    }
+}
+
 #[derive(Default, Debug, Clone)]
+#[cfg_attr(target_os = "windows", derive(PartialEq))]
 #[repr(C)]
 pub(crate) struct Quad {
     pub order: DrawOrder,
@@ -468,6 +641,7 @@ impl From<Quad> for Primitive {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(target_os = "windows", derive(PartialEq))]
 #[repr(C)]
 pub(crate) struct Underline {
     pub order: DrawOrder,
@@ -486,6 +660,7 @@ impl From<Underline> for Primitive {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(target_os = "windows", derive(PartialEq))]
 #[repr(C)]
 pub(crate) struct Shadow {
     pub order: DrawOrder,
@@ -499,6 +674,13 @@ pub(crate) struct Shadow {
 impl From<Shadow> for Primitive {
     fn from(shadow: Shadow) -> Self {
         Primitive::Shadow(shadow)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Shadow {
+    fn painted_bounds(&self) -> Bounds<ScaledPixels> {
+        self.bounds.dilate(self.blur_radius * 3.0).intersect(&self.content_mask.bounds)
     }
 }
 
@@ -617,6 +799,7 @@ impl Default for TransformationMatrix {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(target_os = "windows", derive(PartialEq))]
 #[repr(C)]
 pub(crate) struct MonochromeSprite {
     pub order: DrawOrder,
@@ -634,7 +817,32 @@ impl From<MonochromeSprite> for Primitive {
     }
 }
 
+#[cfg(target_os = "windows")]
+impl MonochromeSprite {
+    fn painted_bounds(&self) -> Bounds<ScaledPixels> {
+        if self.transformation == TransformationMatrix::unit() {
+            return self.bounds.intersect(&self.content_mask.bounds);
+        }
+        let [[sx, shear_x], [shear_y, sy]] = self.transformation.rotation_scale;
+        if shear_x != 0.0 || shear_y != 0.0 {
+            return self.content_mask.bounds;
+        }
+        let [tx, ty] = self.transformation.translation;
+        let a = point(
+            ScaledPixels(self.bounds.left().0 * sx + tx),
+            ScaledPixels(self.bounds.top().0 * sy + ty),
+        );
+        let b = point(
+            ScaledPixels(self.bounds.right().0 * sx + tx),
+            ScaledPixels(self.bounds.bottom().0 * sy + ty),
+        );
+        let bounds = Bounds::from_corners(a.min(&b), a.max(&b));
+        bounds.intersect(&self.content_mask.bounds)
+    }
+}
+
 #[derive(Clone, Debug)]
+#[cfg_attr(target_os = "windows", derive(PartialEq))]
 #[repr(C)]
 pub(crate) struct PolychromeSprite {
     pub order: DrawOrder,
@@ -654,6 +862,7 @@ impl From<PolychromeSprite> for Primitive {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(target_os = "windows", derive(PartialEq))]
 pub(crate) struct PaintSurface {
     pub order: DrawOrder,
     pub bounds: Bounds<ScaledPixels>,
@@ -673,6 +882,7 @@ pub(crate) struct PathId(pub(crate) usize);
 
 /// A line made up of a series of vertices and control points.
 #[derive(Clone, Debug)]
+#[cfg_attr(target_os = "windows", derive(PartialEq))]
 pub struct Path<P: Clone + Debug + Default + PartialEq> {
     pub(crate) id: PathId,
     pub(crate) order: DrawOrder,
@@ -706,16 +916,26 @@ impl Path<Pixels> {
 
     /// Scale this path by the given factor.
     pub fn scale(&self, factor: f32) -> Path<ScaledPixels> {
+        self.scaled_with_vertices(factor, self.vertices.iter().map(|v| v.scale(factor)).collect())
+    }
+
+    pub(crate) fn into_scaled(mut self, factor: f32) -> Path<ScaledPixels> {
+        // Both vertex types have the same layout. A consuming map lets Vec
+        // reuse the tessellation allocation when converting to device pixels.
+        let vertices = std::mem::take(&mut self.vertices)
+            .into_iter()
+            .map(|vertex| vertex.scale(factor))
+            .collect();
+        self.scaled_with_vertices(factor, vertices)
+    }
+
+    fn scaled_with_vertices(&self, factor: f32, vertices: Vec<PathVertex<ScaledPixels>>) -> Path<ScaledPixels> {
         Path {
             id: self.id,
             order: self.order,
             bounds: self.bounds.scale(factor),
             content_mask: self.content_mask.scale(factor),
-            vertices: self
-                .vertices
-                .iter()
-                .map(|vertex| vertex.scale(factor))
-                .collect(),
+            vertices,
             start: self.start.map(|start| start.scale(factor)),
             current: self.current.scale(factor),
             contour_count: self.contour_count,
@@ -783,17 +1003,14 @@ impl Path<Pixels> {
         self.vertices.push(PathVertex {
             xy_position: xy.0,
             st_position: st.0,
-            content_mask: Default::default(),
         });
         self.vertices.push(PathVertex {
             xy_position: xy.1,
             st_position: st.1,
-            content_mask: Default::default(),
         });
         self.vertices.push(PathVertex {
             xy_position: xy.2,
             st_position: st.2,
-            content_mask: Default::default(),
         });
     }
 }
@@ -815,11 +1032,11 @@ impl From<Path<ScaledPixels>> for Primitive {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(target_os = "windows", derive(PartialEq))]
 #[repr(C)]
 pub(crate) struct PathVertex<P: Clone + Debug + Default + PartialEq> {
     pub(crate) xy_position: Point<P>,
     pub(crate) st_position: Point<f32>,
-    pub(crate) content_mask: ContentMask<P>,
 }
 
 impl PathVertex<Pixels> {
@@ -827,7 +1044,6 @@ impl PathVertex<Pixels> {
         PathVertex {
             xy_position: self.xy_position.scale(factor),
             st_position: self.st_position,
-            content_mask: self.content_mask.scale(factor),
         }
     }
 }

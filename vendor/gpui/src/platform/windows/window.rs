@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     rc::{Rc, Weak},
     str::FromStr,
-    sync::{Arc, Once, atomic::AtomicBool},
+    sync::{Arc, Once, atomic::{AtomicBool, Ordering::Relaxed}},
     time::{Duration, Instant},
 };
 
@@ -28,7 +28,7 @@ use windows::{
 
 use crate::*;
 
-pub(crate) struct WindowsWindow(pub Rc<WindowsWindowInner>);
+pub(crate) struct WindowsWindow(pub Rc<WindowsWindowInner>, Arc<VSyncWake>);
 
 pub struct WindowsWindowState {
     pub origin: Point<Pixels>,
@@ -377,6 +377,7 @@ impl WindowsWindow {
             platform_window_handle,
             disable_direct_composition,
             directx_devices,
+            vsync_wake,
         } = creation_info;
         register_window_class(icon);
         let hide_title_bar = params
@@ -479,7 +480,7 @@ impl WindowsWindow {
             });
         }
 
-        Ok(Self(this))
+        Ok(Self(this, vsync_wake))
     }
 }
 
@@ -807,8 +808,18 @@ impl PlatformWindow for WindowsWindow {
         self.0.state.borrow_mut().callbacks.request_frame = Some(callback);
     }
 
-    fn frame_request_flag(&self) -> Option<Arc<AtomicBool>> {
-        Some(self.0.frame_requested.clone())
+    fn frame_request_callback(&self) -> Option<Rc<dyn Fn()>> {
+        let requested = self.0.frame_requested.clone();
+        let wake = self.1.clone();
+        Some(Rc::new(move || {
+            if !requested.swap(true, Relaxed) {
+                wake.wake();
+            }
+        }))
+    }
+
+    fn is_minimized(&self) -> bool {
+        unsafe { IsIconic(self.0.hwnd).as_bool() }
     }
 
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
@@ -848,7 +859,11 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        self.0.state.borrow_mut().renderer.draw(scene).log_err();
+        self.draw_with_damage(scene, SceneDamage::Full);
+    }
+
+    fn draw_with_damage(&self, scene: &Scene, damage: SceneDamage) {
+        self.0.state.borrow_mut().renderer.draw(scene, damage).log_err();
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

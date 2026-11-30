@@ -481,6 +481,7 @@ impl Desk {
             .id("sidebar")
             .relative()
             .w(px(width))
+            .h_full()
             .overflow_hidden()
             .min_h_0()
             .flex_shrink_0()

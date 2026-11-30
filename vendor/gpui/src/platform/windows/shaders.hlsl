@@ -303,7 +303,7 @@ float quad_sdf(float2 pt, Bounds bounds, Corners corner_radii) {
 }
 
 GradientColor prepare_gradient_color(uint tag, uint color_space, Hsla solid, LinearColorStop colors[2]) {
-    GradientColor output;
+    GradientColor output = (GradientColor)0;
     if (tag == 0 || tag == 2) {
         output.solid = hsla_to_rgba(solid);
     } else if (tag == 1) {
@@ -328,46 +328,44 @@ float2x2 rotate2d(float angle) {
     return float2x2(c, -s, s, c);
 }
 
+float4 prepare_gradient_axis(Background background, Bounds bounds) {
+    if (background.tag != 1) {
+        return float4(0.0, 0.0, 1.0, 1.0);
+    }
+    // -90 degrees matches the CSS gradient angle.
+    float angle = background.gradient_angle_or_pattern_height;
+    float radians = (fmod(angle, 360.0) - 90.0) * (M_PI_F / 180.0);
+    float2 direction = float2(cos(radians), sin(radians));
+    if (bounds.size.x > bounds.size.y) {
+        direction.y *= bounds.size.y / bounds.size.x;
+    } else {
+        direction.x *= bounds.size.x / bounds.size.y;
+    }
+    float axis_size = abs(direction.x) > abs(direction.y) ? bounds.size.x : bounds.size.y;
+    return float4(direction, length(direction), axis_size);
+}
+
+float gradient_amount(Background background, float2 position, Bounds bounds, float4 axis) {
+    float2 center = bounds.origin + bounds.size * 0.5;
+    float t = dot(position - center, axis.xy) / axis.z;
+    t = (t + axis.w * 0.5) / axis.w;
+    return (t - background.colors[0].percentage) /
+        (background.colors[1].percentage - background.colors[0].percentage);
+}
+
 float4 gradient_color(Background background,
                       float2 position,
                       Bounds bounds,
+                      float4 axis,
                       float4 solid_color, float4 color0, float4 color1) {
-    float4 color;
+    float4 color = 0.0;
 
     switch (background.tag) {
         case 0:
             color = solid_color;
             break;
         case 1: {
-            // -90 degrees to match the CSS gradient angle.
-            float gradient_angle = background.gradient_angle_or_pattern_height;
-            float radians = (fmod(gradient_angle, 360.0) - 90.0) * (M_PI_F / 180.0);
-            float2 direction = float2(cos(radians), sin(radians));
-
-            // Expand the short side to be the same as the long side
-            if (bounds.size.x > bounds.size.y) {
-                direction.y *= bounds.size.y / bounds.size.x;
-            } else {
-                direction.x *=  bounds.size.x / bounds.size.y;
-            }
-
-            // Get the t value for the linear gradient with the color stop percentages.
-            float2 half_size = bounds.size * 0.5;
-            float2 center = bounds.origin + half_size;
-            float2 center_to_point = position - center;
-            float t = dot(center_to_point, direction) / length(direction);
-            // Check the direct to determine the use x or y
-            if (abs(direction.x) > abs(direction.y)) {
-                t = (t + half_size.x) / bounds.size.x;
-            } else {
-                t = (t + half_size.y) / bounds.size.y;
-            }
-
-            // Adjust t based on the stop percentages
-            t = (t - background.colors[0].percentage)
-                / (background.colors[1].percentage
-                - background.colors[0].percentage);
-            t = clamp(t, 0.0, 1.0);
+            float t = clamp(gradient_amount(background, position, bounds, axis), 0.0, 1.0);
 
             switch (background.color_space) {
                 case 0:
@@ -472,6 +470,9 @@ struct Quad {
 
 struct QuadVertexOutput {
     nointerpolation uint quad_id: TEXCOORD0;
+    nointerpolation uint shape: TEXCOORD1;
+    nointerpolation float4 gradient_axis: TEXCOORD2;
+    float gradient_parameter: TEXCOORD3;
     float4 position: SV_Position;
     nointerpolation float4 border_color: COLOR0;
     nointerpolation float4 background_solid: COLOR1;
@@ -482,6 +483,9 @@ struct QuadVertexOutput {
 
 struct QuadFragmentInput {
     nointerpolation uint quad_id: TEXCOORD0;
+    nointerpolation uint shape: TEXCOORD1;
+    nointerpolation float4 gradient_axis: TEXCOORD2;
+    float gradient_parameter: TEXCOORD3;
     float4 position: SV_Position;
     nointerpolation float4 border_color: COLOR0;
     nointerpolation float4 background_solid: COLOR1;
@@ -509,6 +513,30 @@ QuadVertexOutput quad_vertex(uint vertex_id: SV_VertexID, uint quad_id: SV_Insta
     output.position = device_position;
     output.border_color = border_color;
     output.quad_id = quad_id;
+    bool unrounded = quad.corner_radii.top_left == 0.0 &&
+        quad.corner_radii.top_right == 0.0 &&
+        quad.corner_radii.bottom_left == 0.0 &&
+        quad.corner_radii.bottom_right == 0.0;
+    bool rectangular = unrounded &&
+        quad.border_widths.top == 0.0 &&
+        quad.border_widths.left == 0.0 &&
+        quad.border_widths.right == 0.0 &&
+        quad.border_widths.bottom == 0.0;
+    output.shape = unrounded ? 3 : 4;
+    output.gradient_parameter = 0.0;
+    output.gradient_axis = prepare_gradient_axis(quad.background, quad.bounds);
+    if (rectangular) {
+        output.shape = 2;
+        if (quad.background.tag == 0) {
+            output.shape = 0;
+        } else if (quad.background.tag == 1 && quad.background.color_space == 0 &&
+            abs(quad.background.colors[1].percentage - quad.background.colors[0].percentage) >= 1e-6) {
+            // The unclamped gradient parameter is linear in screen space.
+            output.shape = 1;
+            float2 position = quad.bounds.origin + unit_vertex * quad.bounds.size;
+            output.gradient_parameter = gradient_amount(quad.background, position, quad.bounds, output.gradient_axis);
+        }
+    }
     output.background_solid = gradient.solid;
     output.background_color0 = gradient.color0;
     output.background_color1 = gradient.color1;
@@ -517,23 +545,21 @@ QuadVertexOutput quad_vertex(uint vertex_id: SV_VertexID, uint quad_id: SV_Insta
 }
 
 float4 quad_fragment(QuadFragmentInput input): SV_Target {
+    [branch]
+    if (input.shape == 0) {
+        return input.background_solid;
+    }
+    [branch]
+    if (input.shape == 1) {
+        return lerp(input.background_color0, input.background_color1, saturate(input.gradient_parameter));
+    }
     Quad quad = quads[input.quad_id];
     float4 background_color = gradient_color(quad.background, input.position.xy, quad.bounds,
-    input.background_solid, input.background_color0, input.background_color1);
-
-    bool unrounded = quad.corner_radii.top_left == 0.0 &&
-        quad.corner_radii.top_right == 0.0 &&
-        quad.corner_radii.bottom_left == 0.0 &&
-        quad.corner_radii.bottom_right == 0.0;
-
-    // Fast path when the quad is not rounded and doesn't have any border
-    if (quad.border_widths.top == 0.0 &&
-        quad.border_widths.left == 0.0 &&
-        quad.border_widths.right == 0.0 &&
-        quad.border_widths.bottom == 0.0 &&
-        unrounded) {
+        input.gradient_axis, input.background_solid, input.background_color0, input.background_color1);
+    if (input.shape == 2) {
         return background_color;
     }
+    bool unrounded = input.shape == 3;
 
     float2 size = quad.bounds.size;
     float2 half_size = size / 2.;
@@ -898,6 +924,8 @@ struct PathRasterizationSprite {
     float2 st_position;
     Background color;
     Bounds bounds;
+    float2 target_origin;
+    float2 target_size;
 };
 
 StructuredBuffer<PathRasterizationSprite> path_rasterization_sprites: register(t1);
@@ -906,6 +934,11 @@ struct PathVertexOutput {
     float4 position: SV_Position;
     float2 st_position: TEXCOORD0;
     nointerpolation uint vertex_id: TEXCOORD1;
+    nointerpolation float4 gradient_axis: TEXCOORD2;
+    nointerpolation uint color_tag: TEXCOORD3;
+    nointerpolation float4 solid: COLOR0;
+    nointerpolation float4 color0: COLOR1;
+    nointerpolation float4 color1: COLOR2;
     float4 clip_distance: SV_ClipDistance;
 };
 
@@ -913,15 +946,28 @@ struct PathFragmentInput {
     float4 position: SV_Position;
     float2 st_position: TEXCOORD0;
     nointerpolation uint vertex_id: TEXCOORD1;
+    nointerpolation float4 gradient_axis: TEXCOORD2;
+    nointerpolation uint color_tag: TEXCOORD3;
+    nointerpolation float4 solid: COLOR0;
+    nointerpolation float4 color0: COLOR1;
+    nointerpolation float4 color1: COLOR2;
 };
 
 PathVertexOutput path_rasterization_vertex(uint vertex_id: SV_VertexID) {
     PathRasterizationSprite sprite = path_rasterization_sprites[vertex_id];
 
     PathVertexOutput output;
-    output.position = to_device_position_impl(sprite.xy_position);
+    float2 uv = (sprite.xy_position - sprite.target_origin) / sprite.target_size;
+    output.position = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
     output.st_position = sprite.st_position;
     output.vertex_id = vertex_id;
+    GradientColor gradient = prepare_gradient_color(
+        sprite.color.tag, sprite.color.color_space, sprite.color.solid, sprite.color.colors);
+    output.color_tag = sprite.color.tag;
+    output.gradient_axis = prepare_gradient_axis(sprite.color, sprite.bounds);
+    output.solid = gradient.solid;
+    output.color0 = gradient.color0;
+    output.color1 = gradient.color1;
     output.clip_distance = distance_from_clip_rect_impl(sprite.xy_position, sprite.bounds);
 
     return output;
@@ -930,11 +976,6 @@ PathVertexOutput path_rasterization_vertex(uint vertex_id: SV_VertexID) {
 float4 path_rasterization_fragment(PathFragmentInput input): SV_Target {
     float2 dx = ddx(input.st_position);
     float2 dy = ddy(input.st_position);
-    PathRasterizationSprite sprite = path_rasterization_sprites[input.vertex_id];
-
-    Background background = sprite.color;
-    Bounds bounds = sprite.bounds;
-
     float alpha;
     if (length(float2(dx.x, dy.x))) {
         alpha = 1.0;
@@ -945,11 +986,14 @@ float4 path_rasterization_fragment(PathFragmentInput input): SV_Target {
         alpha = saturate(0.5 - distance);
     }
 
-    GradientColor gradient = prepare_gradient_color(
-        background.tag, background.color_space, background.solid, background.colors);
-
-    float4 color = gradient_color(background, input.position.xy, bounds,
-        gradient.solid, gradient.color0, gradient.color1);
+    [branch]
+    if (input.color_tag == 0) {
+        float4 color = input.solid;
+        return float4(color.rgb * color.a * alpha, alpha * color.a);
+    }
+    PathRasterizationSprite sprite = path_rasterization_sprites[input.vertex_id];
+    float4 color = gradient_color(sprite.color, input.position.xy + sprite.target_origin, sprite.bounds,
+        input.gradient_axis, input.solid, input.color0, input.color1);
     return float4(color.rgb * color.a * alpha, alpha * color.a);
 }
 
@@ -961,11 +1005,12 @@ float4 path_rasterization_fragment(PathFragmentInput input): SV_Target {
 
 struct PathSprite {
     Bounds bounds;
+    float2 target_origin;
 };
 
 struct PathSpriteVertexOutput {
     float4 position: SV_Position;
-    float2 texture_coords: TEXCOORD0;
+    nointerpolation float2 target_origin: TEXCOORD0;
 };
 
 StructuredBuffer<PathSprite> path_sprites: register(t1);
@@ -977,17 +1022,14 @@ PathSpriteVertexOutput path_sprite_vertex(uint vertex_id: SV_VertexID, uint spri
     // Don't apply content mask because it was already accounted for when rasterizing the path
     float4 device_position = to_device_position(unit_vertex, sprite.bounds);
 
-    float2 screen_position = sprite.bounds.origin + unit_vertex * sprite.bounds.size;
-    float2 texture_coords = screen_position / global_viewport_size;
-
     PathSpriteVertexOutput output;
     output.position = device_position;
-    output.texture_coords = texture_coords;
+    output.target_origin = sprite.target_origin;
     return output;
 }
 
 float4 path_sprite_fragment(PathSpriteVertexOutput input): SV_Target {
-    return t_sprite.Sample(s_sprite, input.texture_coords);
+    return t_sprite.Load(int3(input.position.xy - input.target_origin, 0));
 }
 
 /*
@@ -1140,6 +1182,8 @@ struct PolychromeSpriteVertexOutput {
     nointerpolation uint sprite_id: TEXCOORD0;
     float4 position: SV_Position;
     float2 tile_position: POSITION;
+    nointerpolation uint flags: TEXCOORD1;
+    nointerpolation float opacity: TEXCOORD2;
     float4 clip_distance: SV_ClipDistance;
 };
 
@@ -1147,6 +1191,8 @@ struct PolychromeSpriteFragmentInput {
     nointerpolation uint sprite_id: TEXCOORD0;
     float4 position: SV_Position;
     float2 tile_position: POSITION;
+    nointerpolation uint flags: TEXCOORD1;
+    nointerpolation float opacity: TEXCOORD2;
 };
 
 StructuredBuffer<PolychromeSprite> poly_sprites: register(t1);
@@ -1163,20 +1209,28 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
     output.position = device_position;
     output.tile_position = tile_position;
     output.sprite_id = sprite_id;
+    // Fully covered pixel centers in an integral rectangle need no edge SDF.
+    bool flat = sprite.corner_radii.top_left == 0.0 && sprite.corner_radii.top_right == 0.0 &&
+        sprite.corner_radii.bottom_left == 0.0 && sprite.corner_radii.bottom_right == 0.0 &&
+        all(sprite.bounds.origin == floor(sprite.bounds.origin)) &&
+        all(sprite.bounds.size == floor(sprite.bounds.size));
+    output.flags = ((sprite.grayscale & 0xFFu) != 0u ? 1u : 0u) | (flat ? 0u : 2u);
+    output.opacity = sprite.opacity;
     output.clip_distance = clip_distance;
     return output;
 }
 
 float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
-    PolychromeSprite sprite = poly_sprites[input.sprite_id];
-    float4 sample = t_sprite.Sample(s_sprite, input.tile_position);
-    float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
-
-    float4 color = sample;
-    if ((sprite.grayscale & 0xFFu) != 0u) {
-        float3 grayscale = dot(color.rgb, GRAYSCALE_FACTORS);
-        color = float4(grayscale, sample.a);
+    float4 color = t_sprite.Sample(s_sprite, input.tile_position);
+    if (input.flags & 1u) {
+        color.rgb = dot(color.rgb, GRAYSCALE_FACTORS);
     }
-    color.a *= sprite.opacity * saturate(0.5 - distance);
+    float coverage = 1.0;
+    [branch]
+    if (input.flags & 2u) {
+        PolychromeSprite sprite = poly_sprites[input.sprite_id];
+        coverage = saturate(0.5 - quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii));
+    }
+    color.a *= input.opacity * coverage;
     return color;
 }

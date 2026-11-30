@@ -1375,7 +1375,6 @@ impl Resolver {
             .net
             .get_stream(remote.as_str(), Some((0, initial_end)))?;
         let cdn_hdr_ms = t_hdr.elapsed().as_millis() as u64;
-        self.core.net.prewarm_cdn_cluster(&remote);
         let total_from_range = if resp.status == 206 {
             Some(range_total(&resp, 0, initial_end).context("Unexpected initial audio byte range")?)
         } else {

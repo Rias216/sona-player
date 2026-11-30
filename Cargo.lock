@@ -4225,10 +4225,11 @@ dependencies = [
 
 [[package]]
 name = "sona"
-version = "0.6.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
+ "base64",
  "bytes",
  "chrono",
  "fastrand 2.5.0",
