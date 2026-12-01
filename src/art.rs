@@ -122,10 +122,12 @@ impl TheaterArtwork {
                 // Each tap's horizontal and vertical coordinates are independent.
                 // Keep the original float rounding and edge clamp on both axes.
                 let offsets = |axis_scale: f32, stride: usize| -> [[usize; 13]; 144] {
-                    std::array::from_fn(|pos| std::array::from_fn(|tap| {
-                        let step = (tap as i32 - 6) as f32 * strength / 4.;
-                        (pos as f32 + step * axis_scale).clamp(0., 143.) as usize * stride
-                    }))
+                    std::array::from_fn(|pos| {
+                        std::array::from_fn(|tap| {
+                            let step = (tap as i32 - 6) as f32 * strength / 4.;
+                            (pos as f32 + step * axis_scale).clamp(0., 143.) as usize * stride
+                        })
+                    })
                 };
                 let columns = offsets(1., 4);
                 let rows = offsets(0.45, 144 * 4);
@@ -227,6 +229,8 @@ const MAX_COVER_ENTRIES: usize = 512;
 struct Cover;
 impl Cover {
     async fn load_image(key: &str) -> Option<Arc<RenderImage>> {
+        let banner = key.starts_with("banner:");
+        let key = key.strip_prefix("banner:").unwrap_or(key);
         let bytes: Cow<'static, [u8]> = match key {
             "hJQjWKq7vrc" => Cow::Borrowed(include_bytes!("../assets/home/icedancer.jpg")),
             "kiUsJJboQNM" => Cow::Borrowed(include_bytes!("../assets/home/cold-visions.jpg")),
@@ -255,7 +259,22 @@ impl Cover {
                     format!("https://i.ytimg.com/vi/{key}/mqdefault.jpg")
                 };
                 let _permit = COVER_REQUESTS.acquire().await.ok()?;
-                Cow::Owned(net.get_cover(&url).await.ok()?)
+                let sharper = (banner && url.starts_with("https://i.ytimg.com/vi/"))
+                    .then(|| url.strip_suffix("/mqdefault.jpg"))
+                    .flatten();
+                let bytes = if let Some(base) = sharper {
+                    if let Ok(bytes) = net.get_cover(&format!("{base}/maxresdefault.jpg")).await {
+                        bytes
+                    } else if let Ok(bytes) = net.get_cover(&format!("{base}/hqdefault.jpg")).await
+                    {
+                        bytes
+                    } else {
+                        net.get_cover(&url).await.ok()?
+                    }
+                } else {
+                    net.get_cover(&url).await.ok()?
+                };
+                Cow::Owned(bytes)
             }
         };
         profile_scope!("cover_decode");
@@ -272,14 +291,24 @@ impl Cover {
         limits.max_image_height = Some(4096);
         limits.max_alloc = Some(32 * 1024 * 1024);
         reader.limits(limits);
-        let decoded = reader.decode().ok()?;
-        let (width, height) = if decoded.width() / decoded.height().max(1) >= 2 {
+        let mut decoded = reader.decode().ok()?;
+        let (width, height) = if banner {
+            // Keep the detail a wide banner can display within the shared image cache budget.
+            let crop = decoded.height().min((decoded.width() / 4).max(1));
+            decoded = decoded.crop_imm(0, (decoded.height() - crop) / 2, decoded.width(), crop);
+            (880, 220)
+        } else if decoded.width() / decoded.height().max(1) >= 2 {
             (1120, 560)
         } else {
             (352, 352)
         };
         let mut pixels = if decoded.width() > width || decoded.height() > height {
-            decoded.resize(width, height, image::imageops::FilterType::Triangle)
+            let filter = if banner {
+                image::imageops::FilterType::Lanczos3
+            } else {
+                image::imageops::FilterType::Triangle
+            };
+            decoded.resize(width, height, filter)
         } else {
             decoded
         }
@@ -464,6 +493,22 @@ impl Covers {
         self.lookup(t, window, cx).flatten()
     }
 
+    pub(crate) fn get_banner(
+        &mut self,
+        track: &Track,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<CoverArt> {
+        if !track.thumbnail.is_empty() && track.thumbnail != track.id {
+            match self.fetch(&format!("banner:{}", track.thumbnail), window, cx) {
+                Some(None) => {}
+                image => return image.flatten(),
+            }
+        }
+        self.fetch(&format!("banner:{}", track.id), window, cx)
+            .flatten()
+    }
+
     // None is pending, while Some(None) is a completed miss.
     pub fn lookup(
         &mut self,
@@ -480,24 +525,14 @@ impl Covers {
         }
     }
 
-    pub fn get_url(
-        &mut self,
-        url: &str,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<CoverArt> {
+    pub fn get_url(&mut self, url: &str, window: &mut Window, cx: &mut App) -> Option<CoverArt> {
         if url.is_empty() {
             return None;
         }
         self.fetch(url, window, cx).flatten()
     }
 
-    fn fetch(
-        &mut self,
-        key: &str,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Option<Option<CoverArt>> {
+    fn fetch(&mut self, key: &str, window: &mut Window, cx: &mut App) -> Option<Option<CoverArt>> {
         let stamp = self.tick;
         self.tick = self.tick.wrapping_add(1);
         let (key, pending) = if let Some((existing, entry)) = self.entries.get_key_value(key) {
@@ -534,7 +569,8 @@ impl Covers {
 
     fn trim(&mut self, window: &mut Window, cx: &mut App) {
         while self.entries.len() > MAX_COVER_ENTRIES || self.decoded_bytes > MAX_COVER_BYTES {
-            let key = self.entries
+            let key = self
+                .entries
                 .iter()
                 .min_by_key(|(_, entry)| entry.used.get())
                 .expect("cover cache over budget")

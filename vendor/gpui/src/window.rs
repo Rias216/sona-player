@@ -1421,6 +1421,11 @@ impl Window {
         }
     }
 
+    /// Rebuild cached views in the current draw after an application-wide style change.
+    pub fn refresh_cached_views(&mut self) {
+        self.refreshing = true;
+    }
+
     /// Close this window.
     pub fn remove_window(&mut self) {
         self.removed = true;

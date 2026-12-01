@@ -1,6 +1,6 @@
 mod relay;
 mod session;
-pub(crate) use session::Magnet;
+pub(crate) use session::{MAX_SUGGESTIONS, Magnet, Member, Stage, SuggestionKey};
 
 use crate::{
     Desk,
@@ -13,7 +13,7 @@ use gpui::{Context, Task};
 use nostr::prelude::{FromBech32, Keys, PublicKey, SecretKey, ToBech32};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -303,6 +303,8 @@ pub(crate) struct Live {
     pub room: RoomSignal,
     #[serde(default, skip_serializing_if = "is_zero")]
     profile_request: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    invite_ticket: Option<session::Ticket>,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -316,6 +318,7 @@ impl Live {
             && self.position_ms <= self.duration_ms
             && self.duration_ms <= MAX_DURATION_MS
             && (!self.playing || self.track.is_some())
+            && (self.invite_ticket.is_none() || matches!(self.room, RoomSignal::Host(_)))
     }
 
     fn position(&self, age_ms: u64) -> u64 {
@@ -328,6 +331,8 @@ impl Live {
             || self.track != old.track
             || self.last != old.last
             || self.profile_request != old.profile_request
+            || self.invite_ticket != old.invite_ticket
+            || self.duration_ms != old.duration_ms
             || (sync_position && self.position_ms.abs_diff(old.position(age)) > 900)
     }
 }
@@ -428,15 +433,15 @@ impl Presence {
 
 pub(crate) enum Room {
     Hosting {
-        id: u64,
-        invited: BTreeSet<PublicKey>,
-        link: Option<session::HostLink>,
+        link: session::HostLink,
+        failed_track: Option<String>,
     },
     Following {
         host: PublicKey,
         id: u64,
         failed_track: Option<String>,
         link: Option<session::GuestLink>,
+        friend_invite: bool,
         reconnecting: bool,
     },
 }
@@ -464,16 +469,56 @@ pub(crate) struct Social {
     profile_work: Option<Task<()>>,
     profile_built: Option<Instant>,
     had_friends: bool,
+    turn_start: TurnStart,
+}
+
+#[derive(Default)]
+enum TurnStart {
+    #[default]
+    Live,
+    Waiting,
+    Starting(String),
 }
 
 impl Social {
     pub fn is_following(&self) -> bool {
         match &self.room {
-            Some(Room::Following { link, .. }) => {
-                link.as_ref().is_none_or(|link| link.playback.is_some())
+            Some(Room::Hosting { link, .. }) => link.turn.dj != link.magnet.host,
+            Some(Room::Following {
+                link, reconnecting, ..
+            }) => {
+                *reconnecting
+                    || link.as_ref().is_none_or(|link| {
+                        link.stage.as_ref().map_or_else(
+                            || link.playback.is_some(),
+                            |stage| Some(stage.turn.dj) != self.key,
+                        )
+                    })
             }
             _ => false,
         }
+    }
+
+    pub fn playback_locked(&self) -> bool {
+        match &self.room {
+            Some(Room::Hosting { .. }) => self.is_following(),
+            Some(Room::Following {
+                link: Some(link),
+                reconnecting,
+                ..
+            }) => {
+                *reconnecting
+                    || link.stage.as_ref().map_or_else(
+                        || link.playback.is_none(),
+                        |stage| Some(stage.turn.dj) != self.key || link.pass_to.is_some(),
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    pub fn waiting_for_song(&self) -> bool {
+        matches!(self.turn_start, TurnStart::Waiting | TurnStart::Starting(_))
     }
 
     pub fn code(&self) -> Option<String> {
@@ -500,7 +545,7 @@ impl Social {
                 .filter(|contact| contact.mutual())
                 .and_then(|_| self.invitation(peer))
                 .filter(|&id| {
-                    !matches!(&self.room, Some(Room::Following { host, id: current, link: None, .. })
+                    !matches!(&self.room, Some(Room::Following { host, id: current, .. })
                         if *host == peer && *current == id)
                 })
         };
@@ -519,13 +564,13 @@ impl Social {
 
     fn signal(&self, peer: PublicKey) -> RoomSignal {
         match &self.room {
-            Some(Room::Hosting { id, invited, .. }) if invited.contains(&peer) => {
-                RoomSignal::Host(*id)
+            Some(Room::Hosting { link, .. }) if link.is_invited(peer) => {
+                RoomSignal::Host(link.magnet.id)
             }
             Some(Room::Following {
                 host,
                 id,
-                link: None,
+                friend_invite: true,
                 ..
             }) if *host == peer => RoomSignal::Guest(*id),
             _ => self
@@ -665,7 +710,9 @@ impl Desk {
     }
 
     fn stop_social(&mut self) {
-        self.leave_following(self.social.is_following());
+        if self.social.is_following() {
+            let _ = self.player.send(Message::SetPlaying(false));
+        }
         self.social = Social {
             generation: self.social.generation.wrapping_add(1),
             ..Default::default()
@@ -766,13 +813,12 @@ impl Desk {
         self.social.declined.remove(&peer);
         match &mut self.social.room {
             Some(Room::Following {
-                host, link: None, ..
+                host,
+                friend_invite: true,
+                ..
             }) if *host == peer => self.end_social_room(),
-            Some(Room::Hosting { invited, link, .. }) => {
-                invited.remove(&peer);
-                if invited.is_empty() && link.is_none() {
-                    self.social.room = None;
-                }
+            Some(Room::Hosting { link, .. }) => {
+                link.revoke_invite(peer);
             }
             _ => (),
         }
@@ -781,8 +827,9 @@ impl Desk {
     pub(crate) fn invite_to_room(&mut self, peer: PublicKey) -> bool {
         if !self.library.data.social.enabled
             || matches!(self.social.room, Some(Room::Following { .. }))
-            || matches!(&self.social.room, Some(Room::Hosting { id, .. })
-                if self.social.presence.get(&peer).is_some_and(|p| p.live.room == RoomSignal::Declined(*id)))
+            || matches!(&self.social.room, Some(Room::Hosting { link, .. })
+                if link.has_guest(peer, unix_time_ms()) || self.social.presence.get(&peer)
+                    .is_some_and(|p| p.live.room == RoomSignal::Declined(link.magnet.id)))
             || !self
                 .library
                 .data
@@ -793,8 +840,8 @@ impl Desk {
         {
             return false;
         }
-        if let Room::Hosting { invited, .. } = self.host_room()
-            && invited.insert(peer)
+        if let Some(Room::Hosting { link, .. }) = self.host_room()
+            && link.invite(peer)
         {
             self.publish_social();
             return true;
@@ -804,13 +851,13 @@ impl Desk {
 
     pub(crate) fn cancel_room_invite(&mut self, peer: PublicKey) -> bool {
         let Social { room, presence, .. } = &mut self.social;
-        if let Some(Room::Hosting { id, invited, link }) = room
-            && !presence.get(&peer).is_some_and(|p| p.listening_in(*id))
-            && invited.remove(&peer)
+        if let Some(Room::Hosting { link, .. }) = room
+            && !link.has_guest(peer, unix_time_ms())
+            && !presence
+                .get(&peer)
+                .is_some_and(|p| p.listening_in(link.magnet.id))
+            && link.revoke_invite(peer)
         {
-            if invited.is_empty() && link.is_none() {
-                *room = None;
-            }
             self.publish_social();
             return true;
         }
@@ -831,17 +878,25 @@ impl Desk {
         {
             return;
         }
+        let link = self
+            .social
+            .presence
+            .get(&host)
+            .and_then(|presence| presence.live.invite_ticket)
+            .map(|ticket| session::GuestLink::new(Magnet { host, id, ticket }));
         self.end_social_room();
         self.social.room = Some(Room::Following {
             host,
             id,
             failed_track: None,
-            link: None,
+            link,
+            friend_invite: true,
             reconnecting: false,
         });
         self.sync_preload();
         self.sync_room_playback();
         self.publish_social();
+        self.open_listening_room();
     }
 
     pub(crate) fn decline_social_room(&mut self, host: PublicKey) {
@@ -852,17 +907,26 @@ impl Desk {
     }
 
     pub(crate) fn leave_following(&mut self, pause: bool) -> bool {
-        let Some(Room::Following { host, id, link, .. }) = self.social.room.as_ref() else {
+        let Some(Room::Following {
+            host,
+            id,
+            link,
+            friend_invite,
+            ..
+        }) = self.social.room.as_ref()
+        else {
             return false;
         };
         let host = *host;
+        if *friend_invite {
+            self.social.declined.insert(host, *id);
+        }
         if let Some(link) = link {
             let name = listener_name(&self.library.data.listener.username);
             self.session_departure(host, link.guest_message(false, name));
-        } else {
-            self.social.declined.insert(host, *id);
         }
         self.social.room = None;
+        self.social.turn_start = TurnStart::Live;
         if pause {
             let _ = self.player.send(Message::SetPlaying(false));
         }
@@ -872,35 +936,46 @@ impl Desk {
 
     pub(crate) fn end_social_room(&mut self) {
         let was_following = self.social.is_following();
-        if self.leave_following(was_following) {
+        let guest_joined = matches!(&self.social.room, Some(Room::Following { link, .. })
+            if link.as_ref().is_none_or(|link| link.playback.is_some()));
+        if self.leave_following(guest_joined) {
             self.sync_preload();
         } else {
-            if let Some(Room::Hosting {
-                link: Some(link), ..
-            }) = self.social.room.take()
-            {
+            if let Some(Room::Hosting { link, .. }) = self.social.room.take() {
                 let magnet = link.magnet;
                 self.social
                     .closed_links
                     .push_front((Instant::now(), magnet));
                 self.social.closed_links.truncate(4);
                 let name = listener_name(&self.library.data.listener.username);
-                for (peer, guest) in link.guests {
-                    if guest.active(unix_time_ms()) {
-                        self.session_departure(peer, magnet.host_message(name.clone(), None));
-                    }
+                for (peer, magnet) in link.guest_magnets(unix_time_ms()) {
+                    self.session_departure(peer, magnet.host_message(name.clone(), None, None));
                 }
             }
+            self.social.turn_start = TurnStart::Live;
+            if was_following {
+                let _ = self.player.send(Message::SetPlaying(false));
+            }
+            self.sync_preload();
             self.publish_social();
         }
     }
 
-    fn host_room(&mut self) -> &mut Room {
-        self.social.room.get_or_insert_with(|| Room::Hosting {
-            id: fastrand::u64(..),
-            invited: BTreeSet::new(),
-            link: None,
-        })
+    fn host_room(&mut self) -> Option<&mut Room> {
+        let host = self.social.key?;
+        Some(self.social.room.get_or_insert_with(|| Room::Hosting {
+            link: session::HostLink::new(host, fastrand::u64(..)),
+            failed_track: None,
+        }))
+    }
+
+    pub(crate) fn start_listening_session(&mut self, cx: &mut Context<Self>) {
+        if self.host_room().is_some() {
+            self.social.hint = None;
+            self.publish_social();
+            self.open_listening_room();
+            cx.notify();
+        }
     }
 
     pub(crate) fn copy_magnet(&mut self, cx: &mut Context<Self>) {
@@ -909,20 +984,17 @@ impl Desk {
         };
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(magnet.uri()));
         self.social.hint = None;
-        self.show_action_notice("Magnet link copied", cx);
+        self.show_action_notice("Session link copied", cx);
         self.publish_social();
         cx.notify();
     }
 
     fn room_magnet(&mut self) -> Option<Magnet> {
-        let host = self.social.key?;
-        let Room::Hosting { id, link, .. } = self.host_room() else {
+        let Room::Hosting { link, .. } = self.host_room()? else {
             return None;
         };
-        Some(
-            link.get_or_insert_with(|| session::HostLink::new(host, *id))
-                .magnet,
-        )
+        link.shared = true;
+        Some(link.magnet)
     }
 
     pub(crate) fn paste_magnet(&mut self, cx: &mut Context<Self>) {
@@ -933,7 +1005,7 @@ impl Desk {
         {
             self.preview_magnet(magnet);
         } else {
-            self.social.hint = Some("Copy a Sona Listen Together magnet link first.");
+            self.social.hint = Some("Copy a Listen Together session link first.");
         }
         cx.notify();
     }
@@ -961,7 +1033,8 @@ impl Desk {
             self.social.hint = Some("This link points to a room you host.");
             return;
         }
-        if matches!(&self.social.room, Some(Room::Following { link: Some(link), .. }) if link.magnet == magnet)
+        if matches!(&self.social.room, Some(Room::Following { host, id, .. })
+            if *host == magnet.host && *id == magnet.id)
         {
             return;
         }
@@ -972,9 +1045,12 @@ impl Desk {
             id: magnet.id,
             failed_track: None,
             link: Some(session::GuestLink::new(magnet)),
+            friend_invite: false,
             reconnecting: false,
         });
+        self.sync_preload();
         self.publish_social();
+        self.open_listening_room();
     }
 
     fn session_departure(&mut self, peer: PublicKey, message: session::Message) {
@@ -1011,21 +1087,40 @@ impl Desk {
                     .is_none_or(|packet| now.saturating_sub(packet.at) >= session::HEARTBEAT_MS)
             {
                 let name = listener_name(&self.library.data.listener.username);
-                self.session_departure(peer, magnet.host_message(name, None));
+                self.session_departure(peer, magnet.host_message(name, None, None));
             }
             return;
         }
         match &mut self.social.room {
-            Some(Room::Hosting {
-                link: Some(link), ..
-            }) => link.receive(peer, at, message, now),
+            Some(Room::Hosting { link, .. }) => {
+                let turn = link.turn;
+                let previous = link.playback.as_ref().map(|frame| frame.at);
+                link.receive(peer, at, message, now);
+                if link.turn != turn {
+                    self.room_turn_changed();
+                    self.sync_room_playback();
+                } else if link.playback.as_ref().map(|frame| frame.at) != previous {
+                    self.sync_room_playback();
+                }
+            }
             Some(Room::Following {
                 link: Some(link), ..
             }) => {
                 let initial = link.playback.is_none();
+                let turn = link.stage.as_ref().map(|stage| stage.turn);
                 match link.frame(peer, at, message, now) {
                     session::Frame::Playback => {
-                        if initial {
+                        let next_turn = link.stage.as_ref().map(|stage| stage.turn);
+                        let reconnected = if let Some(Room::Following { reconnecting, .. }) =
+                            &mut self.social.room
+                        {
+                            std::mem::take(reconnecting)
+                        } else {
+                            false
+                        };
+                        if turn != next_turn {
+                            self.room_turn_changed();
+                        } else if initial || reconnected {
                             self.sync_preload();
                         }
                         self.sync_room_playback();
@@ -1042,8 +1137,176 @@ impl Desk {
     }
 
     pub(crate) fn social_playback_failed(&mut self) {
-        if let Some(Room::Following { failed_track, .. }) = &mut self.social.room {
-            *failed_track = self.state.track.as_ref().map(|track| track.id.clone());
+        if self.social.is_following() {
+            if let Some(Room::Following { failed_track, .. } | Room::Hosting { failed_track, .. }) =
+                &mut self.social.room
+            {
+                *failed_track = self.state.track.as_ref().map(|track| track.id.clone());
+            }
+        } else if matches!(self.social.turn_start, TurnStart::Starting(_)) {
+            self.social.turn_start = TurnStart::Waiting;
+        }
+    }
+
+    fn room_turn_changed(&mut self) {
+        self.session_panel_motion.suggestion_reorder.cancel();
+        if matches!(self.drag, Some(crate::Drag::Seek)) {
+            self.drag = None;
+            self.drag_seek = None;
+        }
+        self.seek_preview = None;
+        self.social.turn_start = if self.social.is_following() {
+            TurnStart::Live
+        } else {
+            let _ = self.player.send(Message::SetPlaying(false));
+            TurnStart::Waiting
+        };
+        match &mut self.social.room {
+            Some(Room::Hosting { failed_track, .. } | Room::Following { failed_track, .. }) => {
+                *failed_track = None;
+            }
+            None => (),
+        }
+        self.sync_preload();
+    }
+
+    pub(crate) fn room_accepts_suggestions(&self) -> bool {
+        match &self.social.room {
+            Some(Room::Hosting { .. }) => true,
+            Some(Room::Following { link: Some(link), reconnecting: false, .. }) =>
+                link.stage.as_ref().is_some_and(|stage| stage.accepts_suggestions),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn suggest_to_room(&mut self, song: SharedTrack, cx: &mut Context<Self>) {
+        self.edit_room_suggestion(Some(song), None, cx);
+    }
+
+    pub(crate) fn withdraw_room_suggestion(&mut self, key: SuggestionKey, cx: &mut Context<Self>) {
+        self.edit_room_suggestion(None, Some(key), cx);
+    }
+
+    pub(crate) fn remove_room_suggestion(&mut self, key: SuggestionKey, cx: &mut Context<Self>) {
+        if self.social.playback_locked() {
+            return;
+        }
+        let changed = match &mut self.social.room {
+            Some(Room::Hosting { link, .. }) => link.remove_suggestion(key),
+            Some(Room::Following { link: Some(link), .. }) => link.remove_suggestion(key),
+            _ => false,
+        };
+        if changed {
+            self.publish_social();
+            cx.notify();
+        }
+    }
+
+    fn edit_room_suggestion(&mut self, song: Option<SharedTrack>, remove: Option<SuggestionKey>, cx: &mut Context<Self>) {
+        let Some(local) = self.social.key else { return };
+        if !self.room_accepts_suggestions() || song.as_ref().is_some_and(|track| track.video.is_none()) {
+            return;
+        }
+        let now = unix_time_ms();
+        let queue = match &self.social.room {
+            Some(Room::Hosting { link, .. }) => link.stage(String::new(), now).suggestion_queue,
+            Some(Room::Following { link: Some(link), .. }) => link.displayed_suggestions(),
+            _ => None,
+        };
+        let error = song.as_ref().and_then(|song| {
+            let video = song.video.as_deref()?;
+            if queue.as_ref().is_some_and(|queue| queue.items.iter().any(|entry| entry.track().video.as_deref() == Some(video))) {
+                Some("That song is already in Suggestions.")
+            } else if queue.as_ref().is_some_and(|queue| queue.items.len() >= MAX_SUGGESTIONS) {
+                Some("Suggestions is full. There are 20 songs in the room.")
+            } else {
+                None
+            }
+        });
+        self.social.hint = error;
+        if error.is_none() {
+            match &mut self.social.room {
+                Some(Room::Hosting { link, .. }) => link.edit_suggestion(song, remove, now),
+                Some(Room::Following { link: Some(link), .. }) => link.edit_suggestion(local, song, remove, now),
+                _ => return,
+            }
+            self.publish_social();
+        }
+        self.open_listening_room();
+        cx.notify();
+    }
+
+    pub(crate) fn reorder_room_suggestions(&mut self, from: SuggestionKey, to: SuggestionKey) {
+        if self.social.playback_locked() {
+            return;
+        }
+        let changed = match &mut self.social.room {
+            Some(Room::Hosting { link, .. }) => link.reorder_suggestions(from, to, unix_time_ms()),
+            Some(Room::Following { link: Some(link), .. }) => link.reorder_suggestions(from, to),
+            _ => false,
+        };
+        if changed {
+            self.publish_social();
+        }
+    }
+
+    pub(crate) fn pass_session_baton(&mut self, peer: PublicKey, cx: &mut Context<Self>) {
+        let now = unix_time_ms();
+        let Some(local) = self.social.key else { return };
+        match &mut self.social.room {
+            Some(Room::Hosting { link, .. }) if link.turn.dj == local => {
+                if !link.pass(peer, now) {
+                    return;
+                }
+                self.room_turn_changed();
+                self.sync_room_playback();
+            }
+            Some(Room::Following {
+                link: Some(link),
+                reconnecting: false,
+                ..
+            }) if link.pass_to.is_none()
+                && peer != local
+                && link.stage.as_ref().is_some_and(|stage| {
+                    stage.turn.dj == local
+                        && stage
+                            .members
+                            .iter()
+                            .any(|member| member.key == peer && member.can_dj)
+                }) =>
+            {
+                link.pass_to = Some(peer);
+            }
+            _ => return,
+        }
+        self.social.hint = None;
+        self.publish_social();
+        cx.notify();
+    }
+
+    pub(crate) fn take_playback_control(&mut self) -> bool {
+        if self.social.playback_locked() {
+            return false;
+        }
+        if self.social.is_following() && self.leave_following(false) {
+            self.sync_preload();
+        }
+        true
+    }
+
+    pub(crate) fn start_dj_song(&mut self, track: &Track) {
+        if self.social.waiting_for_song() {
+            self.social.turn_start = TurnStart::Starting(track.id.clone());
+        }
+    }
+
+    pub(crate) fn update_dj_song(&mut self) {
+        if self.state.playing
+            && let TurnStart::Starting(id) = &self.social.turn_start
+            && self.is_current_track(id)
+        {
+            self.social.turn_start = TurnStart::Live;
+            self.sync_preload();
         }
     }
 
@@ -1115,14 +1378,11 @@ impl Desk {
                     {
                         self.social.declined.remove(&peer);
                     }
-                    if let Some(Room::Hosting { id, invited, link }) = &mut self.social.room
+                    if let Some(Room::Hosting { link, .. }) = &mut self.social.room
                         && unix_time_ms().saturating_sub(at) < ROOM_TTL
-                        && live.room == RoomSignal::Declined(*id)
-                        && invited.remove(&peer)
-                        && invited.is_empty()
-                        && link.is_none()
+                        && live.room == RoomSignal::Declined(link.magnet.id)
                     {
-                        self.social.room = None;
+                        link.revoke_invite(peer);
                     }
                     let first_frame = self.social.presence.get(&peer).is_none_or(|p| !p.online());
                     self.social.presence.insert(
@@ -1179,35 +1439,48 @@ impl Desk {
     }
 
     fn sync_room_playback(&mut self) {
-        let Some(Room::Following {
-            host,
-            id,
-            failed_track,
-            link,
-            reconnecting,
-        }) = &mut self.social.room
-        else {
-            return;
-        };
-        let through_link = link.is_some();
-        let presence = match link.as_ref() {
-            Some(link) => link.playback.as_ref(),
-            None => self.social.presence.get(host),
-        };
-        let Some(presence) = presence else {
-            return;
-        };
-        if !through_link && presence.live.room != RoomSignal::Host(*id) {
-            self.end_social_room();
-            self.social.hint = Some("The Listen Together session ended.");
+        if !self.social.is_following() {
             return;
         }
+        let (presence, failed_track) = match &mut self.social.room {
+            Some(Room::Hosting {
+                link, failed_track, ..
+            }) => (link.playback.as_ref(), failed_track),
+            Some(Room::Following {
+                link: Some(link),
+                failed_track,
+                ..
+            }) => (link.playback.as_ref(), failed_track),
+            Some(Room::Following {
+                host,
+                id,
+                failed_track,
+                reconnecting,
+                ..
+            }) => {
+                let Some(presence) = self.social.presence.get(host) else {
+                    return;
+                };
+                if presence.live.room != RoomSignal::Host(*id) {
+                    self.end_social_room();
+                    self.social.hint = Some("The Listen Together session ended.");
+                    return;
+                }
+                *reconnecting = false;
+                (Some(presence), failed_track)
+            }
+            None => return,
+        };
+        let Some(presence) = presence else {
+            let _ = self.player.send(Message::SetPlaying(false));
+            return;
+        };
         if !presence.room_fresh() {
             return;
         }
-        *reconnecting = false;
         let live = &presence.live;
         let Some(mut track) = live.track.as_ref().and_then(SharedTrack::playable) else {
+            *failed_track = None;
             let _ = self.player.send(Message::SetPlaying(false));
             return;
         };
@@ -1257,9 +1530,8 @@ impl Desk {
             return;
         }
         let previous_prompt = self.social.prompt;
-        if matches!(self.social.room, Some(Room::Following { .. })) {
-            self.sync_room_timeout();
-        }
+        let room_state = (self.social.room.is_some(), self.social.playback_locked());
+        self.sync_room_timeout();
         let has_friends = self
             .library
             .data
@@ -1313,6 +1585,7 @@ impl Desk {
         if self.social.prompt != previous_prompt
             || matches!(self.page, crate::Page::Friend(_))
             || (self.page == crate::Page::Profile && self.listener_view.friends_selected())
+            || room_state != (self.social.room.is_some(), self.social.playback_locked())
         {
             cx.notify();
         }
@@ -1352,6 +1625,7 @@ impl Desk {
             session::Phase::Reconnecting if !*reconnecting => {
                 *reconnecting = true;
                 let _ = self.player.send(Message::SetPlaying(false));
+                self.sync_preload();
                 None
             }
             _ => None,
@@ -1371,6 +1645,13 @@ impl Desk {
             return;
         }
         let now = unix_time_ms();
+        if let Some(Room::Hosting { link, .. }) = &mut self.social.room {
+            let turn = link.turn;
+            link.recover_dj(now);
+            if link.turn != turn {
+                self.room_turn_changed();
+            }
+        }
         let mut outbox: relay::Outbox = Vec::new();
         let current = self.state.track.as_ref().map(SharedTrack::new);
         let duration_ms = ((self.state.duration.max(0.) * 1000.) as u64).min(MAX_DURATION_MS);
@@ -1382,7 +1663,23 @@ impl Desk {
             duration_ms,
             ..Default::default()
         };
-        self.publish_session(now, &playback, &mut outbox);
+        let dj_playback = if self.social.waiting_for_song() {
+            Live::default()
+        } else {
+            playback.clone()
+        };
+        let hosted_playback = match &self.social.room {
+            Some(Room::Hosting { link, .. }) if link.turn.dj != link.magnet.host => link
+                .playback
+                .as_ref()
+                .filter(|frame| frame.room_fresh())
+                .map_or_else(Live::default, |frame| Live {
+                    position_ms: frame.live.position(now.saturating_sub(frame.at).min(4_000)),
+                    ..frame.live.clone()
+                }),
+            _ => dj_playback.clone(),
+        };
+        self.publish_session(now, &dj_playback, &hosted_playback, &mut outbox);
         let prefs = &self.library.data.social;
         let profile = &self.social.profile;
         let contact_epoch = now / CONTACT_REFRESH * CONTACT_REFRESH;
@@ -1404,11 +1701,18 @@ impl Desk {
                 continue;
             }
             let room = self.social.signal(peer);
+            let (invite_ticket, current) = match &self.social.room {
+                Some(Room::Hosting { link, .. }) if matches!(room, RoomSignal::Host(_)) => {
+                    (link.invite_ticket(peer), &hosted_playback)
+                }
+                _ => (None, &playback),
+            };
             let live = Live {
                 last: last.clone(),
                 room,
                 profile_request: contact.profile_request(now),
-                ..playback.clone()
+                invite_ticket,
+                ..current.clone()
             };
             let interval = if matches!(room, RoomSignal::Guest(_) | RoomSignal::Host(_)) {
                 8_000
@@ -1446,29 +1750,44 @@ impl Desk {
         }
     }
 
-    fn publish_session(&mut self, now: u64, playback: &Live, outbox: &mut relay::Outbox) {
+    fn publish_session(
+        &mut self,
+        now: u64,
+        dj_playback: &Live,
+        hosted_playback: &Live,
+        outbox: &mut relay::Outbox,
+    ) {
         let name = listener_name(&self.library.data.listener.username);
         let mut active = Vec::new();
-        match &self.social.room {
-            Some(Room::Hosting {
-                link: Some(link), ..
-            }) => {
-                for (&peer, guest) in &link.guests {
-                    if guest.active(now) {
-                        active.push((
-                            peer,
-                            link.magnet
-                                .host_message(name.clone(), Some(playback.clone())),
-                        ));
-                    }
-                }
+        match &mut self.social.room {
+            Some(Room::Hosting { link, .. }) => {
+                link.clear_playing_suggestion(hosted_playback);
+                let stage = link.stage(name.clone(), now);
+                active.extend(link.guest_magnets(now).map(|(peer, magnet)| {
+                    let frame = magnet.host_message(
+                        name.clone(),
+                        Some(hosted_playback.clone()),
+                        Some(stage.clone()),
+                    );
+                    (peer, frame)
+                }));
             }
             Some(Room::Following {
                 host,
                 link: Some(link),
                 ..
             }) => {
-                active.push((*host, link.guest_message(true, name)));
+                let turn = link
+                    .stage
+                    .as_ref()
+                    .map(|stage| stage.turn)
+                    .filter(|turn| Some(turn.dj) == self.social.key);
+                let frame = if let Some(turn) = turn {
+                    link.dj_message(name, turn, dj_playback.clone())
+                } else {
+                    link.guest_message(true, name)
+                };
+                active.push((*host, frame));
             }
             _ => (),
         }
@@ -1527,6 +1846,7 @@ impl Desk {
                     serde_json::json!({"event": "session-link", "link": self.room_magnet().map(Magnet::uri)})
                 );
                 self.publish_social();
+                self.open_listening_room();
             }
             "preview" => {
                 if let Some(magnet) = Magnet::parse(value) {
@@ -1553,7 +1873,11 @@ impl Desk {
                 let contacts = &self.library.data.social.contacts;
                 let room = match &self.social.room {
                     Some(Room::Hosting { .. }) => "host",
-                    Some(Room::Following { .. }) if self.social.is_following() => "guest",
+                    Some(Room::Following { link, .. })
+                        if link.as_ref().is_none_or(|link| link.playback.is_some()) =>
+                    {
+                        "guest"
+                    }
                     Some(Room::Following { .. }) => "joining",
                     None => "none",
                 };

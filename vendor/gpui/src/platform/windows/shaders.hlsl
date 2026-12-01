@@ -919,23 +919,30 @@ float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
 **
 */
 
-struct PathRasterizationSprite {
+struct PathRasterizationVertex {
     float2 xy_position;
     float2 st_position;
+    uint path_index;
+};
+
+struct PathRasterizationParams {
     Background color;
     Bounds bounds;
     float2 target_origin;
     float2 target_size;
+    uint alpha_mask;
 };
 
-StructuredBuffer<PathRasterizationSprite> path_rasterization_sprites: register(t1);
+StructuredBuffer<PathRasterizationVertex> path_vertices: register(t1);
+StructuredBuffer<PathRasterizationParams> path_params: register(t2);
 
 struct PathVertexOutput {
     float4 position: SV_Position;
     float2 st_position: TEXCOORD0;
-    nointerpolation uint vertex_id: TEXCOORD1;
+    nointerpolation uint path_index: TEXCOORD1;
     nointerpolation float4 gradient_axis: TEXCOORD2;
     nointerpolation uint color_tag: TEXCOORD3;
+    nointerpolation uint alpha_mask: TEXCOORD4;
     nointerpolation float4 solid: COLOR0;
     nointerpolation float4 color0: COLOR1;
     nointerpolation float4 color1: COLOR2;
@@ -945,30 +952,33 @@ struct PathVertexOutput {
 struct PathFragmentInput {
     float4 position: SV_Position;
     float2 st_position: TEXCOORD0;
-    nointerpolation uint vertex_id: TEXCOORD1;
+    nointerpolation uint path_index: TEXCOORD1;
     nointerpolation float4 gradient_axis: TEXCOORD2;
     nointerpolation uint color_tag: TEXCOORD3;
+    nointerpolation uint alpha_mask: TEXCOORD4;
     nointerpolation float4 solid: COLOR0;
     nointerpolation float4 color0: COLOR1;
     nointerpolation float4 color1: COLOR2;
 };
 
 PathVertexOutput path_rasterization_vertex(uint vertex_id: SV_VertexID) {
-    PathRasterizationSprite sprite = path_rasterization_sprites[vertex_id];
+    PathRasterizationVertex vertex = path_vertices[vertex_id];
+    PathRasterizationParams params = path_params[vertex.path_index];
 
     PathVertexOutput output;
-    float2 uv = (sprite.xy_position - sprite.target_origin) / sprite.target_size;
+    float2 uv = (vertex.xy_position - params.target_origin) / params.target_size;
     output.position = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
-    output.st_position = sprite.st_position;
-    output.vertex_id = vertex_id;
+    output.st_position = vertex.st_position;
+    output.path_index = vertex.path_index;
     GradientColor gradient = prepare_gradient_color(
-        sprite.color.tag, sprite.color.color_space, sprite.color.solid, sprite.color.colors);
-    output.color_tag = sprite.color.tag;
-    output.gradient_axis = prepare_gradient_axis(sprite.color, sprite.bounds);
+        params.color.tag, params.color.color_space, params.color.solid, params.color.colors);
+    output.color_tag = params.color.tag;
+    output.alpha_mask = params.alpha_mask;
+    output.gradient_axis = prepare_gradient_axis(params.color, params.bounds);
     output.solid = gradient.solid;
     output.color0 = gradient.color0;
     output.color1 = gradient.color1;
-    output.clip_distance = distance_from_clip_rect_impl(sprite.xy_position, sprite.bounds);
+    output.clip_distance = distance_from_clip_rect_impl(vertex.xy_position, params.bounds);
 
     return output;
 }
@@ -986,13 +996,17 @@ float4 path_rasterization_fragment(PathFragmentInput input): SV_Target {
         alpha = saturate(0.5 - distance);
     }
 
+    if (input.alpha_mask != 0u) {
+        return (alpha * input.solid.a).xxxx;
+    }
+
     [branch]
     if (input.color_tag == 0) {
         float4 color = input.solid;
         return float4(color.rgb * color.a * alpha, alpha * color.a);
     }
-    PathRasterizationSprite sprite = path_rasterization_sprites[input.vertex_id];
-    float4 color = gradient_color(sprite.color, input.position.xy + sprite.target_origin, sprite.bounds,
+    PathRasterizationParams params = path_params[input.path_index];
+    float4 color = gradient_color(params.color, input.position.xy + params.target_origin, params.bounds,
         input.gradient_axis, input.solid, input.color0, input.color1);
     return float4(color.rgb * color.a * alpha, alpha * color.a);
 }
@@ -1006,11 +1020,13 @@ float4 path_rasterization_fragment(PathFragmentInput input): SV_Target {
 struct PathSprite {
     Bounds bounds;
     float2 target_origin;
+    Hsla mask_tint;
 };
 
 struct PathSpriteVertexOutput {
     float4 position: SV_Position;
     nointerpolation float2 target_origin: TEXCOORD0;
+    nointerpolation float4 mask_tint: COLOR0;
 };
 
 StructuredBuffer<PathSprite> path_sprites: register(t1);
@@ -1025,11 +1041,16 @@ PathSpriteVertexOutput path_sprite_vertex(uint vertex_id: SV_VertexID, uint spri
     PathSpriteVertexOutput output;
     output.position = device_position;
     output.target_origin = sprite.target_origin;
+    output.mask_tint = hsla_to_rgba(sprite.mask_tint);
     return output;
 }
 
 float4 path_sprite_fragment(PathSpriteVertexOutput input): SV_Target {
-    return t_sprite.Load(int3(input.position.xy - input.target_origin, 0));
+    float4 value = t_sprite.Load(int3(input.position.xy - input.target_origin, 0));
+    if (input.mask_tint.a != 0.0) {
+        return float4(input.mask_tint.rgb * value.r, value.r);
+    }
+    return value;
 }
 
 /*

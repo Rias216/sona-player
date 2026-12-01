@@ -163,6 +163,12 @@ impl<K> TileDrag<K> {
 }
 
 impl<K: Copy + Eq + Hash> ReorderList<K> {
+    pub(super) fn item_bounds(&self, item: K, scroll: &ScrollHandle) -> Option<Bounds<Pixels>> {
+        let slots = self.slots.borrow();
+        let (bounds, shown) = slots.get(&item)?;
+        Some(Bounds::new(*shown + scroll_origin(scroll), bounds.size))
+    }
+
     pub(super) fn start(
         &mut self,
         item: K,
@@ -851,6 +857,7 @@ impl WheelMotion {
         shown: Pixels,
         limit: Pixels,
         delta: Pixels,
+        duration: f32,
     ) -> Option<Self> {
         let current = f32::from(shown);
         let delta = f32::from(delta);
@@ -865,7 +872,7 @@ impl WheelMotion {
             return None;
         }
         let mut tween = Tween::new(current);
-        tween.update(target, 0.105, false);
+        tween.update(target, duration, false);
         Some(Self { tween, shown })
     }
 

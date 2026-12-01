@@ -2367,42 +2367,15 @@ impl Desk {
         elapsed - offset + lead
     }
 
-    pub(super) fn playback_redraw_delay(
-        &self,
-        show_lyrics: bool,
-        bar_width: Option<f32>,
-    ) -> Duration {
+    pub(super) fn next_lyric_delay(&self) -> Option<Duration> {
+        let track = self.state.track.as_ref()?;
+        let version = self.lyrics_version(track)?;
         let elapsed = self.elapsed();
-        let until_second = if elapsed.is_finite() {
-            1. - elapsed.rem_euclid(1.)
-        } else {
-            1.
-        };
-        let until_lyric = self
-            .state
-            .track
-            .as_ref()
-            .filter(|_| show_lyrics)
-            .and_then(|track| {
-                let version = self.lyrics_version(track)?;
-                let time = self.display_lyric_time(track, elapsed);
-                let next = version.active_line(time).map_or(0, |index| index + 1);
-                Some(version.lines.get(next)?.time? - time)
-            });
-        let mut delay = until_lyric.map_or(until_second, |lyric| until_second.min(lyric));
-        if self.library.data.playback.show_remaining && self.state.duration > elapsed {
-            let remaining = self.state.duration - elapsed;
-            delay = delay.min(remaining.rem_euclid(1.));
-        }
-        if let Some(width) = bar_width {
-            let duration = self.state.duration;
-            if self.drag_seek.is_none() && elapsed < duration && width > 0. {
-                delay = delay.min(duration * f64::from(PROGRESS_PIXEL_STEP) / f64::from(width));
-            }
-            Duration::from_secs_f64(delay.clamp(0.016, 1.))
-        } else {
-            Duration::from_secs_f64(delay.clamp(0.12, 1.))
-        }
+        let time = self.display_lyric_time(track, elapsed);
+        let next = version.active_line(time).map_or(0, |index| index + 1);
+        let delay = version.lines.get(next)?.time? - time;
+        (delay.is_finite() && delay <= self.state.duration - elapsed)
+            .then(|| Duration::from_secs_f64(delay.max(0.001)))
     }
 
     pub(super) fn render_mini_lyrics(
@@ -2481,69 +2454,26 @@ impl Desk {
         )
     }
 
-    pub(super) fn render_theater(
+    pub(super) fn render_theater_backdrop(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        profile_scope!("render_theater");
         let now = Instant::now();
         let look = self.library.data.lyrics.look;
         let reduced = self.library.data.lyrics.reduce_motion;
         let track = self.state.track.clone();
-        let id = track.as_ref().map_or("", |track| track.id.as_str());
-        let version = track.as_ref().and_then(|track| self.lyrics_version(track));
-        let version_id = version.as_ref().map_or("", |version| version.id.as_str());
-        let track_changed = self.theater.track_id != id;
-        let version_changed = self.theater.version != version_id;
-        if reduced || track_changed {
-            self.theater.version_changed_at = None;
-        } else if version_changed && !self.theater.version.is_empty() && !version_id.is_empty() {
-            self.theater.version_changed_at = Some(now);
-        }
-        if reduced {
-            self.theater.lyric_loading = None;
-            self.theater.lyric_reveal = None;
-            self.theater.outgoing_lyrics.clear();
-        }
-        if track_changed {
-            self.theater.outgoing_lyrics = if !reduced && self.theater.last_frame.is_some() {
-                self.theater.painted_lyrics.borrow().clone()
-            } else {
-                Vec::new()
-            };
-            self.theater.painted_lyrics.borrow_mut().clear();
-            self.theater.lyric_loading = (!reduced && track.is_some()).then_some(now);
-            self.theater.lyric_reveal = None;
-        }
-        if track_changed || version_changed {
-            self.theater.track_id = id.into();
-            self.theater.version = version_id.into();
-            self.theater.active = None;
-            self.theater.previous = None;
-            self.theater.selected = None;
-            self.theater.timing_scroll_to = None;
-            self.theater.offset_input = None;
-            self.theater.offset_invalid = false;
-            if !version.as_ref().is_some_and(|version| version.synced()) {
-                self.theater.timing = false;
-            }
-            self.theater.changed = None;
-            self.theater.follow_from = gpui::px(0.);
-            self.theater.follow_offset = gpui::px(0.);
-            self.theater.scroll = gpui::ScrollHandle::new();
-            self.theater.shaped_layout = None;
-            if track_changed {
-                self.theater.phase = 0.;
-                self.theater.versions_open = false;
-                self.theater_versions_motion = Default::default();
-            }
-        }
         let animate_artwork =
             self.state.playing && !reduced && look.artwork_opacity > 0 && look.effect > 0;
         let morphing = animate_artwork && look.animated;
         let reactive = animate_artwork && look.reactive;
         let last = self.theater.last_frame.replace(now).unwrap_or(now);
+        let id = track.as_ref().map_or("", |track| track.id.as_str());
+        if self.theater.phase_track != id {
+            self.theater.phase_track.clear();
+            self.theater.phase_track.push_str(id);
+            self.theater.phase = 0.;
+        }
         if morphing {
             let delta = now.duration_since(last).as_secs_f32().min(0.1);
             self.theater.phase += delta * TAU / f32::from(look.speed.clamp(2, 120));
@@ -2650,17 +2580,78 @@ impl Desk {
             pulse,
             false,
         );
-        if entrance < 1. || (cover.is_some() && art_visibility < 1.) || morphing || reactive {
-            self.request_playback_frame(window);
+        if art_visibility < 1. || morphing || reactive {
+            window.request_animation_frame();
         }
-        let mut pane = div()
-            .id("theater")
-            .relative()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .child(scene);
+        div().relative().size_full().child(scene).into_any_element()
+    }
+
+    pub(super) fn render_theater(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        profile_scope!("render_theater");
+        let now = Instant::now();
+        let look = self.library.data.lyrics.look;
+        let reduced = self.library.data.lyrics.reduce_motion;
+        let track = self.state.track.clone();
+        let id = track.as_ref().map_or("", |track| track.id.as_str());
+        let version = track.as_ref().and_then(|track| self.lyrics_version(track));
+        let version_id = version.as_ref().map_or("", |version| version.id.as_str());
+        let track_changed = self.theater.track_id != id;
+        let version_changed = self.theater.version != version_id;
+        if reduced || track_changed {
+            self.theater.version_changed_at = None;
+        } else if version_changed && !self.theater.version.is_empty() && !version_id.is_empty() {
+            self.theater.version_changed_at = Some(now);
+        }
+        if reduced {
+            self.theater.lyric_loading = None;
+            self.theater.lyric_reveal = None;
+            self.theater.outgoing_lyrics.clear();
+        }
+        if track_changed {
+            self.theater.outgoing_lyrics = if !reduced {
+                self.theater.painted_lyrics.borrow().clone()
+            } else {
+                Vec::new()
+            };
+            self.theater.painted_lyrics.borrow_mut().clear();
+            self.theater.lyric_loading = (!reduced && track.is_some()).then_some(now);
+            self.theater.lyric_reveal = None;
+        }
+        if track_changed || version_changed {
+            self.theater.track_id = id.into();
+            self.theater.version = version_id.into();
+            self.theater.active = None;
+            self.theater.previous = None;
+            self.theater.selected = None;
+            self.theater.timing_scroll_to = None;
+            self.theater.offset_input = None;
+            self.theater.offset_invalid = false;
+            if !version.as_ref().is_some_and(|version| version.synced()) {
+                self.theater.timing = false;
+            }
+            self.theater.changed = None;
+            self.theater.follow_from = gpui::px(0.);
+            self.theater.follow_offset = gpui::px(0.);
+            self.theater.scroll = gpui::ScrollHandle::new();
+            self.theater.shaped_layout = None;
+            if track_changed {
+                self.theater.versions_open = false;
+                self.theater_versions_motion = Default::default();
+            }
+        }
+        let entrance = if reduced {
+            1.
+        } else {
+            progress(self.theater.entered.unwrap_or(now), look.fade_ms)
+        };
+        if entrance < 1. {
+            window.request_animation_frame();
+        }
+        let mut pane = div().relative().size_full();
         let mut actions = div()
             .flex_shrink_0()
             .h(even_px(32.))
@@ -2831,7 +2822,7 @@ impl Desk {
         if !reduced
             && (departing || loading && version.is_none() || self.theater.lyric_reveal.is_some())
         {
-            self.request_playback_frame(window);
+            window.request_animation_frame();
         }
         if departing || version.is_none() && loading {
             content = content.child(self.theater_lyric_loader(reduced, window));
@@ -3138,7 +3129,7 @@ impl Desk {
             progress(switched, look.highlight_ms.min(800) + 20)
         };
         if follow && (slide < 1. || highlight < 1. || (boundary < 1. && previous_focus != focus)) {
-            self.request_playback_frame(window);
+            window.request_animation_frame();
         }
         let inactive = (f32::from(look.inactive_opacity.min(100)) * 0.62).round() / 100.;
         let glow = if look.ambient_text {
@@ -3301,11 +3292,11 @@ impl Desk {
             let trailing = bottom + offsets[version.lines.len()] - offsets[range.end];
             let offsets = offsets.clone();
             let rendered = range.clone();
-            let clock = self.playback_clock.entity_id();
+            let lyric_pane = self.panes.lyrics.entity_id();
             return view
                 .on_children_prepainted(move |_, window, _| {
                     if visible_lyrics(&offsets, top, &scroll) != rendered {
-                        window.on_next_frame(move |_, cx| cx.notify(clock));
+                        window.on_next_frame(move |_, cx| cx.notify(lyric_pane));
                     }
                 })
                 .id("theater-lines")

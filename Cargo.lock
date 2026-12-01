@@ -4597,7 +4597,7 @@ dependencies = [
 
 [[package]]
 name = "sona"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
@@ -4607,6 +4607,7 @@ dependencies = [
  "fastrand 2.5.0",
  "flate2",
  "futures-util",
+ "gif",
  "gpui",
  "http",
  "http-body-util",

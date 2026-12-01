@@ -66,19 +66,19 @@ listening activity, top tracks, artists and genres, profile images, and
 collection summaries. Sona caches the last synced profile so it can still
 be viewed while a friend is offline. Turning Friends off stops syncing.
 
-Select a friend’s preview to open their profile. Choose **Invite to listen
-together** on their card or profile to send a popup with **Join** and **Decline** actions.
-The host’s track changes, play/pause and seeks sync to friends who join. Each player
-uses its own audio source, so both players need access to the song. A guest
-can leave from the Friends tab or take over by changing tracks, seeking,
-or using play/pause.
+Choose **Start session** to open a room, or **Invite to listen together** on
+a friend’s card or profile. Invite several friends to the same room. The
+person holding the baton controls the song, play/pause, and seeking for
+everyone. Choose **Open room** to view the listening circle, then select a
+listener’s avatar to give them the baton. Playback pauses while they pick
+a song. If the DJ leaves, the baton returns to the host. Each person’s
+player needs access to the song.
 
-To share a room outside your friends list, choose **Create magnet link** in
-**Profile → Friends** and share the copied link. Anyone with the link can
-join while the room is open. They choose **Paste magnet link**, then
-**Join session**. Sona also accepts the link as a launch argument. The link
-expires when the host ends the room. Joining by link shares the session
-display name and playback state without adding friends or sharing profiles.
+Choose **Share session** to copy a link. Anyone with the link can join while
+the room is open. They choose **Join via link**, then **Join session**. Sona
+also accepts the link as a launch argument. The link expires when the host
+ends the room. Participants can see each other’s session display names and
+the room’s playback. Joining by link leaves friend lists and profiles private.
 
 The feature is off by default. Sona stores the Friends identity locally
 under the current Windows user and uses multiple public Nostr relays for

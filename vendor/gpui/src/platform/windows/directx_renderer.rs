@@ -45,7 +45,8 @@ pub(crate) struct DirectXRenderer {
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
-    path_vertices: Vec<PathRasterizationSprite>,
+    path_vertices: Vec<PathRasterizationVertex>,
+    path_params: Vec<PathRasterizationParams>,
     needs_full_redraw: bool,
 }
 
@@ -57,6 +58,7 @@ pub(crate) struct DirectXRendererDevices {
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
     dxgi_device: Option<IDXGIDevice>,
+    path_mask_supported: bool,
 }
 
 struct DirectXResources {
@@ -78,6 +80,7 @@ struct DirectXResources {
 struct PathTargets {
     width: u32,
     height: u32,
+    format: DXGI_FORMAT,
     resolved: ID3D11Texture2D,
     srv: [Option<ID3D11ShaderResourceView>; 1],
     msaa: ID3D11Texture2D,
@@ -87,7 +90,8 @@ struct PathTargets {
 struct DirectXRenderPipelines {
     shadow_pipeline: PipelineState<Shadow>,
     quad_pipeline: PipelineState<Quad>,
-    path_rasterization_pipeline: PipelineState<PathRasterizationSprite>,
+    path_rasterization_pipeline: PipelineState<PathRasterizationVertex>,
+    path_params: StructuredBuffer<PathRasterizationParams>,
     path_sprite_pipeline: PipelineState<PathSprite>,
     underline_pipeline: PipelineState<Underline>,
     mono_sprites: PipelineState<MonochromeSprite>,
@@ -121,6 +125,17 @@ impl DirectXRendererDevices {
         } else {
             Some(device.cast().context("Creating DXGI device")?)
         };
+        let path_mask_supported = unsafe {
+            let required = D3D11_FORMAT_SUPPORT_RENDER_TARGET.0
+                | D3D11_FORMAT_SUPPORT_SHADER_LOAD.0
+                | D3D11_FORMAT_SUPPORT_BLENDABLE.0
+                | D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE.0;
+            device.CheckFormatSupport(DXGI_FORMAT_R8_UNORM).is_ok_and(|flags| {
+                flags & required as u32 == required as u32
+            }) && device
+                .CheckMultisampleQualityLevels(DXGI_FORMAT_R8_UNORM, PATH_MULTISAMPLE_COUNT)
+                .is_ok_and(|levels| levels != 0)
+        };
 
         Ok(ManuallyDrop::new(Self {
             adapter: adapter.clone(),
@@ -128,6 +143,7 @@ impl DirectXRendererDevices {
             device: device.clone(),
             device_context: device_context.clone(),
             dxgi_device,
+            path_mask_supported,
         }))
     }
 }
@@ -176,6 +192,7 @@ impl DirectXRenderer {
             pipelines,
             direct_composition,
             path_vertices: Vec::new(),
+            path_params: Vec::new(),
             needs_full_redraw: true,
         })
     }
@@ -419,6 +436,17 @@ impl DirectXRenderer {
         region: Option<Bounds<ScaledPixels>>,
         scissor: Option<RECT>,
     ) -> Result<()> {
+        // A shared solid color lets the intermediate retain just antialiased
+        // alpha. Choose one format for the scene so batches share their targets.
+        let mask_tint = scene.paths.first().and_then(|first| {
+            let tint = Hsla { a: 1., ..first.color.solid };
+            (self.devices.path_mask_supported
+                && scene.paths.iter().all(|path| {
+                    path.color.tag == BackgroundTag::Solid
+                        && Hsla { a: 1., ..path.color.solid } == tint
+                }))
+            .then_some(tint)
+        });
         for batch in batches {
             if region.as_ref().is_some_and(|region| !batch.intersects(region)) {
                 continue;
@@ -426,7 +454,7 @@ impl DirectXRenderer {
             match batch {
                 PrimitiveBatch::Shadows(shadows) => self.draw_shadows(shadows),
                 PrimitiveBatch::Quads(quads) => self.draw_quads(quads),
-                PrimitiveBatch::Paths(paths) => self.draw_paths(paths, scissor),
+                PrimitiveBatch::Paths(paths) => self.draw_paths(paths, region, scissor, mask_tint),
                 PrimitiveBatch::Underlines(underlines) => self.draw_underlines(underlines),
                 PrimitiveBatch::MonochromeSprites {
                     texture_id,
@@ -539,7 +567,13 @@ impl DirectXRenderer {
         )
     }
 
-    fn draw_paths(&mut self, paths: &[Path<ScaledPixels>], frame_scissor: Option<RECT>) -> Result<()> {
+    fn draw_paths(
+        &mut self,
+        paths: &[Path<ScaledPixels>],
+        region: Option<Bounds<ScaledPixels>>,
+        frame_scissor: Option<RECT>,
+        mask_tint: Option<Hsla>,
+    ) -> Result<()> {
         let Some(first) = paths.first() else {
             return Ok(());
         };
@@ -556,7 +590,7 @@ impl DirectXRenderer {
             .fold(first.clipped_bounds(), |bounds, path| {
                 bounds.union(&path.clipped_bounds())
             })
-            .intersect(&window_bounds);
+            .intersect(&region.unwrap_or(window_bounds));
         if bounds.size.width.0 <= 0.0 || bounds.size.height.0 <= 0.0 {
             return Ok(());
         }
@@ -573,16 +607,20 @@ impl DirectXRenderer {
             .next_multiple_of(64)
             .min(resources.height);
         let targets = &mut resources.path_targets;
-        if targets.as_ref().is_none_or(|t| t.width < width || t.height < height) {
-            let width = targets.as_ref().map_or(width, |t| t.width.max(width));
-            let height = targets.as_ref().map_or(height, |t| t.height.max(height));
-            let (resolved, srv) = create_path_intermediate_texture(&self.devices.device, width, height)?;
+        let format = if mask_tint.is_some() { DXGI_FORMAT_R8_UNORM } else { RENDER_TARGET_FORMAT };
+        let reusable = targets.as_ref().filter(|t| t.format == format);
+        if reusable.is_none_or(|t| t.width < width || t.height < height) {
+            let width = reusable.map_or(width, |t| t.width.max(width));
+            let height = reusable.map_or(height, |t| t.height.max(height));
+            let (resolved, srv) =
+                create_path_intermediate_texture(&self.devices.device, width, height, format)?;
             let (msaa, msaa_view) = create_path_intermediate_msaa_texture_and_view(
                 &self.devices.device,
                 width,
                 height,
+                format,
             )?;
-            *targets = Some(PathTargets { width, height, resolved, srv, msaa, msaa_view });
+            *targets = Some(PathTargets { width, height, format, resolved, srv, msaa, msaa_view });
         }
         let targets = targets.as_ref().unwrap();
         let viewport = [D3D11_VIEWPORT {
@@ -614,18 +652,29 @@ impl DirectXRenderer {
         }
 
         self.path_vertices.clear();
+        self.path_params.clear();
         for path in paths {
-            let bounds = path.clipped_bounds();
-            self.path_vertices.extend(path.vertices.iter().map(|v| PathRasterizationSprite {
-                xy_position: v.xy_position,
-                st_position: v.st_position,
+            let path_index = self.path_params.len() as u32;
+            self.path_params.push(PathRasterizationParams {
                 color: path.color,
-                bounds,
+                bounds: path.clipped_bounds(),
                 target_origin: origin,
                 target_size,
+                alpha_mask: u32::from(mask_tint.is_some()),
+            });
+            self.path_vertices.extend(path.vertices.iter().map(|v| PathRasterizationVertex {
+                xy_position: v.xy_position,
+                st_position: v.st_position,
+                path_index,
             }));
         }
 
+        let context = &self.devices.device_context;
+        self.pipelines.path_params.upload(&self.devices.device, context, &self.path_params)?;
+        unsafe {
+            context.VSSetShaderResources(2, Some(&self.pipelines.path_params.view));
+            context.PSSetShaderResources(2, Some(&self.pipelines.path_params.view));
+        }
         self.pipelines.path_rasterization_pipeline.update_buffer(
             &self.devices.device,
             &self.devices.device_context,
@@ -647,7 +696,7 @@ impl DirectXRenderer {
                 0,
                 &targets.msaa,
                 0,
-                RENDER_TARGET_FORMAT,
+                format,
             );
             // Restore main render target
             self.devices
@@ -665,16 +714,18 @@ impl DirectXRenderer {
         // disjoint, so we can copy each path's bounds individually. If this
         // batch combines different draw orders, we perform a single copy
         // for a minimal spanning rect.
+        let mask_tint = mask_tint.unwrap_or_default();
         let sprites = if paths.last().unwrap().order == first.order {
             paths
                 .iter()
                 .map(|path| PathSprite {
                     bounds: path.clipped_bounds(),
                     target_origin: origin,
+                    mask_tint,
                 })
                 .collect::<Vec<_>>()
         } else {
-            vec![PathSprite { bounds, target_origin: origin }]
+            vec![PathSprite { bounds, target_origin: origin, mask_tint }]
         };
 
         self.pipelines.path_sprite_pipeline.update_buffer(
@@ -929,6 +980,7 @@ impl DirectXRenderPipelines {
             32,
             create_blend_state_for_path_rasterization(device)?,
         )?;
+        let path_params = StructuredBuffer::new(device, "path_parameters", 16)?;
         let path_sprite_pipeline = PipelineState::new(
             device,
             "path_sprite_pipeline",
@@ -962,6 +1014,7 @@ impl DirectXRenderPipelines {
             shadow_pipeline,
             quad_pipeline,
             path_rasterization_pipeline,
+            path_params,
             path_sprite_pipeline,
             underline_pipeline,
             mono_sprites,
@@ -1057,14 +1110,40 @@ impl GlobalParams {
 }
 
 struct PipelineState<T> {
-    label: &'static str,
     vertex: ID3D11VertexShader,
     fragment: ID3D11PixelShader,
-    buffer: ID3D11Buffer,
-    buffer_size: usize,
-    view: [Option<ID3D11ShaderResourceView>; 1],
+    instances: StructuredBuffer<T>,
     blend_state: ID3D11BlendState,
+}
+
+struct StructuredBuffer<T> {
+    label: &'static str,
+    buffer: ID3D11Buffer,
+    capacity: usize,
+    view: [Option<ID3D11ShaderResourceView>; 1],
     _marker: std::marker::PhantomData<T>,
+}
+
+impl<T> StructuredBuffer<T> {
+    fn new(device: &ID3D11Device, label: &'static str, capacity: usize) -> Result<Self> {
+        let buffer = create_buffer(device, std::mem::size_of::<T>(), capacity)?;
+        let view = create_buffer_view(device, &buffer)?;
+        Ok(Self { label, buffer, capacity, view, _marker: std::marker::PhantomData })
+    }
+
+    fn upload(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        data: &[T],
+    ) -> Result<()> {
+        if self.capacity < data.len() {
+            let capacity = data.len().next_power_of_two();
+            log::info!("Updating {} buffer size from {} to {}", self.label, self.capacity, capacity);
+            *self = Self::new(device, self.label, capacity)?;
+        }
+        update_buffer(context, &self.buffer, data)
+    }
 }
 
 impl<T> PipelineState<T> {
@@ -1083,18 +1162,11 @@ impl<T> PipelineState<T> {
             let raw_shader = RawShaderBytes::new(shader_module, ShaderTarget::Fragment)?;
             create_fragment_shader(device, raw_shader.as_bytes())?
         };
-        let buffer = create_buffer(device, std::mem::size_of::<T>(), buffer_size)?;
-        let view = create_buffer_view(device, &buffer)?;
-
         Ok(PipelineState {
-            label,
             vertex,
             fragment,
-            buffer,
-            buffer_size,
-            view,
+            instances: StructuredBuffer::new(device, label, buffer_size)?,
             blend_state,
-            _marker: std::marker::PhantomData,
         })
     }
 
@@ -1104,21 +1176,7 @@ impl<T> PipelineState<T> {
         device_context: &ID3D11DeviceContext,
         data: &[T],
     ) -> Result<()> {
-        if self.buffer_size < data.len() {
-            let new_buffer_size = data.len().next_power_of_two();
-            log::info!(
-                "Updating {} buffer size from {} to {}",
-                self.label,
-                self.buffer_size,
-                new_buffer_size
-            );
-            let buffer = create_buffer(device, std::mem::size_of::<T>(), new_buffer_size)?;
-            let view = create_buffer_view(device, &buffer)?;
-            self.buffer = buffer;
-            self.view = view;
-            self.buffer_size = new_buffer_size;
-        }
-        update_buffer(device_context, &self.buffer, data)
+        self.instances.upload(device, device_context, data)
     }
 
     fn draw(
@@ -1132,7 +1190,7 @@ impl<T> PipelineState<T> {
     ) -> Result<()> {
         set_pipeline_state(
             device_context,
-            &self.view,
+            &self.instances.view,
             topology,
             viewport,
             &self.vertex,
@@ -1157,7 +1215,7 @@ impl<T> PipelineState<T> {
     ) -> Result<()> {
         set_pipeline_state(
             device_context,
-            &self.view,
+            &self.instances.view,
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
             viewport,
             &self.vertex,
@@ -1178,13 +1236,20 @@ impl<T> PipelineState<T> {
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct PathRasterizationSprite {
+struct PathRasterizationVertex {
     xy_position: Point<ScaledPixels>,
     st_position: Point<f32>,
+    path_index: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct PathRasterizationParams {
     color: Background,
     bounds: Bounds<ScaledPixels>,
     target_origin: Point<ScaledPixels>,
     target_size: Size<ScaledPixels>,
+    alpha_mask: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -1192,6 +1257,7 @@ struct PathRasterizationSprite {
 struct PathSprite {
     bounds: Bounds<ScaledPixels>,
     target_origin: Point<ScaledPixels>,
+    mask_tint: Hsla,
 }
 
 impl Drop for DirectXRenderer {
@@ -1297,6 +1363,7 @@ fn create_path_intermediate_texture(
     device: &ID3D11Device,
     width: u32,
     height: u32,
+    format: DXGI_FORMAT,
 ) -> Result<(ID3D11Texture2D, [Option<ID3D11ShaderResourceView>; 1])> {
     let texture = unsafe {
         let mut output = None;
@@ -1305,7 +1372,7 @@ fn create_path_intermediate_texture(
             Height: height,
             MipLevels: 1,
             ArraySize: 1,
-            Format: RENDER_TARGET_FORMAT,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -1330,6 +1397,7 @@ fn create_path_intermediate_msaa_texture_and_view(
     device: &ID3D11Device,
     width: u32,
     height: u32,
+    format: DXGI_FORMAT,
 ) -> Result<(ID3D11Texture2D, [Option<ID3D11RenderTargetView>; 1])> {
     let msaa_texture = unsafe {
         let mut output = None;
@@ -1338,7 +1406,7 @@ fn create_path_intermediate_msaa_texture_and_view(
             Height: height,
             MipLevels: 1,
             ArraySize: 1,
-            Format: RENDER_TARGET_FORMAT,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: PATH_MULTISAMPLE_COUNT,
                 Quality: D3D11_STANDARD_MULTISAMPLE_PATTERN.0 as u32,

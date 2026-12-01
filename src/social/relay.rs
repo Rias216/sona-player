@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     #[ignore = "uses public relays to exercise the shared fallback route"]
-    fn magnet_room_on_common_relay_rejoins_and_follows_host_commands() {
+    fn magnet_room_on_common_relay_rejoins_and_follows_the_current_dj() {
         const HOST_RELAYS: &[&str] = &["wss://relay.damus.io", "wss://nos.lol"];
         const GUEST_RELAYS: &[&str] = &["wss://nos.lol", "wss://nostr.mom"];
         let host = Keys::generate();
@@ -209,7 +209,7 @@ mod tests {
                     );
                     let (peer, at, message) = receive_session(&host_ui).await;
                     host_room.receive(peer, at, message, unix_time_ms());
-                    assert!(host_room.guests[&guest_key].active(unix_time_ms()));
+                    assert!(host_room.has_guest(guest_key, unix_time_ms()));
 
                     let mut playback = Live {
                         track: Some(SharedTrack {
@@ -220,7 +220,8 @@ mod tests {
                         ..Default::default()
                     };
                     let magnet = host_room.magnet;
-                    let host_frame = |playback| magnet.host_message("Test host".into(), playback);
+                    let host_frame =
+                        |playback| magnet.host_message("Test host".into(), playback, None);
                     send_session(&host_service, guest_key, host_frame(Some(playback.clone())));
                     let (peer, at, message) = receive_session(&guest_ui).await;
                     assert!(matches!(
@@ -239,7 +240,7 @@ mod tests {
                     );
                     let (peer, at, message) = receive_session(&host_ui).await;
                     host_room.receive(peer, at, message, unix_time_ms());
-                    assert!(host_room.guests[&guest_key].active(unix_time_ms()));
+                    assert!(host_room.has_guest(guest_key, unix_time_ms()));
 
                     playback.playing = true;
                     playback.position_ms = 25_000;
@@ -266,6 +267,46 @@ mod tests {
                     assert!(!paused.playing);
                     assert_eq!(paused.track.as_ref().unwrap().title, "Next track");
 
+                    assert!(host_room.pass(guest_key, unix_time_ms()));
+                    let stage = host_room.stage("Test host".into(), unix_time_ms());
+                    let new_turn = magnet.host_message(
+                        "Test host".into(),
+                        Some(Live::default()),
+                        Some(stage),
+                    );
+                    send_session(&host_service, guest_key, new_turn);
+                    let (peer, at, message) = receive_session(&guest_ui).await;
+                    assert!(matches!(
+                        guest_room.frame(peer, at, message, unix_time_ms()),
+                        Frame::Playback
+                    ));
+                    let turn = guest_room.stage.as_ref().unwrap().turn;
+                    assert_eq!(turn.dj, guest_key);
+                    assert!(guest_room.playback.as_ref().unwrap().live.track.is_none());
+
+                    let song = Live {
+                        track: Some(SharedTrack {
+                            title: "Guest selection".into(),
+                            ..Default::default()
+                        }),
+                        playing: true,
+                        duration_ms: 60_000,
+                        ..Default::default()
+                    };
+                    send_session(
+                        &returned,
+                        host.public_key(),
+                        guest_room.dj_message("Test listener".into(), turn, song),
+                    );
+                    let (peer, at, message) = receive_session(&host_ui).await;
+                    host_room.receive(peer, at, message, unix_time_ms());
+                    let guest_playback = &host_room.playback.as_ref().unwrap().live;
+                    assert!(guest_playback.playing);
+                    assert_eq!(
+                        guest_playback.track.as_ref().unwrap().title,
+                        "Guest selection"
+                    );
+
                     send_session(&host_service, guest_key, host_frame(None));
                     let (peer, at, message) = receive_session(&guest_ui).await;
                     assert!(matches!(
@@ -279,7 +320,8 @@ mod tests {
                     );
                     let (peer, at, message) = receive_session(&host_ui).await;
                     host_room.receive(peer, at, message, unix_time_ms());
-                    assert!(!host_room.guests[&guest_key].active(unix_time_ms()));
+                    assert!(!host_room.has_guest(guest_key, unix_time_ms()));
+                    assert_eq!(host_room.turn.dj, host.public_key());
                 })
                 .await
                 .expect("magnet handshake and playback through the common relay");

@@ -187,6 +187,7 @@ enum Dialog {
     PlaylistEditor(PlaylistEditor, Point<Pixels>),
     Delete(u64),
     Notifications,
+    ListeningSession,
 }
 
 #[derive(Clone)]
@@ -424,8 +425,8 @@ struct Desk {
     panes: view::DeskPanes,
     loaded_ui_fonts: Vec<fonts::UiFont>,
     playback_clock: Entity<()>,
-    tick: Option<(Instant, Task<()>)>,
-    raf_requested: bool,
+    lyric_tick: Option<(Instant, Task<()>)>,
+    transport_tick: Option<(Instant, Task<()>)>,
     covers: art::Covers,
     scroll: ScrollHandle,
     main_wheel: Option<view::WheelMotion>,
@@ -731,7 +732,7 @@ impl Desk {
             let _ = self.player.send(Message::WarmSearch(Vec::new()));
         }
         self.hover_warm = None;
-        self.tick.take();
+        self.lyric_tick.take();
         if page == Page::Lyrics {
             self.theater.entered = Some(Instant::now());
             self.theater.last_frame = None;
@@ -741,6 +742,7 @@ impl Desk {
             self.theater.offset_input = None;
             self.theater.version_changed_at = None;
             self.theater.last_frame = None;
+            self.theater.painted_lyrics.borrow_mut().clear();
             self.theater.settings_open = false;
             self.theater.versions_open = false;
         }
@@ -1271,7 +1273,10 @@ impl Desk {
         self.sync_preload();
     }
     fn sync_preload_for(&mut self, current: Option<&Track>) {
-        let next = if self.social.is_following() {
+        let next = if self.social.is_following()
+            || self.social.playback_locked()
+            || self.social.waiting_for_song()
+        {
             None
         } else if self.repeat == Repeat::One {
             current.cloned()
@@ -1415,9 +1420,12 @@ impl Desk {
     }
 
     fn play_at_with(&mut self, t: Track, position: f64, ended: Option<bool>, selected: bool) {
-        self.leave_following(false);
+        if !self.take_playback_control() {
+            return;
+        }
         let t = self.playback_track(t);
         self.record_track_switch(&t, ended, selected);
+        self.start_dj_song(&t);
         let message = if position > 0. {
             Message::Resume(t.clone(), position)
         } else {
@@ -1470,6 +1478,9 @@ impl Desk {
     }
 
     fn play_from_at(&mut self, page: Page, i: usize, position: f64) {
+        if self.social.playback_locked() {
+            return;
+        }
         let Some(t) = self.track_at(page, i).cloned() else {
             return;
         };
@@ -1531,12 +1542,10 @@ impl Desk {
         );
     }
     fn next(&mut self, ended: bool) {
-        if self.social.is_following() {
-            if ended {
-                return;
-            }
-            self.leave_following(false);
-            self.sync_preload();
+        if (ended && (self.social.is_following() || self.social.waiting_for_song()))
+            || !self.take_playback_control()
+        {
+            return;
         }
         if ended && self.repeat == Repeat::One {
             if let Some(t) = self.state.track.clone() {
@@ -1584,8 +1593,8 @@ impl Desk {
         }
     }
     fn previous(&mut self) {
-        if self.leave_following(false) {
-            self.sync_preload();
+        if !self.take_playback_control() || self.social.waiting_for_song() {
+            return;
         }
         if self.elapsed() > 3. || self.played.is_empty() {
             let _ = self.player.send(Message::SeekTo(0.));
@@ -1603,8 +1612,14 @@ impl Desk {
         }
     }
     fn toggle(&mut self) {
-        if self.leave_following(false) {
-            self.sync_preload();
+        if !self.take_playback_control() {
+            return;
+        }
+        if self.social.waiting_for_song()
+            && let Some(track) = self.state.track.clone()
+        {
+            self.play(track);
+            return;
         }
         if self.state.track.is_some() {
             let _ = self.player.send(Message::Toggle);
@@ -1626,10 +1641,11 @@ impl Desk {
         .min(self.state.duration)
     }
     fn seek_to(&mut self, target: f64) {
-        if self.state.track.is_some() && self.state.duration > 0. {
-            if self.leave_following(false) {
-                self.sync_preload();
-            }
+        if self.state.track.is_some()
+            && self.state.duration > 0.
+            && self.take_playback_control()
+            && !self.social.waiting_for_song()
+        {
             let target = target.clamp(0., self.state.duration);
             if self.player.send(Message::SeekTo(target)).is_ok() {
                 self.state.position = target;
@@ -2443,7 +2459,8 @@ impl Desk {
             let stopped_drag = self.cancel_queue_drag()
                 | self.listener_view.overview_reorder.cancel()
                 | self.sidebar_reorder.cancel()
-                | self.sidebar_settings_reorder.cancel();
+                | self.sidebar_settings_reorder.cancel()
+                | self.session_panel_motion.suggestion_reorder.cancel();
             let closed_overlay =
                 self.dialog.is_some() || self.editing_search || self.drag.is_some() || stopped_drag;
             self.dialog = None;
@@ -3208,6 +3225,7 @@ fn run() -> Result<()> {
                                         }
                                         desk.state = state;
                                         desk.updated = Instant::now();
+                                        desk.update_dj_song();
                                         if paused {
                                             desk.remember_position();
                                         }
@@ -3444,8 +3462,8 @@ fn run() -> Result<()> {
                     panes,
                     loaded_ui_fonts: vec![ui_font],
                     playback_clock,
-                    tick: None,
-                    raf_requested: false,
+                    lyric_tick: None,
+                    transport_tick: None,
                     covers: Default::default(),
                     scroll: ScrollHandle::new(),
                     main_wheel: None,

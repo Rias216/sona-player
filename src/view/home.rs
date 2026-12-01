@@ -1536,7 +1536,6 @@ impl Desk {
 
         if animating {
             window.request_animation_frame();
-            self.raf_requested = true;
             let mut layer = div().relative().w_full().h(px(shelf_h)).overflow_hidden();
             for item in draw_tiles {
                 let card = self.render_home_tile(item.kind, item.art, window, cx);

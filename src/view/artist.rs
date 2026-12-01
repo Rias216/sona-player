@@ -5,6 +5,36 @@ use super::home::{
 use super::*;
 use crate::catalog::{ArtistRelease, RelatedArtist, TrackData};
 
+pub(super) fn artwork_banner(image: Option<art::CoverArt>) -> Div {
+    let colors = palette();
+    div()
+        .relative()
+        .rounded(px(14.))
+        .border_1()
+        .border_color(rgb(colors.border))
+        .overflow_hidden()
+        .bg(linear_gradient(
+            145.,
+            linear_color_stop(rgb(colors.home_glow), 0.),
+            linear_color_stop(rgb(colors.shell), 1.),
+        ))
+        .when_some(image, |el, image| {
+            el.child(
+                image
+                    .into_img()
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+            )
+        })
+        .child(div().absolute().inset_0().bg(linear_gradient(
+            180.,
+            linear_color_stop(rgba((colors.panel << 8) | 0x38), 0.),
+            linear_color_stop(rgba((colors.panel << 8) | 0xeb), 1.),
+        )))
+}
+
 impl Desk {
     fn artist_hero_action_bar(
         &self,
@@ -413,33 +443,9 @@ impl Desk {
             meta_parts.join(" · ")
         };
 
-        let hero = div()
-            .relative()
+        let hero = artwork_banner(banner_img)
             .mx_6()
             .h(px(if compact { 188. } else { 232. }))
-            .rounded(px(14.))
-            .border_1()
-            .border_color(rgb(palette().border))
-            .overflow_hidden()
-            .bg(linear_gradient(
-                145.,
-                linear_color_stop(rgb(palette().home_glow), 0.),
-                linear_color_stop(rgb(palette().shell), 1.),
-            ))
-            .when_some(banner_img, |el, image| {
-                el.child(
-                    image.into_img()
-                        .absolute()
-                        .inset_0()
-                        .size_full()
-                        .object_fit(ObjectFit::Cover),
-                )
-            })
-            .child(div().absolute().inset_0().bg(linear_gradient(
-                180.,
-                linear_color_stop(rgba((palette().panel << 8) | 0x38), 0.),
-                linear_color_stop(rgba((palette().panel << 8) | 0xeb), 1.),
-            )))
             .child(
                 div()
                     .relative()

@@ -191,7 +191,7 @@ impl GifPlayback {
         let rx = state
             .frames
             .get_or_insert_with(|| {
-                let (tx, rx) = async_channel::bounded(2);
+                let (tx, rx) = async_channel::bounded(1);
                 let bytes = bytes.clone();
                 let _ = thread::Builder::new()
                     .name("sona-banner".into())
@@ -257,29 +257,96 @@ impl GifPlayback {
 }
 
 fn decode_banner_frames(bytes: &[u8], tx: async_channel::Sender<GifFrame>) {
-    use image::{AnimationDecoder, ImageDecoder};
+    use gif::DisposalMethod;
+    use std::{io::Cursor, num::NonZeroU64};
+
+    let mut options = gif::DecodeOptions::new();
+    options.set_color_output(gif::ColorOutput::Indexed);
+    options.set_memory_limit(gif::MemoryLimit::Bytes(NonZeroU64::new(4 * 1024 * 1024).unwrap()));
+    let mut indices = Vec::new();
+    let mut canvas = Vec::new();
     loop {
-        let Ok(mut decoder) = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)) else {
+        let Ok(mut decoder) = options.clone().read_info(Cursor::new(bytes)) else {
             return;
         };
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(2048);
-        limits.max_image_height = Some(2048);
-        limits.max_alloc = Some(48 * 1024 * 1024);
-        if decoder.set_limits(limits).is_err() {
+        let (width, height) = (usize::from(decoder.width()), usize::from(decoder.height()));
+        if width == 0 || height == 0 || width > 2048 || height > 2048 {
             return;
         }
+        canvas.resize(width * height * 4, 0);
+        canvas.fill(0);
         let mut count = 0;
-        for frame in decoder.into_frames() {
+        loop {
             if tx.is_closed() {
                 return;
             }
-            let Ok(mut frame) = frame else { return };
-            let delay = Duration::from(frame.delay()).max(Duration::from_millis(1));
-            for pixel in frame.buffer_mut().chunks_exact_mut(4) {
-                pixel.swap(0, 2);
+            let frame = match decoder.next_frame_info() {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                Err(_) => return,
+            };
+            let left = usize::from(frame.left);
+            let top = usize::from(frame.top);
+            let frame_width = usize::from(frame.width);
+            let frame_height = usize::from(frame.height);
+            let delay = Duration::from_millis((u64::from(frame.delay) * 10).max(1));
+            let transparent = frame.transparent;
+            let disposal = frame.dispose;
+            if frame_width > 2048 || frame_height > 2048 {
+                return;
             }
-            let frame = Arc::new(RenderImage::new([frame]));
+            indices.resize(frame_width * frame_height, 0);
+            if decoder.read_into_buffer(&mut indices).is_err() {
+                return;
+            }
+            let Ok(colors) = decoder.palette() else { return };
+            let mut palette = [[0; 4]; 256];
+            for (dst, rgb) in palette.iter_mut().zip(colors.chunks_exact(3)) {
+                *dst = [rgb[2], rgb[1], rgb[0], 255];
+            }
+            if let Some(index) = transparent {
+                palette[usize::from(index)] = [0; 4];
+            }
+
+            let columns = frame_width.min(width.saturating_sub(left));
+            let rows = frame_height.min(height.saturating_sub(top));
+            let row_ranges = || {
+                (0..if columns == 0 { 0 } else { rows }).map(|row| {
+                    let start = ((top + row) * width + left) * 4;
+                    start..start + columns * 4
+                })
+            };
+            let paint = |pixels: &mut [u8]| {
+                for (row, dst) in row_ranges().enumerate() {
+                    let start = row * frame_width;
+                    let src = &indices[start..start + columns];
+                    for (dst, &index) in pixels[dst].chunks_exact_mut(4).zip(src) {
+                        let color = palette[usize::from(index)];
+                        if color[3] != 0 {
+                            dst.copy_from_slice(&color);
+                        }
+                    }
+                }
+            };
+            // The decoder keeps the composited BGRA canvas. A partial GIF
+            // frame only changes its own rectangle before disposal.
+            let pixels = if disposal == DisposalMethod::Previous {
+                let mut pixels = canvas.clone();
+                paint(&mut pixels);
+                pixels
+            } else {
+                paint(&mut canvas);
+                let pixels = canvas.clone();
+                if disposal == DisposalMethod::Background {
+                    for range in row_ranges() {
+                        canvas[range].fill(0);
+                    }
+                }
+                pixels
+            };
+            let pixels = image::RgbaImage::from_raw(width as u32, height as u32, pixels)
+                .expect("GIF canvas matches its dimensions");
+            let frame = Arc::new(RenderImage::new([image::Frame::new(pixels)]));
             if tx.send_blocking((frame, delay)).is_err() {
                 return;
             }
@@ -3171,18 +3238,24 @@ impl Desk {
         (tile, browse_id, avatar_url)
     }
 
-    fn profile_avatar(&mut self, icon_size: f32, icon_color: u32) -> AnyElement {
+    pub(super) fn profile_avatar_image(&mut self) -> Option<Arc<gpui::Image>> {
         let bytes = &self.library.data.listener.avatar;
         if bytes.is_empty() {
-            return draw_icon(Icon::Person, icon_size, rgb(icon_color).into()).into_any_element();
+            return None;
         }
-        let avatar = self.listener_view.avatar.get_or_insert_with(|| {
+        Some(self.listener_view.avatar.get_or_insert_with(|| {
             Arc::new(gpui::Image::from_bytes(
                 gpui::ImageFormat::Jpeg,
                 bytes.bytes().to_vec(),
             ))
-        });
-        img(avatar.clone())
+        }).clone())
+    }
+
+    pub(super) fn profile_avatar(&mut self, icon_size: f32, icon_color: u32) -> AnyElement {
+        let Some(avatar) = self.profile_avatar_image() else {
+            return draw_icon(Icon::Person, icon_size, rgb(icon_color).into()).into_any_element();
+        };
+        img(avatar)
             .size_full()
             .rounded_full()
             .object_fit(ObjectFit::Cover)

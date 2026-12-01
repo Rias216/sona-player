@@ -1,6 +1,6 @@
 ﻿[package]
 name = "sona"
-version = "0.8.0"
+version = "1.0.0"
 edition = "2024"
 
 [features]
@@ -15,6 +15,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 fastrand = "2"
 flate2 = "1"
 futures-util = "0.3"
+gif = "0.14"
 # Windows-only build: the Linux/macOS default features (wayland, x11,
 # font-kit) are not needed, and the manifest is owned by build.rs so we can
 # declare the supported OS, DPI mode, execution level and long-path support.

@@ -204,7 +204,6 @@ impl Desk {
                 self.sidebar_motion = None;
             } else {
                 window.request_animation_frame();
-                self.raf_requested = true;
             }
         }
     }

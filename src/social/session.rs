@@ -1,4 +1,4 @@
-use super::{Live, ROOM_TTL};
+use super::{Live, ROOM_TTL, SharedTrack};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use nostr::prelude::{Keys, PublicKey};
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,7 @@ use url::Url;
 
 const URN: &str = "urn:sona:listen:v1:";
 const MAX_GUESTS: usize = 24;
+pub(crate) const MAX_SUGGESTIONS: usize = 20;
 pub(super) const HEARTBEAT_MS: u64 = 6_000;
 pub(super) const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const RECONNECT_TIMEOUT: Duration = Duration::from_secs(90);
@@ -80,12 +81,18 @@ impl Magnet {
         )
     }
 
-    pub(super) fn host_message(self, name: String, playback: Option<Live>) -> Message {
+    pub(super) fn host_message(
+        self,
+        name: String,
+        playback: Option<Live>,
+        stage: Option<Stage>,
+    ) -> Message {
         Message::Host {
             id: self.id,
             ticket: self.ticket,
             name,
             playback,
+            stage,
         }
     }
 
@@ -95,6 +102,190 @@ impl Magnet {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Turn {
+    pub dj: PublicKey,
+    pub number: u64,
+}
+
+pub(crate) type SuggestionKey = [u8; 11];
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SubmittedSong {
+    added: u64,
+    track: SharedTrack,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Suggestions {
+    revision: u64,
+    songs: Vec<SubmittedSong>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RoomSuggestion {
+    pub by: PublicKey,
+    #[serde(flatten)]
+    song: SubmittedSong,
+}
+
+impl RoomSuggestion {
+    pub(crate) fn track(&self) -> &SharedTrack {
+        &self.song.track
+    }
+
+    pub(crate) fn key(&self) -> SuggestionKey {
+        suggestion_key(self.track()).expect("validated room suggestion")
+    }
+}
+
+fn suggestion_key(track: &SharedTrack) -> Option<SuggestionKey> {
+    track.video.as_deref()?.as_bytes().try_into().ok()
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SuggestionQueue {
+    pub items: Vec<RoomSuggestion>,
+    order_revision: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_remove: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SuggestionOrder {
+    revision: u64,
+    keys: Vec<SuggestionKey>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    removed: Vec<RemovedSuggestion>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RemovedSuggestion {
+    key: SuggestionKey,
+    by: PublicKey,
+    added: u64,
+}
+
+fn moved_order(
+    items: &[RoomSuggestion],
+    from: SuggestionKey,
+    to: SuggestionKey,
+) -> Option<Vec<SuggestionKey>> {
+    let mut keys: Vec<_> = items.iter().map(RoomSuggestion::key).collect();
+    let source = keys.iter().position(|key| *key == from)?;
+    let target = keys.iter().position(|key| *key == to)?;
+    keys.remove(source);
+    keys.insert(target, from);
+    Some(keys)
+}
+
+impl SuggestionQueue {
+    fn apply_order(&mut self, order: &SuggestionOrder) {
+        if self.order_revision >= order.revision {
+            return;
+        }
+        self.items.retain(|item| {
+            !order.removed.iter().any(|removed| {
+                removed.key == item.key()
+                    && removed.by == item.by
+                    && removed.added == item.song.added
+            })
+        });
+        // Keep the slots of new arrivals that the DJ had not seen during the drag.
+        let mut reordered = order
+            .keys
+            .iter()
+            .filter_map(|key| self.items.iter().find(|item| item.key() == *key).cloned())
+            .collect::<Vec<_>>()
+            .into_iter();
+        for item in &mut self.items {
+            if order.keys.contains(&item.key()) {
+                *item = reordered.next().expect("one item per song key");
+            }
+        }
+        self.order_revision = order.revision;
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Member {
+    pub key: PublicKey,
+    pub name: String,
+    pub can_dj: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<SharedTrack>,
+    #[serde(default, skip_serializing_if = "super::is_zero")]
+    suggestion_revision: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Stage {
+    pub turn: Turn,
+    pub members: Vec<Member>,
+    #[serde(default)]
+    pub accepts_suggestions: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion_queue: Option<SuggestionQueue>,
+}
+
+impl Stage {
+    fn valid(&self) -> bool {
+        self.members.len() <= MAX_GUESTS + 1
+            && self.members.iter().enumerate().all(|(index, member)| {
+                member.name.len() <= 128
+                    && valid_suggestion(member.suggestion.as_ref())
+                    && member.key.xonly().is_ok()
+                    && !self.members[..index]
+                        .iter()
+                        .any(|other| other.key == member.key)
+            })
+            && self.suggestion_queue.as_ref().is_none_or(|queue| {
+                queue.items.len() <= MAX_SUGGESTIONS
+                    && queue.items.iter().enumerate().all(|(index, item)| {
+                        valid_suggestion(Some(item.track()))
+                            && self.members.iter().any(|member| member.key == item.by)
+                            && !queue.items[..index]
+                                .iter()
+                                .any(|other| other.key() == item.key())
+                    })
+            })
+            && self
+                .members
+                .iter()
+                .any(|member| member.key == self.turn.dj && member.can_dj)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct DjUpdate {
+    pub turn: u64,
+    pub playback: Live,
+    pub pass_to: Option<PublicKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    suggestion_order: Option<SuggestionOrder>,
+}
+
+fn valid_suggestion(pick: Option<&SharedTrack>) -> bool {
+    pick.is_none_or(|t| {
+        t.valid()
+            && t.video.is_some()
+            && !t
+                .title
+                .chars()
+                .chain(t.artist.chars())
+                .any(char::is_control)
+            && t.title.len() + t.title.matches(['"', '\\']).count() <= 144
+            && t.artist.len() + t.artist.matches(['"', '\\']).count() <= 112
+    })
+}
+
+fn valid_playback(live: &Live) -> bool {
+    live.valid()
+        && live.last.is_none()
+        && live.room == super::RoomSignal::None
+        && live.profile_request == 0
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) enum Message {
     Guest {
@@ -102,27 +293,80 @@ pub(super) enum Message {
         ticket: Ticket,
         joined: bool,
         name: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        can_dj: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suggestion: Option<SharedTrack>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suggestions: Option<Suggestions>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dj: Option<DjUpdate>,
     },
     Host {
         id: u64,
         ticket: Ticket,
         name: String,
         playback: Option<Live>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage: Option<Stage>,
     },
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 impl Message {
     pub fn valid(&self) -> bool {
         match self {
-            Self::Guest { name, .. } => name.len() <= 128,
-            Self::Host { name, playback, .. } => {
+            Self::Guest {
+                name,
+                joined,
+                suggestion,
+                suggestions,
+                can_dj,
+                dj,
+                ..
+            } => {
                 name.len() <= 128
-                    && playback.as_ref().is_none_or(|live| {
-                        live.valid()
-                            && live.last.is_none()
-                            && live.room == super::RoomSignal::None
-                            && live.profile_request == 0
+                    && valid_suggestion(suggestion.as_ref())
+                    && suggestions.as_ref().is_none_or(|update| {
+                        *joined
+                            && update.songs.len() <= MAX_SUGGESTIONS
+                            && update.songs.iter().enumerate().all(|(index, song)| {
+                                valid_suggestion(Some(&song.track))
+                                    && song.added <= update.revision
+                                    && !update.songs[..index].iter().any(|other| {
+                                        suggestion_key(&other.track) == suggestion_key(&song.track)
+                                    })
+                            })
                     })
+                    && dj.as_ref().is_none_or(|dj| {
+                        *joined
+                            && *can_dj
+                            && valid_playback(&dj.playback)
+                            && dj.suggestion_order.as_ref().is_none_or(|order| {
+                                order.keys.len() <= MAX_SUGGESTIONS
+                                    && order.removed.len() <= MAX_SUGGESTIONS
+                                    && order
+                                        .keys
+                                        .iter()
+                                        .enumerate()
+                                        .all(|(index, key)| !order.keys[..index].contains(key))
+                            })
+                    })
+            }
+            Self::Host {
+                name,
+                playback,
+                stage,
+                ..
+            } => {
+                name.len() <= 128
+                    && playback.as_ref().is_none_or(valid_playback)
+                    && stage
+                        .as_ref()
+                        .is_none_or(|stage| playback.is_some() && stage.valid())
             }
         }
     }
@@ -135,17 +379,20 @@ impl Message {
                     name,
                     playback: Some(live),
                     ticket,
+                    stage,
                 },
                 Self::Host {
                     id: before,
                     name: previous,
                     playback: Some(old_live),
                     ticket: old_ticket,
+                    stage: previous_stage,
                 },
             ) => {
                 id != before
                     || name != previous
                     || ticket != old_ticket
+                    || stage != previous_stage
                     || live.changed(old_live, age, true)
             }
             (
@@ -154,28 +401,72 @@ impl Message {
                     ticket,
                     joined,
                     name,
+                    can_dj,
+                    suggestion,
+                    suggestions,
+                    dj,
                 },
                 Self::Guest {
                     id: before,
                     ticket: old_ticket,
                     joined: was_joined,
                     name: previous,
+                    can_dj: could_dj,
+                    suggestion: old_suggestion,
+                    suggestions: old_suggestions,
+                    dj: previous_dj,
                 },
-            ) => id != before || ticket != old_ticket || joined != was_joined || name != previous,
+            ) => {
+                id != before
+                    || ticket != old_ticket
+                    || joined != was_joined
+                    || name != previous
+                    || can_dj != could_dj
+                    || suggestion != old_suggestion
+                    || suggestions != old_suggestions
+                    || match (dj, previous_dj) {
+                        (Some(dj), Some(old)) => {
+                            dj.turn != old.turn
+                                || dj.pass_to != old.pass_to
+                                || dj.suggestion_order != old.suggestion_order
+                                || dj.playback.changed(&old.playback, age, true)
+                        }
+                        _ => dj.is_some() != previous_dj.is_some(),
+                    }
+            }
+            (
+                Self::Host {
+                    id,
+                    ticket,
+                    name,
+                    playback: None,
+                    ..
+                },
+                Self::Host {
+                    id: before,
+                    ticket: old_ticket,
+                    name: previous,
+                    playback: None,
+                    ..
+                },
+            ) => id != before || ticket != old_ticket || name != previous,
             _ => true,
         }
     }
 }
 
-pub(crate) struct Guest {
-    pub name: String,
+struct Guest {
+    suggestions: Suggestions,
+    name: String,
+    can_dj: bool,
+    ticket: Ticket,
     at: u64,
     seen: Instant,
     joined: bool,
 }
 
 impl Guest {
-    pub fn active(&self, now: u64) -> bool {
+    fn active(&self, now: u64) -> bool {
         self.joined
             && now.saturating_sub(self.at) < ROOM_TTL
             && self.seen.elapsed() < Duration::from_millis(ROOM_TTL)
@@ -183,8 +474,13 @@ impl Guest {
 }
 
 pub(crate) struct HostLink {
+    queue: SuggestionQueue,
     pub magnet: Magnet,
-    pub guests: BTreeMap<PublicKey, Guest>,
+    invited: BTreeMap<PublicKey, Ticket>,
+    guests: BTreeMap<PublicKey, Guest>,
+    pub shared: bool,
+    pub turn: Turn,
+    pub playback: Option<super::Presence>,
 }
 
 impl HostLink {
@@ -195,7 +491,215 @@ impl HostLink {
                 id,
                 ticket: Ticket::generate(),
             },
+            queue: SuggestionQueue {
+                can_remove: true,
+                ..Default::default()
+            },
+            invited: BTreeMap::new(),
             guests: BTreeMap::new(),
+            shared: false,
+            turn: Turn {
+                dj: host,
+                number: 0,
+            },
+            playback: None,
+        }
+    }
+
+    pub(crate) fn has_invites(&self) -> bool {
+        !self.invited.is_empty()
+    }
+
+    pub(super) fn invite(&mut self, peer: PublicKey) -> bool {
+        use std::collections::btree_map::Entry;
+        if let Entry::Vacant(entry) = self.invited.entry(peer) {
+            entry.insert(Ticket::generate());
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn is_invited(&self, peer: PublicKey) -> bool {
+        self.invited.contains_key(&peer)
+    }
+
+    pub(super) fn invite_ticket(&self, peer: PublicKey) -> Option<Ticket> {
+        self.invited.get(&peer).copied()
+    }
+
+    pub(super) fn revoke_invite(&mut self, peer: PublicKey) -> bool {
+        let Some(ticket) = self.invited.remove(&peer) else {
+            return false;
+        };
+        if self
+            .guests
+            .get(&peer)
+            .is_some_and(|guest| guest.ticket.matches(ticket))
+        {
+            self.guests.remove(&peer);
+            self.queue.items.retain(|item| item.by != peer);
+        }
+        true
+    }
+
+    pub(super) fn guest_magnets(&self, now: u64) -> impl Iterator<Item = (PublicKey, Magnet)> + '_ {
+        self.guests.iter().filter_map(move |(&peer, guest)| {
+            guest.active(now).then_some((
+                peer,
+                Magnet {
+                    ticket: guest.ticket,
+                    ..self.magnet
+                },
+            ))
+        })
+    }
+
+    fn guest_keys(&self, now: u64) -> impl Iterator<Item = PublicKey> + '_ {
+        self.guests
+            .iter()
+            .filter_map(move |(&peer, guest)| guest.active(now).then_some(peer))
+    }
+
+    pub(crate) fn has_guest(&self, peer: PublicKey, now: u64) -> bool {
+        self.guests
+            .get(&peer)
+            .is_some_and(|guest| guest.active(now))
+    }
+
+    pub(crate) fn stage(&self, name: String, now: u64) -> Stage {
+        let suggestion = |by| {
+            self.queue
+                .items
+                .iter()
+                .find(|item| item.by == by)
+                .map(|item| item.track().clone())
+        };
+        let host = Member {
+            suggestion: suggestion(self.magnet.host),
+            suggestion_revision: 0,
+            key: self.magnet.host,
+            name,
+            can_dj: true,
+        };
+        let members = std::iter::once(host)
+            .chain(self.guest_keys(now).map(|key| {
+                let guest = &self.guests[&key];
+                Member {
+                    key,
+                    name: guest.name.clone(),
+                    suggestion: suggestion(key),
+                    suggestion_revision: guest.suggestions.revision,
+                    can_dj: guest.can_dj,
+                }
+            }))
+            .collect();
+        let mut queue = self.queue.clone();
+        queue
+            .items
+            .retain(|item| item.by == self.magnet.host || self.has_guest(item.by, now));
+        Stage {
+            turn: self.turn,
+            accepts_suggestions: true,
+            suggestion_queue: Some(queue),
+            members,
+        }
+    }
+
+    fn prune_suggestions(&mut self, now: u64) {
+        self.queue.items.retain(|item| {
+            item.by == self.magnet.host
+                || self
+                    .guests
+                    .get(&item.by)
+                    .is_some_and(|guest| guest.active(now))
+        });
+    }
+
+    pub(super) fn clear_playing_suggestion(&mut self, playing: &Live) {
+        if playing.playing
+            && let Some(key) = playing.track.as_ref().and_then(suggestion_key)
+        {
+            self.queue.items.retain(|item| item.key() != key);
+        }
+    }
+
+    pub(super) fn edit_suggestion(
+        &mut self,
+        track: Option<SharedTrack>,
+        remove: Option<SuggestionKey>,
+        now: u64,
+    ) {
+        self.prune_suggestions(now);
+        let by = self.magnet.host;
+        if let Some(track) = track {
+            self.add_suggestion(by, SubmittedSong { added: now, track });
+        } else if let Some(key) = remove {
+            self.queue
+                .items
+                .retain(|item| item.by != by || item.key() != key);
+        }
+    }
+
+    fn add_suggestion(&mut self, by: PublicKey, song: SubmittedSong) {
+        if self.queue.items.len() < MAX_SUGGESTIONS
+            && let Some(key) = suggestion_key(&song.track)
+            && !self.queue.items.iter().any(|item| item.key() == key)
+        {
+            self.queue.items.push(RoomSuggestion { by, song });
+        }
+    }
+
+    pub(super) fn reorder_suggestions(
+        &mut self,
+        from: SuggestionKey,
+        to: SuggestionKey,
+        now: u64,
+    ) -> bool {
+        self.prune_suggestions(now);
+        let Some(keys) = moved_order(&self.queue.items, from, to) else {
+            return false;
+        };
+        self.queue.apply_order(&SuggestionOrder {
+            keys,
+            revision: self.queue.order_revision.saturating_add(1),
+            removed: Vec::new(),
+        });
+        true
+    }
+
+    pub(super) fn remove_suggestion(&mut self, key: SuggestionKey) -> bool {
+        let before = self.queue.items.len();
+        self.queue.items.retain(|item| item.key() != key);
+        self.queue.items.len() != before
+    }
+
+    pub(super) fn pass(&mut self, to: PublicKey, now: u64) -> bool {
+        if to == self.turn.dj
+            || (to != self.magnet.host
+                && !self
+                    .guests
+                    .get(&to)
+                    .is_some_and(|guest| guest.can_dj && guest.active(now)))
+        {
+            return false;
+        }
+        self.turn = Turn {
+            dj: to,
+            number: self.turn.number + 1,
+        };
+        self.playback = None;
+        self.queue.order_revision = 0;
+        true
+    }
+
+    pub(super) fn recover_dj(&mut self, now: u64) {
+        if self.turn.dj != self.magnet.host
+            && !self
+                .guests
+                .get(&self.turn.dj)
+                .is_some_and(|guest| guest.can_dj && guest.active(now))
+        {
+            self.pass(self.magnet.host, now);
         }
     }
 
@@ -205,12 +709,19 @@ impl HostLink {
             ticket,
             joined,
             name,
+            suggestion,
+            suggestions,
+            can_dj,
+            dj,
         } = message
         else {
             return;
         };
         if id != self.magnet.id
-            || !ticket.matches(self.magnet.ticket)
+            || !(ticket.matches(self.magnet.ticket)
+                || self
+                    .invite_ticket(peer)
+                    .is_some_and(|invited| ticket.matches(invited)))
             || peer == self.magnet.host
             || now.saturating_sub(at) >= ROOM_TTL
         {
@@ -225,33 +736,222 @@ impl HostLink {
         {
             return;
         }
+        let previous = self.guests.get(&peer).map(|guest| &guest.suggestions);
+        let suggestions = suggestions.unwrap_or_else(|| Suggestions {
+            revision: 0,
+            songs: suggestion
+                .into_iter()
+                .map(|track| SubmittedSong { track, added: 0 })
+                .collect(),
+        });
+        let additions = suggestions
+            .songs
+            .iter()
+            .filter(|song| {
+                previous.is_none_or(|old| {
+                    !old.songs.iter().any(|previous| {
+                        previous.added == song.added
+                            && suggestion_key(&previous.track) == suggestion_key(&song.track)
+                    })
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        self.queue.items.retain(|item| {
+            item.by != peer
+                || suggestions.songs.iter().any(|song| {
+                    song.added == item.song.added && suggestion_key(&song.track) == Some(item.key())
+                })
+        });
         self.guests.insert(
             peer,
             Guest {
-                name,
+                suggestions,
+                name: super::listener_name(&name),
+                can_dj,
+                ticket,
                 at,
                 seen: Instant::now(),
                 joined,
             },
         );
+        self.prune_suggestions(now);
+        if joined {
+            for song in additions {
+                self.add_suggestion(peer, song);
+            }
+        }
+        self.recover_dj(now);
+        if let Some(update) = dj
+            && self.turn.dj == peer
+            && self.turn.number == update.turn
+        {
+            if let Some(order) = &update.suggestion_order {
+                self.queue.apply_order(order);
+            }
+            if update.pass_to.is_some_and(|to| self.pass(to, now)) {
+                return;
+            }
+            self.playback = Some(super::Presence {
+                at,
+                live: update.playback,
+                received: Instant::now(),
+            });
+        }
     }
 }
 
 pub(crate) struct GuestLink {
+    pub suggestion: Option<SharedTrack>,
+    suggestions: Option<Suggestions>,
+    pending_order: Option<SuggestionOrder>,
     pub magnet: Magnet,
     pub name: String,
     pub playback: Option<super::Presence>,
     pub waiting_since: Instant,
+    pub stage: Option<Stage>,
+    pub(super) pass_to: Option<PublicKey>,
 }
 
 impl GuestLink {
     pub(super) fn new(magnet: Magnet) -> Self {
         Self {
             magnet,
+            suggestion: None,
+            suggestions: None,
+            pending_order: None,
             name: "Session host".into(),
             playback: None,
             waiting_since: Instant::now(),
+            stage: None,
+            pass_to: None,
         }
+    }
+
+    pub(super) fn edit_suggestion(
+        &mut self,
+        local: PublicKey,
+        track: Option<SharedTrack>,
+        remove: Option<SuggestionKey>,
+        now: u64,
+    ) {
+        let Some(stage) = &self.stage else { return };
+        let Some(queue) = &stage.suggestion_queue else {
+            self.suggestion = track;
+            return;
+        };
+        let ack = stage
+            .members
+            .iter()
+            .find(|member| member.key == local)
+            .map_or(0, |member| member.suggestion_revision);
+        let revision = self
+            .suggestions
+            .as_ref()
+            .map_or(now, |old| now.max(old.revision.saturating_add(1)));
+        let mut songs = self
+            .suggestions
+            .as_ref()
+            .filter(|update| update.revision != ack)
+            .map_or_else(
+                || {
+                    queue
+                        .items
+                        .iter()
+                        .filter(|item| item.by == local)
+                        .map(|item| item.song.clone())
+                        .collect()
+                },
+                |update| update.songs.clone(),
+            );
+        if let Some(track) = track {
+            let key = suggestion_key(&track);
+            if songs.len() >= MAX_SUGGESTIONS
+                || songs.iter().any(|song| suggestion_key(&song.track) == key)
+            {
+                return;
+            }
+            songs.push(SubmittedSong {
+                added: revision,
+                track,
+            });
+        } else if let Some(key) = remove {
+            songs.retain(|song| suggestion_key(&song.track) != Some(key));
+        }
+        self.suggestions = Some(Suggestions { revision, songs });
+    }
+
+    pub(crate) fn displayed_suggestions(&self) -> Option<SuggestionQueue> {
+        let mut queue = self.stage.as_ref()?.suggestion_queue.clone()?;
+        if let Some(order) = &self.pending_order {
+            queue.apply_order(order);
+        }
+        Some(queue)
+    }
+
+    pub(super) fn reorder_suggestions(&mut self, from: SuggestionKey, to: SuggestionKey) -> bool {
+        let Some(queue) = self.displayed_suggestions() else {
+            return false;
+        };
+        let Some(keys) = moved_order(&queue.items, from, to) else {
+            return false;
+        };
+        let Some(revision) = queue.order_revision.checked_add(1) else {
+            return false;
+        };
+        let removed = self
+            .pending_order
+            .take()
+            .map_or_else(Vec::new, |order| order.removed);
+        self.pending_order = Some(SuggestionOrder {
+            keys,
+            revision,
+            removed,
+        });
+        true
+    }
+
+    pub(super) fn remove_suggestion(&mut self, key: SuggestionKey) -> bool {
+        let Some(queue) = self.displayed_suggestions() else {
+            return false;
+        };
+        if !queue.can_remove {
+            return false;
+        }
+        let Some(revision) = queue.order_revision.checked_add(1) else {
+            return false;
+        };
+        let Some(item) = queue.items.iter().find(|item| item.key() == key) else {
+            return false;
+        };
+        if self
+            .pending_order
+            .as_ref()
+            .is_some_and(|order| order.removed.len() >= MAX_SUGGESTIONS)
+        {
+            return false;
+        }
+        let keys = queue
+            .items
+            .iter()
+            .map(RoomSuggestion::key)
+            .filter(|item| *item != key)
+            .collect();
+        let mut removed = self
+            .pending_order
+            .take()
+            .map_or_else(Vec::new, |order| order.removed);
+        removed.push(RemovedSuggestion {
+            key,
+            by: item.by,
+            added: item.song.added,
+        });
+        self.pending_order = Some(SuggestionOrder {
+            keys,
+            revision,
+            removed,
+        });
+        true
     }
 
     pub(super) fn frame(&mut self, peer: PublicKey, at: u64, message: Message, now: u64) -> Frame {
@@ -260,6 +960,7 @@ impl GuestLink {
             ticket,
             name,
             playback,
+            stage,
         } = message
         else {
             return Frame::Ignore;
@@ -269,13 +970,57 @@ impl GuestLink {
             || !ticket.matches(self.magnet.ticket)
             || now.saturating_sub(at) >= ROOM_TTL
             || self.playback.as_ref().is_some_and(|old| old.at >= at)
+            || (playback.is_some() && self.stage.is_some() && stage.is_none())
+            || stage.as_ref().is_some_and(|stage| {
+                !stage
+                    .members
+                    .iter()
+                    .any(|member| member.key == peer && member.can_dj)
+                    || self.stage.as_ref().is_some_and(|old| {
+                        stage.turn.number < old.turn.number
+                            || (stage.turn.number == old.turn.number && stage.turn != old.turn)
+                    })
+            })
         {
             return Frame::Ignore;
         }
         let Some(live) = playback else {
             return Frame::Closed;
         };
-        self.name = name;
+        self.name = super::listener_name(&name);
+        if self.stage.as_ref().map(|stage| stage.turn) != stage.as_ref().map(|stage| stage.turn)
+            || self.pass_to.is_some_and(|target| {
+                !stage.as_ref().is_some_and(|stage| {
+                    stage
+                        .members
+                        .iter()
+                        .any(|member| member.key == target && member.can_dj)
+                })
+            })
+        {
+            self.pass_to = None;
+        }
+        if self
+            .suggestion
+            .as_ref()
+            .and_then(|pick| pick.video.as_ref())
+            .is_some_and(|id| {
+                live.track.as_ref().and_then(|track| track.video.as_ref()) == Some(id)
+            })
+        {
+            self.suggestion = None;
+        }
+        if self.stage.as_ref().map(|stage| stage.turn) != stage.as_ref().map(|stage| stage.turn)
+            || self.pending_order.as_ref().is_some_and(|order| {
+                stage
+                    .as_ref()
+                    .and_then(|stage| stage.suggestion_queue.as_ref())
+                    .is_some_and(|queue| queue.order_revision >= order.revision)
+            })
+        {
+            self.pending_order = None;
+        }
+        self.stage = stage;
         self.playback = Some(super::Presence {
             at,
             live,
@@ -290,7 +1035,32 @@ impl GuestLink {
             ticket: self.magnet.ticket,
             joined,
             name,
+            can_dj: true,
+            suggestion: if joined {
+                self.suggestion.clone()
+            } else {
+                None
+            },
+            suggestions: if joined {
+                self.suggestions.clone()
+            } else {
+                None
+            },
+            dj: None,
         }
+    }
+
+    pub(super) fn dj_message(&self, name: String, turn: Turn, playback: Live) -> Message {
+        let mut message = self.guest_message(true, name);
+        if let Message::Guest { dj, .. } = &mut message {
+            *dj = Some(DjUpdate {
+                turn: turn.number,
+                playback,
+                pass_to: self.pass_to,
+                suggestion_order: self.pending_order.clone(),
+            });
+        }
+        message
     }
 
     pub(super) fn phase(&self, now: Instant) -> Phase {
@@ -332,6 +1102,155 @@ impl Phase {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ten_listeners_share_twenty_suggestions_and_only_the_dj_reorders() {
+        let host = Keys::generate().public_key();
+        let mut room = HostLink::new(host, 7);
+        let now = 100_000;
+        let name = "L".repeat(128);
+        let song = |index| SharedTrack {
+            video: Some(format!("song{index:07}")),
+            title: "T".repeat(144),
+            artist: "A".repeat(112),
+            duration: 300,
+        };
+        let mut guests: Vec<_> = (0..9)
+            .map(|_| (Keys::generate().public_key(), GuestLink::new(room.magnet)))
+            .collect();
+        for (peer, guest) in &guests {
+            room.receive(*peer, now, guest.guest_message(true, name.clone()), now);
+        }
+        let frame = |room: &HostLink, at, playback| {
+            room.magnet.host_message(
+                name.clone(),
+                Some(playback),
+                Some(room.stage(name.clone(), at)),
+            )
+        };
+        let initial_frame = frame(&room, now, Live::default());
+        for (index, (peer, guest)) in guests.iter_mut().enumerate() {
+            assert!(matches!(
+                guest.frame(host, now, initial_frame.clone(), now),
+                Frame::Playback
+            ));
+            guest.edit_suggestion(*peer, Some(song(index * 2)), None, now + 1);
+            guest.edit_suggestion(*peer, Some(song(index * 2 + 1)), None, now + 1);
+            let request = guest.guest_message(true, name.clone());
+            assert!(request.valid());
+            room.receive(*peer, now + 1, request, now + 1);
+        }
+        for index in 18..=20 {
+            room.edit_suggestion(Some(song(index)), None, now + 1);
+        }
+        let full = frame(&room, now + 2, Live::default());
+        assert!(full.valid());
+        let packet = super::super::Packet {
+            at: now + 2,
+            body: super::super::Body::Session(full.clone()),
+        };
+        let bytes = serde_json::to_vec(&packet).unwrap();
+        assert!(bytes.len() <= super::super::relay::MAX_PAYLOAD);
+        let full = serde_json::from_slice::<super::super::Packet>(&bytes).unwrap();
+        let super::super::Body::Session(full) = full.body else {
+            unreachable!()
+        };
+        for (_, guest) in &mut guests {
+            assert!(matches!(
+                guest.frame(host, now + 2, full.clone(), now + 2),
+                Frame::Playback
+            ));
+            let queue = guest.displayed_suggestions().unwrap();
+            assert_eq!(queue.items.len(), 20);
+            assert_eq!(guest.stage.as_ref().unwrap().members.len(), 10);
+        }
+
+        let (peer, guest) = &mut guests[0];
+        let first = suggestion_key(&song(0)).unwrap();
+        let last = suggestion_key(&song(19)).unwrap();
+        let foreign = suggestion_key(&song(2)).unwrap();
+        assert!(guest.reorder_suggestions(first, last));
+        assert!(guest.remove_suggestion(foreign));
+        room.receive(
+            *peer,
+            now + 3,
+            guest.dj_message(name.clone(), room.turn, Live::default()),
+            now + 3,
+        );
+        assert_eq!(room.queue.items[0].key(), first);
+        assert_eq!(room.queue.items.len(), 20);
+        assert!(room.pass(*peer, now + 4));
+        let pass_frame = frame(&room, now + 4, Live::default());
+        assert!(matches!(
+            guest.frame(host, now + 4, pass_frame, now + 4),
+            Frame::Playback
+        ));
+        assert!(guest.reorder_suggestions(first, last));
+        room.receive(
+            *peer,
+            now + 5,
+            guest.dj_message(name.clone(), room.turn, Live::default()),
+            now + 5,
+        );
+        assert_eq!(room.queue.items.last().unwrap().key(), first);
+
+        room.clear_playing_suggestion(&Live {
+            track: Some(song(0)),
+            playing: true,
+            ..Default::default()
+        });
+        room.receive(
+            *peer,
+            now + 6,
+            guest.guest_message(true, name.clone()),
+            now + 6,
+        );
+        assert_eq!(room.queue.items.len(), 19);
+        assert!(!room.queue.items.iter().any(|entry| entry.key() == first));
+        let played = frame(
+            &room,
+            now + 7,
+            Live {
+                track: Some(song(0)),
+                playing: true,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            guest.frame(host, now + 7, played, now + 7),
+            Frame::Playback
+        ));
+        guest.edit_suggestion(*peer, Some(song(20)), None, now + 8);
+        room.receive(
+            *peer,
+            now + 8,
+            guest.guest_message(true, name.clone()),
+            now + 8,
+        );
+        assert_eq!(room.queue.items.len(), 20);
+        assert_eq!(
+            room.queue.items.last().unwrap().key(),
+            suggestion_key(&song(20)).unwrap()
+        );
+        let refreshed = frame(&room, now + 9, Live::default());
+        assert!(matches!(
+            guest.frame(host, now + 9, refreshed, now + 9),
+            Frame::Playback
+        ));
+        assert!(guest.remove_suggestion(foreign));
+        let moderated = guest.dj_message(name.clone(), room.turn, Live::default());
+        assert!(moderated.valid());
+        room.receive(*peer, now + 10, moderated, now + 10);
+        let (author, original) = &guests[1];
+        room.receive(
+            *author,
+            now + 11,
+            original.guest_message(true, name),
+            now + 11,
+        );
+        assert_eq!(room.queue.items.len(), 19);
+        assert!(!room.queue.items.iter().any(|entry| entry.key() == foreign));
+    }
 
     #[test]
     fn magnet_link_round_trip_and_strict_parsing() {
@@ -392,6 +1311,21 @@ mod tests {
         room.receive(guest, now + 3, request(room.magnet, true), now + 3);
         assert!(room.guests[&guest].active(now + 3));
         assert!(!room.guests[&guest].active(now + 3 + ROOM_TTL));
+
+        let friend = Keys::generate().public_key();
+        assert!(room.invite(friend));
+        let direct = Magnet {
+            ticket: room.invite_ticket(friend).unwrap(),
+            ..room.magnet
+        };
+        assert!(direct != room.magnet);
+        room.receive(guest, now + 4, request(direct, true), now + 4);
+        assert_eq!(room.guests[&guest].at, now + 3);
+        room.receive(friend, now + 4, request(direct, true), now + 4);
+        assert!(room.has_guest(friend, now + 4));
+        assert!(room.revoke_invite(friend));
+        room.receive(friend, now + 5, request(direct, true), now + 5);
+        assert!(!room.has_guest(friend, now + 5));
     }
 
     #[test]
@@ -401,14 +1335,14 @@ mod tests {
         let now = 100_000;
         let magnet = guest.magnet;
         let snap =
-            |id, playback| Magnet { id, ..magnet }.host_message("Test host".into(), playback);
+            |id, playback| Magnet { id, ..magnet }.host_message("Test host".into(), playback, None);
         assert!(matches!(
             guest.frame(
                 host,
                 now,
                 HostLink::new(host, 7)
                     .magnet
-                    .host_message("Test host".into(), None),
+                    .host_message("Test host".into(), None, None),
                 now
             ),
             Frame::Ignore
@@ -463,5 +1397,108 @@ mod tests {
             guest.frame(host, now + 2, snap(7, None), now + 2),
             Frame::Closed
         ));
+    }
+
+    #[test]
+    fn only_the_current_dj_can_publish_or_pass_and_departure_returns_the_baton() {
+        let host = Keys::generate().public_key();
+        let alice = Keys::generate().public_key();
+        let bob = Keys::generate().public_key();
+        let mut room = HostLink::new(host, 7);
+        let mut alice_link = GuestLink::new(room.magnet);
+        let mut bob_link = GuestLink::new(room.magnet);
+        let pick = super::super::SharedTrack {
+            video: Some("5NV6Rdv1a3I".into()),
+            title: "Bob's pick".into(),
+            ..Default::default()
+        };
+        bob_link.suggestion = Some(pick.clone());
+        let now = 100_000;
+        room.receive(
+            alice,
+            now,
+            alice_link.guest_message(true, "Alice".into()),
+            now,
+        );
+        room.receive(bob, now, bob_link.guest_message(true, "Bob".into()), now);
+        assert!(room.pass(alice, now));
+        let alice_turn = room.turn;
+        let stage = room.stage("Host".into(), now);
+        assert_eq!(stage.members.len(), 3);
+        let snap = room
+            .magnet
+            .host_message("Host".into(), Some(Live::default()), Some(stage));
+        assert!(matches!(
+            alice_link.frame(host, now, snap.clone(), now),
+            Frame::Playback
+        ));
+        assert!(matches!(
+            bob_link.frame(host, now, snap, now),
+            Frame::Playback
+        ));
+
+        bob_link.pass_to = Some(host);
+        assert_eq!(
+            alice_link
+                .stage
+                .as_ref()
+                .unwrap()
+                .members
+                .iter()
+                .find(|member| member.key == bob)
+                .unwrap()
+                .suggestion,
+            Some(pick)
+        );
+        bob_link.suggestion = None;
+        room.receive(
+            bob,
+            now + 1,
+            bob_link.dj_message("Bob".into(), alice_turn, Live::default()),
+            now + 1,
+        );
+        assert!(room.turn.dj == alice && room.playback.is_none());
+        assert!(
+            room.stage("Host".into(), now + 1)
+                .members
+                .iter()
+                .find(|member| member.key == bob)
+                .unwrap()
+                .suggestion
+                .is_none()
+        );
+
+        alice_link.pass_to = Some(bob);
+        room.receive(
+            alice,
+            now + 2,
+            alice_link.dj_message("Alice".into(), alice_turn, Live::default()),
+            now + 2,
+        );
+        let bob_turn = room.turn;
+        assert!(bob_turn.dj == bob && bob_turn.number > alice_turn.number);
+        room.receive(
+            bob,
+            now + 3,
+            bob_link.dj_message("Bob".into(), alice_turn, Live::default()),
+            now + 3,
+        );
+        assert!(room.turn == bob_turn && room.playback.is_none());
+
+        bob_link.pass_to = None;
+        room.receive(
+            bob,
+            now + 4,
+            bob_link.dj_message("Bob".into(), bob_turn, Live::default()),
+            now + 4,
+        );
+        assert!(room.playback.is_some());
+        room.receive(
+            bob,
+            now + 5,
+            bob_link.guest_message(false, "Bob".into()),
+            now + 5,
+        );
+        assert!(room.turn.dj == host && room.playback.is_none());
     }
 }

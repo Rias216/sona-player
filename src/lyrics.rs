@@ -483,6 +483,7 @@ pub struct TheaterState {
     pub version: String,
     pub entered: Option<Instant>,
     pub last_frame: Option<Instant>,
+    pub phase_track: String,
     pub phase: f32,
     pub scroll: gpui::ScrollHandle,
     pub active: Option<usize>,
