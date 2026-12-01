@@ -30,6 +30,8 @@ use windows::{
 pub enum Message {
     Play(Track),
     Resume(Track, f64),
+    Follow(Track, f64, bool),
+    SetPlaying(bool),
     Download(Track),
     WarmTrack(Track),
     WarmSearch(Vec<String>),
@@ -107,6 +109,7 @@ pub enum Event {
         Result<Vec<Arc<crate::lyrics::Version>>>,
     ),
     Discord(crate::discord::Status),
+    Social(u64, crate::social::NetworkEvent),
     Tempo(String, f32),
     MixRadio(String, Result<Vec<Track>>),
     Audience(String, Result<crate::mixes::audience::Matches>),
@@ -567,6 +570,19 @@ impl Player {
         self.release_active(true);
         self.want_playing = false;
         self.status(status, None);
+    }
+
+    fn idle_track(&mut self, track: Track, position: f64) {
+        self.listening = ListeningProgress::default();
+        self.retried_uncached = false;
+        self.resume_prepared = None;
+        self.state = State {
+            duration: f64::from(track.duration).max(position),
+            track: Some(track),
+            position,
+            ..Default::default()
+        };
+        self.idle("Paused");
     }
 
     fn open_media_fallback(
@@ -1311,7 +1327,10 @@ impl Player {
                     ));
                 }
             }
-            Message::Resume(track, position) => {
+            Message::Follow(track, position, false) => {
+                self.idle_track(track, position);
+            }
+            Message::Resume(track, position) | Message::Follow(track, position, true) => {
                 self.listening = ListeningProgress::default();
                 self.retried_uncached = false;
                 self.resume_prepared = None;
@@ -1502,7 +1521,10 @@ impl Player {
                     Ok(None) | Err(_) => {}
                 }
             }
-            Message::Toggle if self.state.track.is_some() => {
+            Message::Toggle | Message::SetPlaying(_)
+                if self.state.track.is_some()
+                    && !matches!(msg, Message::SetPlaying(playing) if playing == self.want_playing) =>
+            {
                 if self.opened {
                     match &self.backend {
                         Backend::Engine => {
@@ -1535,7 +1557,7 @@ impl Player {
                 } else if self.want_playing {
                     self.idle("Paused");
                 } else {
-                    if self.state.status == "Ended" {
+                    if self.state.status == "Ended" && matches!(msg, Message::Toggle) {
                         self.state.position = 0.;
                     }
                     if let Some((rid, rpos, prep)) = &self.resume_prepared
@@ -1687,7 +1709,9 @@ impl Player {
                 msg,
                 Message::Play(_)
                     | Message::Resume(..)
+                    | Message::Follow(..)
                     | Message::Toggle
+                    | Message::SetPlaying(_)
                     | Message::Seek(_)
                     | Message::SeekTo(_)
                     | Message::Engine(..)
@@ -1704,6 +1728,7 @@ impl Player {
                 msg,
                 Message::Play(_)
                     | Message::Resume(..)
+                    | Message::Follow(..)
                     | Message::Seek(_)
                     | Message::SeekTo(_)
                     | Message::Engine(_, EngineEvent::BlendReady)
@@ -2067,6 +2092,15 @@ mod tests {
         tx.send(Message::Toggle).unwrap();
         let st = wait_until(&|s| s.playing);
         assert!(st.playing);
+
+        tx.send(Message::Follow(st.track.unwrap(), 6., false)).unwrap();
+        let st = wait_until(&|s| s.status == "Paused" && s.position == 6.);
+        assert!(!st.playing);
+        tx.send(Message::SetPlaying(true)).unwrap();
+        let st = wait_until(&|s| s.playing);
+        assert!(st.position >= 5.5);
+        tx.send(Message::SetPlaying(false)).unwrap();
+        assert!(!wait_until(&|s| s.status == "Paused").playing);
 
         let _ = tx.send(Message::Quit);
         let _ = worker.join();

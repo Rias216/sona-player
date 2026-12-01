@@ -27,6 +27,7 @@ mod mp4;
 mod net;
 mod player;
 mod playlist_import;
+mod social;
 mod stream;
 mod view;
 
@@ -78,6 +79,7 @@ enum Page {
     Queue,
     Recent,
     Profile,
+    Friend(nostr::prelude::PublicKey),
     Mixes,
     Mix(usize),
     Station(usize),
@@ -448,6 +450,7 @@ struct Desk {
     discord: Option<discord::Service>,
     discord_status: discord::Status,
     discord_lyric_tick: Option<Task<()>>,
+    social: social::Social,
     theater: lyrics::TheaterState,
     settings_section: SettingsSection,
     last_preload: Option<String>,
@@ -1265,7 +1268,9 @@ impl Desk {
         self.sync_preload();
     }
     fn sync_preload_for(&mut self, current: Option<&Track>) {
-        let next = if self.repeat == Repeat::One {
+        let next = if self.social.is_following() {
+            None
+        } else if self.repeat == Repeat::One {
             current.cloned()
         } else {
             self.queue
@@ -1393,7 +1398,22 @@ impl Desk {
         self.play_at_with(t, position, Some(false), true);
     }
 
+    fn playback_track(&self, track: Track) -> Track {
+        let known = self
+            .offline_tracks
+            .iter()
+            .find(|known| known.id == track.id)
+            .or_else(|| self.library.data.listener.tracks.get(&track.id))
+            .or_else(|| self.library.data.recent.iter().find(|known| known.id == track.id));
+        match known {
+            Some(known) => track.with_known_metadata(known),
+            None => track,
+        }
+    }
+
     fn play_at_with(&mut self, t: Track, position: f64, ended: Option<bool>, selected: bool) {
+        self.leave_following(false);
+        let t = self.playback_track(t);
         self.record_track_switch(&t, ended, selected);
         let message = if position > 0. {
             Message::Resume(t.clone(), position)
@@ -1508,6 +1528,13 @@ impl Desk {
         );
     }
     fn next(&mut self, ended: bool) {
+        if self.social.is_following() {
+            if ended {
+                return;
+            }
+            self.leave_following(false);
+            self.sync_preload();
+        }
         if ended && self.repeat == Repeat::One {
             if let Some(t) = self.state.track.clone() {
                 self.play_at_with(t, 0., None, false);
@@ -1554,6 +1581,9 @@ impl Desk {
         }
     }
     fn previous(&mut self) {
+        if self.leave_following(false) {
+            self.sync_preload();
+        }
         if self.elapsed() > 3. || self.played.is_empty() {
             let _ = self.player.send(Message::SeekTo(0.));
         } else if let Some(t) = self.played.pop() {
@@ -1570,6 +1600,9 @@ impl Desk {
         }
     }
     fn toggle(&mut self) {
+        if self.leave_following(false) {
+            self.sync_preload();
+        }
         if self.state.track.is_some() {
             let _ = self.player.send(Message::Toggle);
         } else if self.size_of(Page::Queue) > 0 {
@@ -1591,10 +1624,14 @@ impl Desk {
     }
     fn seek_to(&mut self, target: f64) {
         if self.state.track.is_some() && self.state.duration > 0. {
+            if self.leave_following(false) {
+                self.sync_preload();
+            }
             let target = target.clamp(0., self.state.duration);
             if self.player.send(Message::SeekTo(target)).is_ok() {
                 self.state.position = target;
                 self.updated = Instant::now();
+                self.publish_social();
             }
         }
     }
@@ -2351,6 +2388,13 @@ impl Desk {
             cx.notify();
             return;
         }
+        if self.page == Page::Profile && self.listener_view.friends_selected()
+            && !self.editing_search && self.dialog.is_none()
+            && k.key == "v" && k.modifiers.control && !k.modifiers.shift && !k.modifiers.alt
+        {
+            self.paste_social(cx);
+            return;
+        }
         if self.page == Page::Settings
             && self.settings_section == SettingsSection::Appearance
             && !self.editing_search
@@ -2586,6 +2630,16 @@ impl Desk {
                     self.lyrics.seed_profile(track);
                 }
             }
+            #[cfg(feature = "profiling")]
+            "friends" => self.benchmark_friends(arg, cx),
+            #[cfg(feature = "profiling")]
+            "resize" => {
+                if let Some((w, h)) = arg.split_once('x')
+                    && let (Ok(w), Ok(h)) = (w.parse::<u16>(), h.parse::<u16>())
+                {
+                    window.resize(size(px(w as f32), px(h as f32)));
+                }
+            }
             "download-first" => {
                 if let Some(track) = self.found.first().cloned() {
                     self.download(track, cx);
@@ -2664,6 +2718,7 @@ impl Desk {
                 "queue" => self.navigate(Page::Queue),
                 "recent" => self.navigate(Page::Recent),
                 "profile" => self.navigate(Page::Profile),
+                "friends" => self.open_friends_tab(),
                 "mixes" => self.navigate(Page::Mixes),
                 "downloads" => self.navigate(Page::Downloads),
                 "playlist" => {
@@ -2885,7 +2940,7 @@ fn main() {
     if has("--help") || has("-h") {
         compat::emit_console(
             "Sona music player\n\n\
-             Usage: sona.exe [options]\n\n\
+             Usage: sona.exe [options] [Listen Together magnet link]\n\n\
              Options:\n\
                --compat-check   Run environment diagnostics and write compat-report.json\n\
                --version, -V    Print the version and exit\n\
@@ -2904,6 +2959,9 @@ fn main() {
 
 fn run() -> Result<()> {
     let benchmark = std::env::args().any(|s| s == "--benchmark");
+    let launch_room = (!benchmark).then(|| {
+        std::env::args_os().skip(1).find_map(|arg| social::Magnet::parse(arg.to_str()?))
+    }).flatten();
     #[cfg(feature = "profiling")]
     if benchmark && std::env::var_os("SONA_BENCH_OFFLINE").is_some() {
         profile::set_offline();
@@ -3151,6 +3209,7 @@ fn run() -> Result<()> {
                                             desk.remember_position();
                                         }
                                         desk.sync_discord(cx);
+                                        desk.publish_social();
                                     }
                                     Event::Ended => desk.next(true),
                                     Event::Listen(track) => desk.record_listen(track),
@@ -3186,6 +3245,9 @@ fn run() -> Result<()> {
                                         desk.sync_discord(cx);
                                     }
                                     Event::Discord(status) => desk.discord_status = status,
+                                    Event::Social(generation, event) => {
+                                        desk.receive_social(generation, event);
+                                    }
                                     Event::Tempo(id, bpm) if id != "fixture" => {
                                         if !desk.library.data.taste.tempos.contains_key(&id) {
                                             let saved_id = id.clone();
@@ -3270,7 +3332,8 @@ fn run() -> Result<()> {
                                         desk.download_finished(track, result, cx)
                                     }
                                     Event::PlaybackFailed(message) => {
-                                        desk.add_notification(message)
+                                        desk.add_notification(message);
+                                        desk.social_playback_failed();
                                     }
                                     Event::Bench(line) => {
                                         desk.bench(&line, window, cx);
@@ -3405,6 +3468,7 @@ fn run() -> Result<()> {
                     discord: None,
                     discord_status: Default::default(),
                     discord_lyric_tick: None,
+                    social: Default::default(),
                     theater: Default::default(),
                     settings_section: SettingsSection::Audio,
                     last_preload: None,
@@ -3415,6 +3479,12 @@ fn run() -> Result<()> {
                 };
                 desk.warm_recent_albums();
                 desk.warm_mix_seeds();
+                if !benchmark {
+                    desk.start_social(cx);
+                    if let Some(magnet) = launch_room {
+                        desk.preview_magnet(magnet);
+                    }
+                }
                 desk
             });
             let weak = desk.downgrade();

@@ -54,6 +54,41 @@ tracks. If entries will be skipped, review the count before saving. Select
 **Open playlist** to view the saved playlist. Spotify imports match up to 100
 entries from Spotify’s public preview against YouTube Music.
 
+## Friends and Listen Together
+
+Turn on **Friends and Listen Together** in **Settings → Integrations**, then
+open **Profile → Friends**. Each person enables the feature on their own
+device. One person copies their friend code and sends it to the other, who
+pastes it in Sona. The first person accepts the request.
+
+Friends can see each other’s current or last played track, recent listens,
+listening activity, top tracks, artists and genres, profile images, and
+collection summaries. Sona caches the last synced profile so it can still
+be viewed while a friend is offline. Turning Friends off stops syncing.
+
+Select a friend’s preview to open their profile. Choose **Invite to listen
+together** on their card or profile to send a popup with **Join** and **Decline** actions.
+The host’s track changes, play/pause and seeks sync to friends who join. Each player
+uses its own audio source, so both players need access to the song. A guest
+can leave from the Friends tab or take over by changing tracks, seeking,
+or using play/pause.
+
+To share a room outside your friends list, choose **Create magnet link** in
+**Profile → Friends** and share the copied link. Anyone with the link can
+join while the room is open. They choose **Paste magnet link**, then
+**Join session**. Sona also accepts the link as a launch argument. The link
+expires when the host ends the room. Joining by link shares the session
+display name and playback state without adding friends or sharing profiles.
+
+The feature is off by default. Sona stores the Friends identity locally
+under the current Windows user and uses multiple public Nostr relays for
+end-to-end encrypted updates. You need Internet access and a reachable
+relay. Setup requires no account, hosting or port forwarding. Relays
+can see connection and recipient metadata. Audio files and the full local
+library stay on your device.
+
+## Data location
+
 Set `SONA_DATA_DIR` to use a different directory. On first run, an existing
 `%LOCALAPPDATA%\MusicDesk\library.json` is migrated automatically. Remove a
 portable copy by deleting its application folder, or remove an installed copy

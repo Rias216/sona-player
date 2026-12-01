@@ -191,6 +191,38 @@ impl TrackData {
 }
 
 impl Track {
+    pub(crate) fn with_known_metadata(mut self, previous: &Self) -> Self {
+        if self.id != previous.id || &self == previous {
+            return self;
+        }
+        let track = &mut *self;
+        let fill = |current: &mut String, known: &String| {
+            if current.is_empty() {
+                current.clone_from(known);
+            }
+        };
+        if track.title == track.id && !previous.title.is_empty() {
+            track.title.clone_from(&previous.title);
+        }
+        fill(&mut track.title, &previous.title);
+        fill(&mut track.artist, &previous.artist);
+        if track.artist == previous.artist {
+            fill(&mut track.artist_id, &previous.artist_id);
+            if track.artist_credits.is_empty() {
+                track.artist_credits.clone_from(&previous.artist_credits);
+            }
+        }
+        fill(&mut track.album, &previous.album);
+        if track.album == previous.album {
+            fill(&mut track.album_id, &previous.album_id);
+        }
+        fill(&mut track.thumbnail, &previous.thumbnail);
+        if track.duration == 0 {
+            track.duration = previous.duration;
+        }
+        self
+    }
+
     /// Shares identical track records for this load and releases the temporary index afterward.
     pub(crate) fn with_shared_metadata<T>(load: impl FnOnce() -> T) -> T {
         struct Restore(Option<HashSet<Arc<TrackData>>>);
@@ -1200,6 +1232,32 @@ mod tests {
         );
         assert!(Track::from_link("https://example.com/watch?v=5NV6Rdv1a3I").is_none());
         assert!(Track::from_link("https://music.youtube.com/watch?v=short").is_none());
+    }
+
+    #[test]
+    fn playing_a_bare_link_preserves_known_title_and_artist_credits() {
+        let link = Track::from_link("https://youtu.be/dX3k_QDnzHE").unwrap();
+        let prior = Track::from(TrackData {
+            id: link.id.clone(),
+            title: "Known song".into(),
+            artist: "Known artist".into(),
+            artist_id: "UC-example".into(),
+            artist_credits: vec![ArtistCredit {
+                name: "Known artist".into(),
+                browse_id: "UC-example".into(),
+            }],
+            duration: 120,
+            ..Default::default()
+        });
+        assert_eq!(link.clone().with_known_metadata(&prior), prior);
+        let mut updated = link;
+        updated.title = "An updated title".into();
+        updated.artist = "Different credits".into();
+        let merged = updated.with_known_metadata(&prior);
+        assert_eq!(merged.title, "An updated title");
+        assert_eq!(merged.artist, "Different credits");
+        assert!(merged.artist_credits.is_empty());
+        assert!(merged.artist_id.is_empty());
     }
 
     #[test]

@@ -242,6 +242,8 @@ pub struct Library {
     pub custom_theme: CustomTheme,
     pub lyrics: crate::lyrics::Preferences,
     pub discord: crate::discord::Preferences,
+    #[serde(skip_serializing_if = "crate::social::Preferences::is_empty")]
+    pub social: Arc<crate::social::Preferences>,
     pub taste: crate::mixes::Taste,
     pub daily: Shared<DailySnapshot>,
     pub playback: PlaybackPreferences,

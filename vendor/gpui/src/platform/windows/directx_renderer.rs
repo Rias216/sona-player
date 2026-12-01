@@ -308,7 +308,9 @@ impl DirectXRenderer {
     }
 
     pub(crate) fn draw(&mut self, scene: &Scene, damage: SceneDamage) -> Result<()> {
-        let damage = if self.needs_full_redraw { SceneDamage::Full } else { damage };
+        let capture_request = std::env::var_os("SONA_BENCH_CAPTURE_FRAME")
+            .map(std::path::PathBuf::from).filter(|path| path.is_file());
+        let damage = if self.needs_full_redraw || capture_request.is_some() { SceneDamage::Full } else { damage };
         if matches!(damage, SceneDamage::None) {
             return Ok(());
         }
@@ -375,6 +377,38 @@ impl DirectXRenderer {
             unsafe { self.devices.device_context.RSSetState(&self.resources.rasterizer) };
         }
         result?;
+        if let Some(request) = capture_request {
+            std::fs::remove_file(&request)?;
+            let target = &*self.resources.render_target;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { target.GetDesc(&mut desc) };
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            desc.MiscFlags = 0;
+            let mut staging = None;
+            unsafe { self.devices.device.CreateTexture2D(&desc, None, Some(&mut staging))? };
+            let staging = staging.context("Temporary benchmark frame")?;
+            let context = &self.devices.device_context;
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                context.CopyResource(&staging, target);
+                context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            }
+            let width = desc.Width as usize;
+            let height = desc.Height as usize;
+            let mut rgb = Vec::with_capacity(width * height * 3);
+            for y in 0..height {
+                let data = unsafe {
+                    std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize), width * 4)
+                };
+                for pixel in data.chunks_exact(4) {
+                    rgb.extend([pixel[2], pixel[1], pixel[0]]);
+                }
+            }
+            unsafe { context.Unmap(&staging, 0); }
+            ::image::save_buffer(request.with_extension("png"), &rgb, desc.Width, desc.Height, ::image::ColorType::Rgb8)?;
+        }
         self.present(dirty)
     }
 

@@ -2469,8 +2469,24 @@ impl Desk {
             .child(self.settings_section_banner(
                 Icon::Bell,
                 "Integrations",
-                "Connect Sona with external desktop services.",
+                "Manage Friends and connected services.",
                 None,
+            ))
+            .child(Self::settings_group(
+                "FRIENDS",
+                vec![Self::group_row(
+                    "Friends and Listen Together",
+                    self.social.error.unwrap_or(
+                        "Share your profile, recent listens, current track and collection summaries with approved friends through encrypted public relays.",
+                    ),
+                    switch_pill(
+                        "setting-friends",
+                        self.library.data.social.enabled,
+                        cx.listener(|s, _, _, cx| {
+                            s.set_social_enabled(!s.library.data.social.enabled, cx);
+                        }),
+                    ),
+                ).into_any_element()],
             ))
             .child(Self::settings_group(
                 "DISCORD RICH PRESENCE",

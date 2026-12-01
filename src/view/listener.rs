@@ -2,6 +2,7 @@ use super::*;
 use crate::library::{
     Library, Listen, ListenerBanner, OverviewPanel, OverviewWidth, PlaylistCover, unix_time,
 };
+use crate::social::{Profile, SharedTrack};
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 use gpui::{Background, BorderStyle, EntityId, Point, Task, size, transparent_black};
 use std::{
@@ -68,6 +69,7 @@ enum ProfileTab {
     Library,
     Insights,
     Collections,
+    Friends,
 }
 
 impl ProfileTab {
@@ -78,6 +80,7 @@ impl ProfileTab {
             Self::Library => "Library",
             Self::Insights => "Insights",
             Self::Collections => "Collections",
+            Self::Friends => "Friends",
         }
     }
 }
@@ -408,6 +411,8 @@ impl ProfileImage {
 pub(crate) struct ListenerView {
     period: Period,
     tab: ProfileTab,
+    friend_period: Period,
+    friend_tab: ProfileTab,
     tab_motion: NavigationMotion,
     pub(crate) overview_reorder: motion::ReorderList<OverviewPanel>,
     show_time: bool,
@@ -445,13 +450,17 @@ fn profile_row_geometry() -> motion::RowGeometry {
 }
 
 impl ListenerView {
+    pub(crate) fn friends_selected(&self) -> bool {
+        self.tab == ProfileTab::Friends
+    }
+
     pub(crate) fn stop_tab_transition(&mut self) {
         self.tab_motion.begin(false);
         self.overview_reorder = Default::default();
     }
 
     pub(super) fn minute_changed(&self) -> bool {
-        self.tab != ProfileTab::Collections
+        !matches!(self.tab, ProfileTab::Collections | ProfileTab::Friends)
             && self.stats_work.is_none()
             && self.stats.as_ref().is_some_and(|snapshot| unix_time() / 60 != snapshot.at / 60)
     }
@@ -904,6 +913,73 @@ fn listener_stats(
     }
 }
 
+pub(crate) fn shared_listener_profile(library: &Library) -> crate::social::Profile {
+    use crate::social::{Profile, Ranking, SharedTrack, label, listener_name};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use image::{codecs::jpeg::JpegEncoder, imageops::FilterType};
+
+    fn preview(bytes: &[u8], width: u32, height: u32, position: [f32; 2], budget: usize) -> String {
+        let Ok(image) = image::load_from_memory(bytes) else { return String::new() };
+        let (w, h) = (image.width(), image.height());
+        let crop_w = w.min((u64::from(h) * u64::from(width) / u64::from(height)).max(1) as u32);
+        let crop_h = h.min((u64::from(w) * u64::from(height) / u64::from(width)).max(1) as u32);
+        let origin = |size, crop, center: f32| ((size as f32 * center - crop as f32 / 2.).clamp(0., (size - crop) as f32)) as u32;
+        let scaled = image.crop_imm(origin(w, crop_w, position[0]), origin(h, crop_h, position[1]), crop_w, crop_h)
+            .resize_exact(width, height, FilterType::Triangle)
+            .to_rgb8();
+        let mut encoded = Vec::new();
+        for quality in [60, 38, 20] {
+            encoded.clear();
+            if JpegEncoder::new_with_quality(&mut encoded, quality)
+                .encode(scaled.as_raw(), width, height, image::ExtendedColorType::Rgb8)
+                .is_ok() && encoded.len().div_ceil(3) * 4 <= budget
+            {
+                return STANDARD.encode(&encoded);
+            }
+        }
+        String::new()
+    }
+
+    let now = unix_time();
+    let listener = &library.listener;
+    let periods = [Period::Week, Period::Month, Period::All].map(|period| {
+        let stats = Stats::build(library, period, now, 0);
+        Ranking {
+            echoes: stats.count,
+            unique_tracks: stats.unique_tracks,
+            unique_artists: stats.unique_artists,
+            seconds: stats.seconds,
+            tracks: stats.tracks.into_iter().map(|(track, count)| (SharedTrack::new(&track), count)).collect(),
+            artists: stats.artists.into_iter().map(|(artist, count)| (label(&artist.name, 96), count)).collect(),
+            genres: stats.genres.into_iter().map(|(name, stats)| (label(&name, 70), stats.echoes)).collect(),
+            activity: stats.activity,
+        }
+    });
+    let banner = match listener.active_banner() {
+        ListenerBanner::Default => String::new(),
+        ListenerBanner::Uploaded => preview(&listener.banner.bytes(), 232, 66, listener.banner_position.unwrap_or(BANNER_CENTER), 5600),
+        ListenerBanner::Collage => preview(&listener.banner_collage.bytes(), 232, 66, BANNER_CENTER, 5600),
+    };
+    Profile {
+        name: listener_name(&listener.username),
+        avatar: preview(&listener.avatar.bytes(), 56, 56, BANNER_CENTER, 2400),
+        banner,
+        periods,
+        last: library.recent.first().map(SharedTrack::new),
+        history: listener.listens.iter().rev()
+            .filter_map(|listen| {
+                let track = listener.tracks.get(listen.track_id.as_ref())?;
+                (listen.played_at <= now).then(|| (SharedTrack::new(track), listen.played_at))
+            })
+            .take(12)
+            .collect(),
+        liked: library.liked.len(),
+        followed: library.followed_artists.len(),
+        playlist_count: library.playlists.len(),
+        playlists: library.playlists.iter().take(12).map(|p| (label(&p.name, 96), p.tracks.len())).collect(),
+    }
+}
+
 fn elapsed_label(seconds: u64) -> String {
     match seconds {
         0..=59 => "Just now".to_owned(),
@@ -1018,6 +1094,118 @@ fn read_profile_image(path: &Path, shape: ImageShape) -> anyhow::Result<PickedPr
 
 fn banner_height(profile_width: f32) -> f32 {
     if profile_width < 610. { 134. } else { 155. }
+}
+
+pub(super) fn profile_page_inset(width: f32) -> f32 {
+    if width < 660. {
+        14.
+    } else if width >= 1120. {
+        30.
+    } else {
+        21.
+    }
+}
+
+fn profile_banner_layer(width: f32, art: Option<AnyElement>) -> Div {
+    let panel = palette().panel;
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .top_0()
+        .h(px(banner_height(width)))
+        .overflow_hidden()
+        .bg(linear_gradient(
+            105.,
+            linear_color_stop(rgb(panel), 0.2),
+            linear_color_stop(rgb(palette().home_glow), 1.),
+        ))
+        .children(art)
+        .child(div().absolute().inset_0().bg(linear_gradient(
+            90.,
+            linear_color_stop(rgba((panel << 8) | 0xf0), 0.14),
+            linear_color_stop(rgba((panel << 8) | 0x0c), 0.82),
+        )))
+        .child(div().absolute().inset_0().bg(linear_gradient(
+            180.,
+            linear_color_stop(rgba((panel << 8) | 0x04), 0.47),
+            linear_color_stop(rgb(panel), 1.),
+        )))
+}
+
+pub(super) fn profile_avatar_frame(narrow: bool) -> Div {
+    div()
+        .size(px(if narrow { 75. } else { 100. }))
+        .p(px(3.))
+        .rounded_full()
+        .flex_shrink_0()
+        .border_1()
+        .border_color(rgba(accent_rgba(0x75)))
+        .bg(rgb(palette().panel))
+        .shadow_md()
+}
+
+pub(super) fn profile_display_name(narrow: bool) -> Div {
+    div()
+        .truncate()
+        .text_size(text_px(if narrow { 29. } else { 40. }))
+        .line_height(px(if narrow { 37. } else { 49. }))
+        .font_weight(FontWeight::BOLD)
+}
+
+fn profile_header(
+    width: f32,
+    inset: f32,
+    banner: Option<AnyElement>,
+    identity: Div,
+    tabs: AnyElement,
+    filters: Option<Div>,
+) -> Div {
+    let stacked = width < 820.;
+    let narrow = width < 610.;
+    div()
+        .relative()
+        .overflow_hidden()
+        .child(profile_banner_layer(width, banner))
+        .child(
+            div()
+                .relative()
+                .px(px(inset))
+                .pt(px(if narrow { 17. } else { 22. }))
+                .child(identity)
+                .child(
+                    home::surface()
+                        .mt(px(if narrow { 12. } else { 16. }))
+                        .p(px(5.))
+                        .flex()
+                        .justify_between()
+                        .gap(px(6.))
+                        .when(stacked, |rail| rail.flex_col().items_start())
+                        .when(!stacked, |rail| rail.items_center())
+                        .child(tabs)
+                        .children(filters),
+                ),
+        )
+}
+
+fn profile_body(inset: f32) -> Div {
+    div()
+        .relative()
+        .px(px(inset))
+        .pt(px(14.))
+        .pb(px(16.))
+        .flex()
+        .flex_col()
+        .gap(px(13.))
+}
+
+fn profile_pair(paired: bool, left: Div, right: Div) -> Div {
+    div()
+        .flex()
+        .gap(px(12.))
+        .when(!paired, |row| row.flex_col())
+        .child(left.flex_1().min_w_0())
+        .child(right.flex_1().min_w_0())
 }
 
 fn banner_cover(
@@ -1141,6 +1329,19 @@ fn duration_label(seconds: u64) -> String {
         format!("{} m {} s", seconds / 60, seconds % 60)
     } else {
         format!("{seconds} s")
+    }
+}
+
+fn profile_time_label(seconds: u64) -> String {
+    if seconds >= 3600 {
+        format!(
+            "{}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        )
+    } else {
+        timestamp(seconds as f64)
     }
 }
 
@@ -1565,7 +1766,7 @@ fn activity_graph(
     period: Period,
     show_time: bool,
     now: u64,
-    toggle: AnyElement,
+    toggle: Option<AnyElement>,
     cx: &Context<Desk>,
     hovered: Option<ChartHover>,
 ) -> Div {
@@ -1672,6 +1873,7 @@ fn activity_graph(
                 .when(!edge, |el| el.text_center())
                 .child(label)
         }));
+    let interactive = toggle.is_some();
     section_heading(
         "Echo activity",
         if show_time {
@@ -1679,7 +1881,7 @@ fn activity_graph(
         } else {
             "Recorded echoes"
         },
-        Some(toggle),
+        toggle,
     )
     .min_h(px(202.))
     .child(
@@ -1696,12 +1898,14 @@ fn activity_graph(
                     .min_h(px(113.))
                     .on_children_prepainted(move |children, _, _| measured.set(children.first().copied()))
                     .id("profile-activity-plot")
-                    .on_mouse_move(cx.listener(move |s, event: &gpui::MouseMoveEvent, _, cx| {
-                        move_hover(s, Some(event.position), cx);
-                    }))
-                    .on_hover(cx.listener(move |s, entered: &bool, window, cx| {
-                        update_hover(s, entered.then(|| window.mouse_position()), cx);
-                    }))
+                    .when(interactive, |plot| {
+                        plot.on_mouse_move(cx.listener(move |s, event: &gpui::MouseMoveEvent, _, cx| {
+                                move_hover(s, Some(event.position), cx);
+                            }))
+                            .on_hover(cx.listener(move |s, entered: &bool, window, cx| {
+                                update_hover(s, entered.then(|| window.mouse_position()), cx);
+                            }))
+                    })
                     .child(line_chart(buckets, step * 4, true, hovered.map(|hover| hover.index)))
                     .when(show_time && !stats.measured_playback && hovered.is_none(), |el| {
                         el.child(
@@ -1752,9 +1956,11 @@ fn habit_color(echoes: usize, peak: usize) -> gpui::Rgba {
     rgba(accent_rgba(alpha))
 }
 
-fn listening_habit(stats: &Stats, period: Period, now: u64) -> Div {
+fn listening_habit(stats: &Stats, period: Period, now: u64, shared_sample: bool) -> Div {
     let days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-    let subtitle = if period == Period::Week {
+    let subtitle = if shared_sample {
+        "From shared recent echoes · local time"
+    } else if period == Period::Week {
         "Last 7 days · local time"
     } else {
         "By weekday · local time"
@@ -1787,7 +1993,7 @@ fn listening_habit(stats: &Stats, period: Period, now: u64) -> Div {
         .filter(|&day| stats.hours[day].iter().any(|&count| count > 0))
         .collect();
     let sparse = active_days.len() <= 2;
-    let subtitle = if sparse {
+    let subtitle = if sparse && !shared_sample {
         "Active days · local time"
     } else {
         subtitle
@@ -2473,14 +2679,18 @@ fn rank_bar(count: usize, max: usize) -> Div {
         }))
 }
 
-fn profile_list_row(kind: &'static str, key: u64) -> Stateful<Div> {
+fn profile_row_surface() -> Div {
     profile_inset()
-        .id((kind, key))
         .h(px(PROFILE_ROW_HEIGHT))
         .px(px(8.))
         .flex()
         .items_center()
         .gap(px(9.))
+}
+
+fn profile_list_row(kind: &'static str, key: u64) -> Stateful<Div> {
+    profile_row_surface()
+        .id((kind, key))
         .cursor_pointer()
         .block_mouse_except_scroll()
         .hover(|el| {
@@ -2558,12 +2768,35 @@ fn profile_icon_button(
 }
 
 impl Desk {
+    pub(crate) fn open_friends_tab(&mut self) {
+        self.navigate(Page::Profile);
+        self.switch_profile_tab(ProfileTab::Friends);
+        self.scroll.set_offset(point(px(0.), px(0.)));
+    }
+
+    pub(super) fn open_friend_profile(&mut self, peer: nostr::prelude::PublicKey) {
+        self.listener_view.friend_tab = ProfileTab::Overview;
+        self.listener_view.friend_period = Period::Week;
+        self.navigate(Page::Friend(peer));
+    }
+
+    fn switch_friend_tab(&mut self, tab: ProfileTab) {
+        if self.listener_view.friend_tab != tab {
+            self.listener_view.friend_tab = tab;
+            self.scroll.set_offset(point(px(0.), px(0.)));
+            self.main_wheel = None;
+        }
+    }
+
     fn preview_profile_genre(
         &mut self,
         index: usize,
         source: Option<Bounds<Pixels>>,
         cx: &mut Context<Self>,
     ) {
+        if self.page != Page::Profile {
+            return;
+        }
         let Some((name, _)) = self
             .listener_view
             .stats
@@ -2999,6 +3232,7 @@ impl Desk {
 
     pub(crate) fn record_listen(&mut self, track: Track) {
         let played_at = unix_time();
+        let track = self.playback_track(track);
         let genre_artist = track.credit_names().next().map(str::to_owned);
         let id = track.id.clone();
         if self
@@ -3897,6 +4131,7 @@ impl Desk {
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
+        let editable = self.page == Page::Profile;
         let layout = self.listener_view.overview_reorder.layout(
             self.library.data.listener.overview_order(),
             &self.scroll,
@@ -3925,7 +4160,7 @@ impl Desk {
                             .expect("every overview panel is rendered")
                             .relative()
                             .flex_1()
-                            .pt(px(25.))
+                            .when(editable, |card| card.pt(px(25.)))
                             .when(opacity == 0., |card| card.invisible());
                         let card = if let Some(capture) = transition.filter(|_| capturing) {
                             capture.capture(card.child(Self::overview_grip_area(
@@ -3942,7 +4177,7 @@ impl Desk {
                             .flex()
                             .flex_1()
                             .min_w_0()
-                            .when(!dragging && transition.is_none(), |tile| {
+                            .when(editable && !dragging && transition.is_none(), |tile| {
                                 tile.on_mouse_down(
                                     MouseButton::Right,
                                     cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
@@ -3965,12 +4200,12 @@ impl Desk {
                                         .opacity(gap),
                                 )
                             })
-                            .child(
+                            .when(editable, |tile| tile.child(
                                 Self::overview_grip_area(Self::overview_grip(
                                     panel, dragging || transition.is_some(), cx,
                                 ))
                                 .opacity(if capturing { 0. } else { opacity }),
-                            )
+                            ))
                             .when_some(transition.filter(|_| !capturing), |tile, motion| {
                                 tile.child(motion.overlay(&self.scroll))
                             });
@@ -3999,22 +4234,118 @@ impl Desk {
         }
     }
 
+    fn profile_tabs(&self, narrow: bool, friend: bool, cx: &Context<Self>) -> AnyElement {
+        let current = if friend {
+            self.listener_view.friend_tab
+        } else {
+            self.listener_view.tab
+        };
+        let tabs = div()
+            .flex()
+            .min_w_0()
+            .flex_wrap()
+            .gap(px(if narrow { 2. } else { 5. }))
+            .children(
+                [
+                    ProfileTab::Overview,
+                    ProfileTab::Activity,
+                    ProfileTab::Library,
+                    ProfileTab::Insights,
+                    ProfileTab::Collections,
+                    ProfileTab::Friends,
+                ]
+                .into_iter()
+                .filter(|&choice| !friend || choice != ProfileTab::Friends)
+                .map(|choice| {
+                    keyboard_control(home::section_tab(
+                        ("profile-tab", choice as usize),
+                        choice.label(),
+                        current == choice,
+                        cx.listener(move |s, _, _, cx| {
+                            if friend {
+                                s.switch_friend_tab(choice);
+                            } else {
+                                s.switch_profile_tab(choice);
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .px(px(if narrow { 7. } else { 15. }))
+                    .text_size(text_px(if narrow { 13. } else { 14. }))
+                }),
+            );
+        motion::tab_rail(
+            tabs,
+            "profile-tab-marker",
+            current as usize,
+            rgb(palette().accent).into(),
+        )
+        .into_any_element()
+    }
+
+    fn profile_period_filter(&self, friend: bool, cx: &Context<Self>) -> Div {
+        let period = if friend {
+            self.listener_view.friend_period
+        } else {
+            self.listener_view.period
+        };
+        let filters = div()
+            .flex()
+            .flex_shrink_0()
+            .gap(px(3.))
+            .p(px(3.))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(rgb(palette().border))
+            .bg(rgb(palette().panel))
+            .children(
+                [Period::Week, Period::Month, Period::All]
+                    .into_iter()
+                    .map(|choice| {
+                        let selected = choice == period;
+                        keyboard_control(div().id(("profile-period", choice as usize)))
+                            .px(px(12.))
+                            .py(px(5.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .text_size(text_px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if selected {
+                                palette().on_accent
+                            } else {
+                                palette().text
+                            }))
+                            .when(selected, |el| el.bg(rgb(palette().accent)))
+                            .when(selected, |el| {
+                                el.focus_visible(|s| s.border_color(rgb(palette().on_accent)))
+                            })
+                            .when(!selected, |el| el.hover(|el| el.bg(rgb(palette().hover))))
+                            .child(choice.label())
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if friend {
+                                    s.listener_view.friend_period = choice;
+                                } else {
+                                    s.set_profile_period(choice);
+                                }
+                                cx.notify();
+                            }))
+                    }),
+            );
+        motion::tab_rail(
+            filters,
+            "profile-period-marker",
+            period as usize,
+            rgb(palette().accent).into(),
+        )
+    }
+
     fn profile_heading(&mut self, width: f32, inset: f32, cx: &mut Context<Self>) -> Div {
-        let stacked = width < 820.;
         let narrow = width < 610.;
         let has_avatar = !self.library.data.listener.avatar.is_empty();
         let choosing = self.listener_view.image_work == Some(ImageWork::Pick(ProfileImage::Avatar));
-        let avatar = div()
+        let avatar = profile_avatar_frame(narrow)
             .id("profile-avatar")
             .group("profile-avatar")
-            .size(px(if narrow { 75. } else { 100. }))
-            .p(px(3.))
-            .rounded_full()
-            .flex_shrink_0()
-            .border_1()
-            .border_color(rgba(accent_rgba(0x75)))
-            .bg(rgb(palette().panel))
-            .shadow_md()
             .cursor_pointer()
             .hover(|el| el.border_color(rgb(palette().accent)))
             .tooltip(move |_, cx| {
@@ -4090,16 +4421,11 @@ impl Desk {
                         .into()
                 })
                 .child(
-                    div()
-                        .truncate()
-                        .text_size(text_px(if narrow { 29. } else { 40. }))
-                        .line_height(px(if narrow { 37. } else { 49. }))
-                        .font_weight(FontWeight::BOLD)
-                        .child(if username.is_empty() {
-                            "Profile".to_owned()
-                        } else {
-                            username.clone()
-                        }),
+                    profile_display_name(narrow).child(if username.is_empty() {
+                        "Profile".to_owned()
+                    } else {
+                        username.clone()
+                    }),
                 )
                 .child(div().flex_shrink_0().child(draw_icon(
                     Icon::Edit,
@@ -4175,76 +4501,6 @@ impl Desk {
                     }),
             );
         let tab = self.listener_view.tab;
-        let tabs = div()
-            .flex()
-            .min_w_0()
-            .flex_wrap()
-            .gap(px(if narrow { 2. } else { 5. }))
-            .children(
-                [
-                    ProfileTab::Overview,
-                    ProfileTab::Activity,
-                    ProfileTab::Library,
-                    ProfileTab::Insights,
-                    ProfileTab::Collections,
-                ]
-                .into_iter()
-                .map(|choice| {
-                    let active = tab == choice;
-                    keyboard_control(home::section_tab(
-                        ("profile-tab", choice as usize),
-                        choice.label(),
-                        active,
-                        cx.listener(move |s, _, _, cx| {
-                            s.switch_profile_tab(choice);
-                            cx.notify();
-                        }),
-                    ))
-                    .px(px(if narrow { 7. } else { 15. }))
-                    .text_size(text_px(if narrow { 13. } else { 14. }))
-                }),
-            );
-        let tabs = motion::tab_rail(tabs, "profile-tab-marker", tab as usize, rgb(palette().accent).into());
-        let period = self.listener_view.period;
-        let filters = div()
-            .flex()
-            .flex_shrink_0()
-            .gap(px(3.))
-            .p(px(3.))
-            .rounded(px(9.))
-            .border_1()
-            .border_color(rgb(palette().border))
-            .bg(rgb(palette().panel))
-            .children(
-                [Period::Week, Period::Month, Period::All]
-                    .into_iter()
-                    .map(|choice| {
-                        let selected = choice == period;
-                        keyboard_control(div().id(("profile-period", choice as usize)))
-                            .px(px(12.))
-                            .py(px(5.))
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .text_size(text_px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(if selected {
-                                palette().on_accent
-                            } else {
-                                palette().text
-                            }))
-                            .when(selected, |el| el.bg(rgb(palette().accent)))
-                            .when(selected, |el| {
-                                el.focus_visible(|s| s.border_color(rgb(palette().on_accent)))
-                            })
-                            .when(!selected, |el| el.hover(|el| el.bg(rgb(palette().hover))))
-                            .child(choice.label())
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.set_profile_period(choice);
-                                cx.notify();
-                            }))
-                    }),
-            );
-        let filters = motion::tab_rail(filters, "profile-period-marker", period as usize, rgb(palette().accent).into());
         let banner_style = self.library.data.listener.active_banner();
         let banner = self.profile_banner();
         let banner_art = if banner_style == ListenerBanner::Uploaded {
@@ -4268,7 +4524,6 @@ impl Desk {
                 self.library.data.lyrics.reduce_motion,
             )
         };
-        let panel = palette().panel;
         let working = self.listener_view.image_work;
         let banner_button = div()
             .id("profile-banner-options")
@@ -4305,54 +4560,16 @@ impl Desk {
                     cx.notify();
                 }
             }));
-        div()
-            .relative()
-            .overflow_hidden()
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top_0()
-                    .h(px(banner_height(width)))
-                    .overflow_hidden()
-                    .bg(linear_gradient(
-                        105.,
-                        linear_color_stop(rgb(panel), 0.2),
-                        linear_color_stop(rgb(palette().home_glow), 1.),
-                    ))
-                    .child(banner_art)
-                    .child(div().absolute().inset_0().bg(linear_gradient(
-                        90.,
-                        linear_color_stop(rgba((panel << 8) | 0xf0), 0.14),
-                        linear_color_stop(rgba((panel << 8) | 0x0c), 0.82),
-                    )))
-                    .child(div().absolute().inset_0().bg(linear_gradient(
-                        180.,
-                        linear_color_stop(rgba((panel << 8) | 0x04), 0.47),
-                        linear_color_stop(rgb(panel), 1.),
-                    ))),
-            )
-            .child(
-                div()
-                    .relative()
-                    .px(px(inset))
-                    .pt(px(if narrow { 17. } else { 22. }))
-                    .child(identity)
-                    .child(
-                        home::surface()
-                            .mt(px(if narrow { 12. } else { 16. }))
-                            .p(px(5.))
-                            .flex()
-                            .justify_between()
-                            .gap(px(6.))
-                            .when(stacked, |el| el.flex_col().items_start())
-                            .when(!stacked, |el| el.items_center())
-                            .child(tabs)
-                            .when(tab != ProfileTab::Collections, |el| el.child(filters)),
-                    ),
-            )
-            .child(banner_button)
+        profile_header(
+            width,
+            inset,
+            Some(banner_art),
+            identity,
+            self.profile_tabs(narrow, false, cx),
+            (!matches!(tab, ProfileTab::Collections | ProfileTab::Friends))
+                .then(|| self.profile_period_filter(false, cx)),
+        )
+        .child(banner_button)
     }
 
     fn profile_more(&self, tab: ProfileTab, id: &'static str, cx: &Context<Self>) -> AnyElement {
@@ -4370,7 +4587,11 @@ impl Desk {
             .child("See more")
             .child(draw_icon(Icon::Forward, 9., rgb(palette().muted).into()))
             .on_click(cx.listener(move |s, _, _, cx| {
-                s.switch_profile_tab(tab);
+                if matches!(s.page, Page::Friend(_)) {
+                    s.switch_friend_tab(tab);
+                } else {
+                    s.switch_profile_tab(tab);
+                }
                 cx.notify();
             }))
             .into_any_element()
@@ -4564,26 +4785,16 @@ impl Desk {
         let width = f32::from(window.viewport_size().width) / UI_SCALE - side_width;
         let wide = width >= 1120.;
         let paired = width >= 665.;
-        let inset = if width < 660. {
-            14.
-        } else if wide {
-            30.
-        } else {
-            21.
-        };
+        let inset = profile_page_inset(width);
         let tab = self.listener_view.tab;
         let overview = tab == ProfileTab::Overview;
         let heading = self.profile_heading(width, inset, cx);
         let dashboard = div().flex().flex_col().child(heading);
         let finish = |body| dashboard.child(tab_motion.render(body, reduced));
-        let mut body = div()
-            .relative()
-            .px(px(inset))
-            .pt(px(14.))
-            .pb(px(16.))
-            .flex()
-            .flex_col()
-            .gap(px(13.));
+        let mut body = profile_body(inset);
+        if tab == ProfileTab::Friends {
+            return finish(body.child(self.render_friends(width - 2. * inset, cx)));
+        }
         let revision = self.listener_view.stats_revision;
         let stale = self.listener_view.stats.as_ref().is_none_or(|snapshot| {
             snapshot.revision != revision || now / 60 != snapshot.at / 60
@@ -4636,27 +4847,12 @@ impl Desk {
             return finish(body.child(self.profile_empty(stats.observed_from.is_some(), cx)));
         }
         let bucket_count = period.activity_buckets();
-        let pair = |left: AnyElement, right: AnyElement| {
-            div()
-                .flex()
-                .gap(px(12.))
-                .when(!paired, |el| el.flex_col())
-                .child(div().flex_1().min_w_0().flex().child(left))
-                .child(div().flex_1().min_w_0().flex().child(right))
-        };
         if overview {
             let show_chart = width >= 1040. || (width >= 480. && !paired);
             let listen_time = if !stats.measured_playback {
                 "—".to_owned()
-            } else if stats.seconds >= 3600 {
-                format!(
-                    "{}:{:02}:{:02}",
-                    stats.seconds / 3600,
-                    stats.seconds / 60 % 60,
-                    stats.seconds % 60
-                )
             } else {
-                timestamp(stats.seconds as f64)
+                profile_time_label(stats.seconds)
             };
             let listen_detail = if stats.measured_playback {
                 format!("{} measured from playback", duration_label(stats.seconds))
@@ -4785,7 +4981,7 @@ impl Desk {
                 period,
                 show_time,
                 chart_time,
-                toggle(),
+                Some(toggle()),
                 cx,
                 activity_hover,
             );
@@ -4801,7 +4997,7 @@ impl Desk {
                         .position(|(name, _)| *name == preview.selected)
                 });
             let genres = genre_graph(&stats, width < 1260. && wide, selected_genre, cx);
-            let habit = listening_habit(&stats, period, chart_time);
+            let habit = listening_habit(&stats, period, chart_time, false);
             if overview {
                 overview_cards.extend([
                     (OverviewPanel::Activity, activity),
@@ -4809,12 +5005,12 @@ impl Desk {
                     (OverviewPanel::Genres, genres),
                 ]);
             } else if paired {
-                body = body.child(activity).child(pair(habit.flex_1().into_any_element(), genres.flex_1().into_any_element()));
+                body = body.child(activity).child(profile_pair(paired, habit, genres));
             } else {
                 body = body.child(habit).child(activity).child(genres);
             }
         } else if tab == ProfileTab::Activity {
-            body = body.child(activity_graph(&stats, period, show_time, chart_time, toggle(), cx, activity_hover));
+            body = body.child(activity_graph(&stats, period, show_time, chart_time, Some(toggle()), cx, activity_hover));
         } else {
             body = body.child(self.profile_shortcuts(tab, compact, wide, window, cx));
         }
@@ -4895,7 +5091,7 @@ impl Desk {
             if overview {
                 overview_cards.extend([(OverviewPanel::Tracks, tracks), (OverviewPanel::Artists, artists)]);
             } else {
-                body = body.child(pair(tracks.into_any_element(), artists.into_any_element()));
+                body = body.child(profile_pair(paired, tracks, artists));
             }
         }
         if overview || tab == ProfileTab::Activity {
@@ -4910,6 +5106,358 @@ impl Desk {
             }
         }
         finish(body)
+    }
+
+    pub(super) fn render_friend_dashboard(
+        &mut self,
+        width: f32,
+        banner: Option<AnyElement>,
+        identity: Div,
+        shared: Option<(u64, &Profile)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let inset = profile_page_inset(width);
+        let tab = self.listener_view.friend_tab;
+        let period = self.listener_view.friend_period;
+        let header = profile_header(
+            width,
+            inset,
+            banner,
+            identity,
+            self.profile_tabs(width < 610., true, cx),
+            (tab != ProfileTab::Collections).then(|| self.profile_period_filter(true, cx)),
+        );
+        let page = div().flex().flex_col().child(header);
+        let mut body = profile_body(inset);
+        let Some((updated_at, profile)) = shared else {
+            return page.child(body.child(empty_panel(
+                Icon::Clock,
+                "Waiting for profile",
+                "Listening stats will appear when this friend’s profile syncs.",
+            )));
+        };
+        let paired = width >= 665.;
+        let wide = width >= 1120.;
+        if matches!(tab, ProfileTab::Library | ProfileTab::Collections) {
+            let summaries = if tab == ProfileTab::Library {
+                vec![
+                    (Icon::Heart(false), "Liked Songs", profile.liked),
+                    (Icon::Person, "Followed artists", profile.followed),
+                ]
+            } else {
+                vec![(Icon::Note, "Playlists", profile.playlist_count)]
+            };
+            body = body.child(home::shelf(
+                summaries.into_iter().map(|(icon, title, count)| {
+                    metric(icon, title, count_label(count), &[], false, false).into_any_element()
+                }),
+                if paired { 2 } else { 1 },
+                12.,
+            ));
+        }
+        if tab == ProfileTab::Collections {
+            let playlists = section_heading("Playlists", "Shared collection summaries", None)
+                .child(div().flex().flex_col().gap(px(PROFILE_ROW_GAP)).children(
+                    profile.playlists.iter().map(|(name, count)| {
+                        profile_row_surface()
+                            .child(draw_icon(Icon::Note, 14., rgb(palette().muted).into()))
+                            .child(profile_list_title(name.clone(), None))
+                            .child(profile_list_meta(
+                                format!("{} tracks", count_label(*count)),
+                                None,
+                            ))
+                    }),
+                ))
+                .when(profile.playlists.is_empty(), |el| {
+                    el.child(empty_panel(
+                        Icon::Note,
+                        "No shared playlists",
+                        "Playlist summaries will appear here.",
+                    ))
+                });
+            return page.child(body.child(playlists));
+        }
+
+        let ranking = &profile.periods[period as usize];
+        let now = unix_time();
+        let chart_time = (updated_at / 1_000).min(now);
+        let chart_limit = usize::MAX / 64;
+        let mut stats = Stats {
+            count: ranking.echoes,
+            activity: ranking.activity.map(|count| count.min(chart_limit)),
+            genres: ranking
+                .genres
+                .iter()
+                .take(6)
+                .map(|(name, count)| {
+                    (
+                        name.clone(),
+                        GenreTotals {
+                            echoes: (*count).min(chart_limit),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let history_range = period.start(chart_time)..=now;
+        let history: Vec<_> = profile
+            .history
+            .iter()
+            .filter(|(_, at)| history_range.contains(at))
+            .collect();
+        for entry in &history {
+            let at = entry.1;
+            if let Some(time) = local_time(at) {
+                stats.hours[time.weekday().num_days_from_monday() as usize]
+                    [time.hour() as usize] += 1;
+                stats.observed_from = Some(stats.observed_from.map_or(at, |first| first.min(at)));
+            }
+        }
+        let overview = tab == ProfileTab::Overview;
+        if overview {
+            let buckets = &stats.activity[..period.activity_buckets()];
+            let metrics = [
+                (Icon::Radio, "Echoes", count_label(ranking.echoes)),
+                (
+                    Icon::Note,
+                    "Unique tracks",
+                    count_label(ranking.unique_tracks),
+                ),
+                (
+                    Icon::Person,
+                    "Unique artists",
+                    count_label(ranking.unique_artists),
+                ),
+                (
+                    Icon::Clock,
+                    "Listening time",
+                    profile_time_label(ranking.seconds),
+                ),
+            ];
+            let columns = if paired { 4 } else { 2 };
+            body = body.children(metrics.chunks(columns).map(|row| {
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .children(row.iter().map(|(icon, label, value)| {
+                        metric(
+                            *icon,
+                            label,
+                            value.clone(),
+                            buckets,
+                            true,
+                            *label == "Echoes" && (width >= 1040. || (width >= 480. && !paired)),
+                        )
+                    }))
+            }));
+        }
+
+        let activity = || activity_graph(&stats, period, false, chart_time, None, cx, None);
+        let habit = || listening_habit(&stats, period, chart_time, true);
+        let genres = || genre_graph(&stats, width < 1260. && wide, None, cx);
+        let mut overview_cards = HashMap::new();
+        match tab {
+            ProfileTab::Overview => {
+                overview_cards.extend([
+                    (OverviewPanel::Activity, activity()),
+                    (OverviewPanel::Habit, habit()),
+                    (OverviewPanel::Genres, genres()),
+                ]);
+            }
+            ProfileTab::Activity => body = body.child(activity()),
+            ProfileTab::Insights => {
+                body = body
+                    .child(activity())
+                    .child(profile_pair(paired, habit(), genres()));
+            }
+            _ => {}
+        }
+        if matches!(
+            tab,
+            ProfileTab::Overview | ProfileTab::Library | ProfileTab::Insights
+        ) {
+            let limit = if overview { PROFILE_PREVIEW_ROWS } else { 6 };
+            let peak = ranking.tracks.first().map_or(1, |(_, count)| *count);
+            let tracks = section_heading(
+                "Top tracks",
+                "Echoes per song",
+                (overview && ranking.tracks.len() > limit)
+                    .then(|| self.profile_more(ProfileTab::Library, "profile-more-tracks", cx)),
+            )
+            .child(
+                div().flex().flex_col().gap(px(PROFILE_ROW_GAP)).children(
+                    ranking
+                        .tracks
+                        .iter()
+                        .take(limit)
+                        .enumerate()
+                        .map(|(i, (track, count))| {
+                            self.shared_profile_track_row(
+                                i,
+                                i,
+                                Some((*count, peak)),
+                                track,
+                                count_label(*count),
+                                width >= 540.,
+                                window,
+                                cx,
+                            )
+                        }),
+                ),
+            )
+            .when(ranking.tracks.is_empty(), |el| {
+                el.child(empty_panel(
+                    Icon::Note,
+                    "No tracks in this period",
+                    "Shared echoes will appear here.",
+                ))
+            });
+            let peak = ranking.artists.first().map_or(1, |(_, count)| *count);
+            let artists = section_heading(
+                "Top artists",
+                "Includes credited collaborators",
+                (overview && ranking.artists.len() > limit)
+                    .then(|| self.profile_more(ProfileTab::Insights, "profile-more-artists", cx)),
+            )
+            .child(
+                div().flex().flex_col().gap(px(PROFILE_ROW_GAP)).children(
+                    ranking
+                        .artists
+                        .iter()
+                        .take(limit)
+                        .enumerate()
+                        .map(|(i, (name, count))| {
+                            let credit = crate::catalog::ArtistCredit {
+                                name: name.clone(),
+                                browse_id: String::new(),
+                            };
+                            let (photo, browse_id, avatar_url) =
+                                self.ranked_artist_avatar(&credit, window, cx);
+                            let name = name.clone();
+                            keyboard_control(profile_list_row("profile-top-artist", i as u64))
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.open_artist(
+                                        name.clone(),
+                                        browse_id.clone(),
+                                        avatar_url.clone(),
+                                        cx,
+                                    );
+                                }))
+                                .child(profile_list_position(i))
+                                .child(photo)
+                                .child(profile_list_title(credit.name, None))
+                                .child(profile_list_meta(
+                                    count_label(*count),
+                                    (width >= 540.).then_some((*count, peak)),
+                                ))
+                        }),
+                ),
+            )
+            .when(ranking.artists.is_empty(), |el| {
+                el.child(empty_panel(
+                    Icon::Person,
+                    "No credited artists",
+                    "Shared echoes with artist credits will appear here.",
+                ))
+            });
+            if overview {
+                overview_cards.extend([
+                    (OverviewPanel::Tracks, tracks),
+                    (OverviewPanel::Artists, artists),
+                ]);
+            } else {
+                body = body.child(profile_pair(paired, tracks, artists));
+            }
+        }
+        if overview || tab == ProfileTab::Activity {
+            let limit = if overview {
+                PROFILE_PREVIEW_ROWS
+            } else {
+                profile.history.len()
+            };
+            let history_panel = section_heading(
+                "Echo history",
+                "Most recent first",
+                (overview && history.len() > limit)
+                    .then(|| self.profile_more(ProfileTab::Activity, "profile-more-history", cx)),
+            )
+            .child(
+                div().flex().flex_col().gap(px(PROFILE_ROW_GAP)).children(
+                    history
+                        .iter()
+                        .take(limit)
+                        .enumerate()
+                        .map(|(i, (track, at))| {
+                            self.shared_profile_track_row(
+                                i,
+                                i,
+                                None,
+                                track,
+                                elapsed_label(now.saturating_sub(*at)),
+                                false,
+                                window,
+                                cx,
+                            )
+                        }),
+                ),
+            )
+            .when(history.is_empty(), |el| {
+                el.child(empty_panel(
+                    Icon::Clock,
+                    "No shared echoes",
+                    "Recent listens in this period will appear here.",
+                ))
+            });
+            if overview {
+                overview_cards.insert(OverviewPanel::History, history_panel);
+                body = body.child(self.overview_grid(
+                    overview_cards,
+                    px(width - 2. * inset),
+                    wide,
+                    paired,
+                    window,
+                    cx,
+                ));
+            } else {
+                body = body.child(history_panel);
+            }
+        }
+        page.child(body)
+    }
+
+    fn shared_profile_track_row(
+        &mut self,
+        key: usize,
+        index: usize,
+        rank: Option<(usize, usize)>,
+        track: &SharedTrack,
+        right: String,
+        show_bar: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let Some(track) = track.playable() {
+            return self
+                .listener_track_row(key as u64, index, rank, &track, right, show_bar, window, cx);
+        }
+        profile_row_surface()
+            .when(rank.is_some(), |row| {
+                row.child(profile_list_position(index))
+            })
+            .child(cover_tile(None, PROFILE_ROW_ART, 6.))
+            .child(profile_list_title(
+                if track.title.is_empty() {
+                    "Unknown track".into()
+                } else {
+                    track.title.clone()
+                },
+                Some(track.artist.clone().into()),
+            ))
+            .child(profile_list_meta(right, rank.filter(|_| show_bar)))
+            .into_any_element()
     }
 
     fn profile_history(

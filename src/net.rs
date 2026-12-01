@@ -177,6 +177,10 @@ impl Read for ChannelReader {
 }
 
 impl NetClient {
+    pub(crate) fn runtime(&self) -> &Handle {
+        &self.inner.rt
+    }
+
     pub fn new(user_agent: &str) -> Result<Self> {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());

@@ -24,6 +24,7 @@ use std::{
 
 mod artist;
 mod color_picker;
+mod friends;
 mod home;
 mod listener;
 mod lyrics;
@@ -32,7 +33,7 @@ mod settings;
 mod theme;
 pub(crate) use color_picker::{ThemePicker, ThemePickerMotion};
 pub(crate) use home::{HomeMotion, LibraryIndex};
-pub(crate) use listener::{BannerCrop, ListenerView};
+pub(crate) use listener::{BannerCrop, ListenerView, shared_listener_profile};
 pub(crate) use motion::{
     MeasuredReveal, NavigationMotion, PopupHeight, ReorderList, Reveal, Tween, WheelMotion,
 };
@@ -1260,6 +1261,9 @@ impl Desk {
                 .unwrap_or_else(|| "Album".into()),
             Page::Recent => "Recently Played".into(),
             Page::Profile => "Profile".into(),
+            Page::Friend(peer) => self.library.data.social.contacts.get(&peer)
+                .filter(|contact| self.library.data.social.enabled && contact.mutual())
+                .map_or_else(|| "Friend profile".into(), |contact| contact.name().to_owned()),
             Page::Downloads => "Downloads".into(),
             Page::Settings => "Settings".into(),
             Page::Lyrics => "Lyrics".into(),
@@ -3849,6 +3853,7 @@ impl Desk {
         let content = match self.page {
             Page::Home => self.render_home(compact, side_width, window, cx),
             Page::Profile => self.render_listener(compact, side_width, window, cx).into_any_element(),
+            Page::Friend(peer) => self.render_friend_profile(peer, side_width, window, cx).into_any_element(),
             Page::Browse
             | Page::Radio
             | Page::Playlists
@@ -4967,6 +4972,23 @@ impl Desk {
                     }
                 }),
             )
+            .when(self.social.room.is_some(), |el| {
+                el.child(
+                    bar_icon_btn(
+                        "bar-listen-together",
+                        Icon::Person,
+                        17.,
+                        32.,
+                        palette().accent,
+                        true,
+                        cx.listener(|s, _, _, cx| {
+                            s.open_friends_tab();
+                            cx.notify();
+                        }),
+                    )
+                    .tooltip(control_tooltip("Listen Together session")),
+                )
+            })
             .child(vol_bar)
             .when(!compact, |el| {
                 el.child(
@@ -6698,6 +6720,11 @@ impl Render for Desk {
                 .child(motion::pointer_events(strip.opacity(amount), show_mini))
         });
         let dialog = self.render_dialog(window, cx);
+        let invite = self.render_listening_invite(
+            fullscreen_theater,
+            mini_amount.unwrap_or(0.),
+            cx,
+        );
         let action_notice = self.action_notice.as_ref().map(|(message, _)| {
             let inset = px(86.) + (px(54.) + gpui::px(1.)) * mini_amount.unwrap_or(0.);
             div()
@@ -6861,6 +6888,7 @@ impl Render for Desk {
             .when_some(action_notice, |el, notice| {
                 el.child(motion::pointer_events(notice, false))
             })
+            .children(invite)
             .when_some(dialog, |el, d| el.child(d))
     }
 }
