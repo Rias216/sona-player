@@ -178,6 +178,7 @@ const UI_SCALE: f32 = 0.84;
 enum Dialog {
     Track(Track, Option<(Page, usize)>, Point<Pixels>),
     Sidebar(library::SidebarItem, Point<Pixels>),
+    Friend(nostr::prelude::PublicKey, Point<Pixels>),
     ProfileAvatar(Point<Pixels>),
     ProfileBanner(Point<Pixels>),
     ProfileBannerCrop(view::BannerCrop),
@@ -451,6 +452,8 @@ struct Desk {
     discord_status: discord::Status,
     discord_lyric_tick: Option<Task<()>>,
     social: social::Social,
+    listening_invite_motion: view::ListeningInviteMotion,
+    session_panel_motion: view::SessionPanelMotion,
     theater: lyrics::TheaterState,
     settings_section: SettingsSection,
     last_preload: Option<String>,
@@ -2799,7 +2802,7 @@ impl Desk {
                         "scrollY": f32::from(self.scroll.offset().y),
                         "lyricFontSize": self.theater_text_metrics(window, synced).0,
                         "theaterPreset": self.library.data.lyrics.look.preset_name(),
-                        "menu": matches!(self.dialog, Some(Dialog::Track(..)) | Some(Dialog::Sidebar(..))),
+                        "menu": matches!(self.dialog, Some(Dialog::Track(..) | Dialog::Sidebar(..) | Dialog::Friend(..))),
                     })
                 );
             }
@@ -3469,6 +3472,8 @@ fn run() -> Result<()> {
                     discord_status: Default::default(),
                     discord_lyric_tick: None,
                     social: Default::default(),
+                    listening_invite_motion: Default::default(),
+                    session_panel_motion: Default::default(),
                     theater: Default::default(),
                     settings_section: SettingsSection::Audio,
                     last_preload: None,

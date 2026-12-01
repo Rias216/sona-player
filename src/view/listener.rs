@@ -413,6 +413,7 @@ pub(crate) struct ListenerView {
     tab: ProfileTab,
     friend_period: Period,
     friend_tab: ProfileTab,
+    friend_tab_motion: NavigationMotion,
     tab_motion: NavigationMotion,
     pub(crate) overview_reorder: motion::ReorderList<OverviewPanel>,
     show_time: bool,
@@ -2777,12 +2778,14 @@ impl Desk {
     pub(super) fn open_friend_profile(&mut self, peer: nostr::prelude::PublicKey) {
         self.listener_view.friend_tab = ProfileTab::Overview;
         self.listener_view.friend_period = Period::Week;
+        self.listener_view.friend_tab_motion.begin(false);
         self.navigate(Page::Friend(peer));
     }
 
     fn switch_friend_tab(&mut self, tab: ProfileTab) {
         if self.listener_view.friend_tab != tab {
             self.listener_view.friend_tab = tab;
+            self.listener_view.friend_tab_motion.begin(!self.library.data.lyrics.reduce_motion);
             self.scroll.set_offset(point(px(0.), px(0.)));
             self.main_wheel = None;
         }
@@ -4323,7 +4326,10 @@ impl Desk {
                             .child(choice.label())
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 if friend {
-                                    s.listener_view.friend_period = choice;
+                                    if s.listener_view.friend_period != choice {
+                                        s.listener_view.friend_period = choice;
+                                        s.listener_view.friend_tab_motion.begin(!s.library.data.lyrics.reduce_motion);
+                                    }
                                 } else {
                                     s.set_profile_period(choice);
                                 }
@@ -4793,7 +4799,7 @@ impl Desk {
         let finish = |body| dashboard.child(tab_motion.render(body, reduced));
         let mut body = profile_body(inset);
         if tab == ProfileTab::Friends {
-            return finish(body.child(self.render_friends(width - 2. * inset, cx)));
+            return finish(body.child(self.render_friends(width - 2. * inset, window, cx)));
         }
         let revision = self.listener_view.stats_revision;
         let stale = self.listener_view.stats.as_ref().is_none_or(|snapshot| {
@@ -5129,9 +5135,12 @@ impl Desk {
             (tab != ProfileTab::Collections).then(|| self.profile_period_filter(true, cx)),
         );
         let page = div().flex().flex_col().child(header);
+        let reduced = self.library.data.lyrics.reduce_motion;
+        let tab_motion = self.listener_view.friend_tab_motion.clone();
+        let finish = |body| page.child(tab_motion.render(body, reduced));
         let mut body = profile_body(inset);
         let Some((updated_at, profile)) = shared else {
-            return page.child(body.child(empty_panel(
+            return finish(body.child(empty_panel(
                 Icon::Clock,
                 "Waiting for profile",
                 "Listening stats will appear when this friend’s profile syncs.",
@@ -5176,7 +5185,7 @@ impl Desk {
                         "Playlist summaries will appear here.",
                     ))
                 });
-            return page.child(body.child(playlists));
+            return finish(body.child(playlists));
         }
 
         let ranking = &profile.periods[period as usize];
@@ -5425,7 +5434,7 @@ impl Desk {
                 body = body.child(history_panel);
             }
         }
-        page.child(body)
+        finish(body)
     }
 
     fn shared_profile_track_row(

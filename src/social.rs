@@ -420,6 +420,10 @@ impl Presence {
         unix_time_ms().saturating_sub(self.at) < ROOM_TTL
             && self.received.elapsed() < Duration::from_millis(ROOM_TTL)
     }
+
+    pub fn listening_in(&self, id: u64) -> bool {
+        self.room_fresh() && self.live.room == RoomSignal::Guest(id)
+    }
 }
 
 pub(crate) enum Room {
@@ -774,8 +778,9 @@ impl Desk {
         }
     }
 
-    pub(crate) fn invite_to_room(&mut self, peer: PublicKey) {
-        if matches!(self.social.room, Some(Room::Following { .. }))
+    pub(crate) fn invite_to_room(&mut self, peer: PublicKey) -> bool {
+        if !self.library.data.social.enabled
+            || matches!(self.social.room, Some(Room::Following { .. }))
             || matches!(&self.social.room, Some(Room::Hosting { id, .. })
                 if self.social.presence.get(&peer).is_some_and(|p| p.live.room == RoomSignal::Declined(*id)))
             || !self
@@ -786,13 +791,30 @@ impl Desk {
                 .get(&peer)
                 .is_some_and(Contact::mutual)
         {
-            return;
+            return false;
         }
-        let room = self.host_room();
-        if let Room::Hosting { invited, .. } = room {
-            invited.insert(peer);
+        if let Room::Hosting { invited, .. } = self.host_room()
+            && invited.insert(peer)
+        {
+            self.publish_social();
+            return true;
         }
-        self.publish_social();
+        false
+    }
+
+    pub(crate) fn cancel_room_invite(&mut self, peer: PublicKey) -> bool {
+        let Social { room, presence, .. } = &mut self.social;
+        if let Some(Room::Hosting { id, invited, link }) = room
+            && !presence.get(&peer).is_some_and(|p| p.listening_in(*id))
+            && invited.remove(&peer)
+        {
+            if invited.is_empty() && link.is_none() {
+                *room = None;
+            }
+            self.publish_social();
+            return true;
+        }
+        false
     }
 
     pub(crate) fn join_social_room(&mut self, host: PublicKey) {
@@ -886,8 +908,8 @@ impl Desk {
             return;
         };
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(magnet.uri()));
-        self.social.hint =
-            Some("Magnet link copied. Anyone with the link can join while you host.");
+        self.social.hint = None;
+        self.show_action_notice("Magnet link copied", cx);
         self.publish_social();
         cx.notify();
     }

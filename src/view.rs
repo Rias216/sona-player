@@ -25,6 +25,7 @@ use std::{
 mod artist;
 mod color_picker;
 mod friends;
+pub(crate) use friends::{ListeningInviteMotion, SessionPanelMotion};
 mod home;
 mod listener;
 mod lyrics;
@@ -166,6 +167,7 @@ fn dialog_anchor(dialog: &Dialog) -> Option<gpui::Point<Pixels>> {
     match dialog {
         Dialog::Track(_, _, point)
         | Dialog::Sidebar(_, point)
+        | Dialog::Friend(_, point)
         | Dialog::AddTo(_, point)
         | Dialog::ProfileAvatar(point)
         | Dialog::ProfileBanner(point)
@@ -173,6 +175,58 @@ fn dialog_anchor(dialog: &Dialog) -> Option<gpui::Point<Pixels>> {
         | Dialog::PlaylistEditor(_, point) => Some(*point),
         _ => None,
     }
+}
+
+fn context_menu_surface() -> Div {
+    div()
+        .rounded(px(14.))
+        .bg(linear_gradient(
+            155.,
+            linear_color_stop(rgb(mix_color(palette().card[0], palette().modal, 0.25)), 0.),
+            linear_color_stop(rgb(palette().card[1]), 1.),
+        ))
+        .border_1()
+        .border_color(rgb(mix_color(
+            mix_color(palette().border, palette().outline, 0.25),
+            palette().accent,
+            0.065,
+        )))
+        .map(|mut menu| {
+            menu.style().box_shadow = Some(vec![
+                gpui::BoxShadow {
+                    color: rgba(0x00000058).into(),
+                    offset: point(px(0.), px(3.)),
+                    blur_radius: px(10.),
+                    spread_radius: px(-1.),
+                },
+                gpui::BoxShadow {
+                    color: rgba(0x00000048).into(),
+                    offset: point(px(0.), px(12.)),
+                    blur_radius: px(32.),
+                    spread_radius: px(1.),
+                },
+            ]);
+            menu
+        })
+}
+
+fn context_menu_header() -> Div {
+    div()
+        .flex()
+        .flex_shrink_0()
+        .min_w_0()
+        .items_center()
+        .gap(px(10.))
+        .px(px(10.))
+        .py(px(9.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(palette().border))
+        .bg(linear_gradient(
+            132.,
+            linear_color_stop(rgb(mix_color(palette().card[0], palette().active, 0.28)), 0.),
+            linear_color_stop(rgb(palette().card[0]), 1.),
+        ))
 }
 
 pub(crate) struct DeskPanes {
@@ -5720,6 +5774,7 @@ impl Desk {
         let menu_position = match &dialog {
             Dialog::Track(_, _, position)
             | Dialog::Sidebar(_, position)
+            | Dialog::Friend(_, position)
             | Dialog::AddTo(_, position)
             | Dialog::ProfileAvatar(position)
             | Dialog::OverviewCardSize(_, position)
@@ -5727,65 +5782,18 @@ impl Desk {
             _ => None,
         };
         let context_menu = |id, width| {
-            div()
+            context_menu_surface()
                 .id(id)
                 .occlude()
                 .w(px(width))
-                .rounded(px(14.))
-                .bg(linear_gradient(
-                    155.,
-                    linear_color_stop(rgb(mix_color(palette().card[0], palette().modal, 0.25)), 0.),
-                    linear_color_stop(rgb(palette().card[1]), 1.),
-                ))
-                .border_1()
-                .border_color(rgb(mix_color(
-                    mix_color(palette().border, palette().outline, 0.25),
-                    palette().accent,
-                    0.065,
-                )))
                 .p(px(7.))
-                .map(|mut menu| {
-                    menu.style().box_shadow = Some(vec![
-                        gpui::BoxShadow {
-                            color: rgba(0x00000058).into(),
-                            offset: point(px(0.), px(3.)),
-                            blur_radius: px(10.),
-                            spread_radius: px(-1.),
-                        },
-                        gpui::BoxShadow {
-                            color: rgba(0x00000048).into(),
-                            offset: point(px(0.), px(12.)),
-                            blur_radius: px(32.),
-                            spread_radius: px(1.),
-                        },
-                    ]);
-                    menu
-                })
                 .flex()
                 .flex_col()
                 .gap(px(2.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         };
-        let menu_header = || {
-            div()
-                .flex()
-                .flex_shrink_0()
-                .min_w_0()
-                .items_center()
-                .gap(px(10.))
-                .px(px(10.))
-                .py(px(9.))
-                .mb(px(5.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(rgb(palette().border))
-                .bg(linear_gradient(
-                    132.,
-                    linear_color_stop(rgb(mix_color(palette().card[0], palette().active, 0.28)), 0.),
-                    linear_color_stop(rgb(palette().card[0]), 1.),
-                ))
-        };
+        let menu_header = || context_menu_header().mb(px(5.));
         let menu_heading = |title: String| {
             menu_header().child(
                 div()
@@ -5802,6 +5810,60 @@ impl Desk {
                 .border_color(rgb(palette().border))
         };
         let card: AnyElement = match dialog {
+            Dialog::Friend(peer, _) => {
+                let contact = self
+                    .library
+                    .data
+                    .social
+                    .contacts
+                    .get(&peer)
+                    .filter(|contact| self.library.data.social.enabled && contact.mutual());
+                let invite = self.friend_invite_action(peer);
+                let invite_label = contact.and_then(|_| invite.label());
+                context_menu("friend-context-menu", 240.)
+                    .child(menu_heading(
+                        contact
+                            .map_or("Friend", crate::social::Contact::name)
+                            .to_owned(),
+                    ))
+                    .when(
+                        contact.is_some() && self.page != Page::Friend(peer),
+                        |menu| {
+                            menu.child(primary_menu_action(menu_item(
+                                "friend-menu-view",
+                                "Open profile".into(),
+                                Icon::Person,
+                                palette().accent,
+                                Box::new(move |s, _| s.open_friend_profile(peer)),
+                            )))
+                        },
+                    )
+                    .when_some(invite_label, |menu, label| {
+                        menu.child(menu_item(
+                            "friend-menu-invite",
+                            label.into(),
+                            Icon::Radio,
+                            palette().text,
+                            Box::new(move |s, cx| {
+                                s.dialog = None;
+                                s.apply_friend_invite(peer, invite, cx);
+                            }),
+                        ))
+                    })
+                    .when(contact.is_some(), |menu| {
+                        menu.child(menu_divider()).child(menu_item(
+                            "friend-menu-remove",
+                            "Remove friend".into(),
+                            Icon::Trash,
+                            0xff7a7a,
+                            Box::new(move |s, cx| {
+                                s.dialog = None;
+                                s.remove_friend(peer, cx);
+                            }),
+                        ))
+                    })
+                    .into_any_element()
+            }
             Dialog::OverviewCardSize(panel, _) => {
                 use crate::library::OverviewWidth;
                 let current = self.library.data.listener.overview_width(panel);
@@ -6723,6 +6785,7 @@ impl Render for Desk {
         let invite = self.render_listening_invite(
             fullscreen_theater,
             mini_amount.unwrap_or(0.),
+            window,
             cx,
         );
         let action_notice = self.action_notice.as_ref().map(|(message, _)| {
