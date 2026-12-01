@@ -1,6 +1,8 @@
 use super::*;
-use crate::library::{Library, Listen, ListenerBanner, OverviewPanel, PlaylistCover, unix_time};
-use chrono::{DateTime, Datelike, Local, Timelike};
+use crate::library::{
+    Library, Listen, ListenerBanner, OverviewPanel, OverviewWidth, PlaylistCover, unix_time,
+};
+use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 use gpui::{Background, BorderStyle, EntityId, Point, Task, size, transparent_black};
 use std::{
     cell::{Cell, RefCell},
@@ -80,11 +82,8 @@ impl ProfileTab {
     }
 }
 
-#[derive(Clone, Copy)]
-struct OverviewDrag(OverviewPanel);
-
 impl OverviewPanel {
-    fn title(self) -> &'static str {
+    pub(super) fn title(self) -> &'static str {
         match self {
             Self::Activity => "Echo activity",
             Self::Habit => "Listening habit",
@@ -93,22 +92,6 @@ impl OverviewPanel {
             Self::Artists => "Top artists",
             Self::History => "Echo history",
         }
-    }
-}
-
-impl Render for OverviewDrag {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        home::surface()
-            .border_color(rgba(accent_rgba(0x9a)))
-            .shadow_lg()
-            .ml(px(12.))
-            .mt(px(17.))
-            .px(px(11.))
-            .py(px(6.))
-            .text_color(rgb(palette().text))
-            .text_sm()
-            .font_weight(FontWeight::MEDIUM)
-            .child(self.0.title())
     }
 }
 
@@ -426,7 +409,7 @@ pub(crate) struct ListenerView {
     period: Period,
     tab: ProfileTab,
     tab_motion: NavigationMotion,
-    overview_reordered: Option<Instant>,
+    pub(crate) overview_reorder: motion::ReorderList<OverviewPanel>,
     show_time: bool,
     history_page: usize,
     stats: Option<StatsSnapshot>,
@@ -464,6 +447,7 @@ fn profile_row_geometry() -> motion::RowGeometry {
 impl ListenerView {
     pub(crate) fn stop_tab_transition(&mut self) {
         self.tab_motion.begin(false);
+        self.overview_reorder = Default::default();
     }
 
     pub(super) fn minute_changed(&self) -> bool {
@@ -531,11 +515,12 @@ struct Stats {
     unique_tracks: usize,
     unique_artists: usize,
     seconds: u64,
+    measured_playback: bool,
     activity_start: u64,
     observed_from: Option<u64>,
     activity: [usize; ACTIVITY_BUCKETS],
     activity_seconds: [usize; ACTIVITY_BUCKETS],
-    activity_known_lengths: [usize; ACTIVITY_BUCKETS],
+    activity_measured: [bool; ACTIVITY_BUCKETS],
     activity_tracks: [usize; ACTIVITY_BUCKETS],
     activity_artists: [usize; ACTIVITY_BUCKETS],
     activity_top: [Option<TrackHighlight>; ACTIVITY_BUCKETS],
@@ -568,7 +553,7 @@ struct GenreTotals {
     echoes: usize,
     tracks: usize,
     artists: HashMap<String, (String, usize)>,
-    seconds: u64,
+    played_ms: u64,
     top_tracks: Vec<(Track, usize)>,
 }
 
@@ -653,6 +638,51 @@ fn recording_genre<'a>(library: &'a Library, id: &str) -> Option<&'a str> {
         .map(|(_, tag)| tag.as_str())
 }
 
+fn track_genre<'a>(
+    library: &'a Library,
+    track: &Track,
+    albums: &HashMap<&str, Option<&'a str>>,
+) -> Option<&'a str> {
+    let mut credits = track
+        .credit_names()
+        .map(crate::mixes::identity)
+        .filter(|key| !key.is_empty());
+    let artist_genre = |key: String| crate::mixes::artist_genres_for(&key, &library.taste).next();
+    recording_genre(library, &track.id)
+        .or_else(|| credits.next().and_then(artist_genre))
+        .or_else(|| albums.get(track.album_id.as_str()).copied().flatten())
+        .or_else(|| credits.find_map(artist_genre))
+}
+
+fn playback_boundaries(period: Period, activity_start: u64, now: u64) -> Vec<u64> {
+    let buckets = period.activity_buckets();
+    let span = now.saturating_sub(activity_start).max(1);
+    let today = local_time(now).map(|time| time.date_naive());
+    let mut boundaries: Vec<_> = (0..buckets)
+        .map(|bucket| {
+            let start = if period == Period::Week {
+                today
+                    .and_then(|date| {
+                        let date = date - chrono::Days::new((6 - bucket) as u64);
+                        let midnight = date.and_hms_opt(0, 0, 0)?;
+                        Local.from_local_datetime(&midnight).earliest().or_else(|| {
+                            Local
+                                .from_local_datetime(&(midnight + chrono::TimeDelta::hours(1)))
+                                .earliest()
+                        })
+                    })
+                    .and_then(|time| u64::try_from(time.timestamp()).ok())
+                    .unwrap_or_else(|| (now / DAY * DAY).saturating_sub((6 - bucket) as u64 * DAY))
+            } else {
+                activity_start + (span * bucket as u64).div_ceil(buckets as u64)
+            };
+            start * 1000
+        })
+        .collect();
+    boundaries.push((now + 1) * 1000);
+    boundaries
+}
+
 impl Stats {
     fn build(library: &Library, period: Period, now: u64, history_page: usize) -> Self {
         profile_scope!("listener_stats");
@@ -668,8 +698,15 @@ impl Stats {
                 first_echo = Some(item.played_at);
             }
         }
+        let first_playback = listener
+            .playback_time
+            .iter()
+            .filter(|span| span.played_ms > 0 && span.start_ms / 1000 <= now)
+            .map(|span| span.start_ms / 1000)
+            .min();
+        let first_activity = first_echo.into_iter().chain(first_playback).min();
         let activity_start = if period == Period::All {
-            first_echo.unwrap_or(now)
+            first_activity.unwrap_or(now)
         } else {
             start
         };
@@ -677,7 +714,7 @@ impl Stats {
         let activity_span = now.saturating_sub(activity_start).max(1);
         let today = local_time(now).map(|time| time.date_naive());
         stats.activity_start = activity_start;
-        stats.observed_from = first_echo.map(|first| first.max(start));
+        stats.observed_from = first_activity.map(|first| first.max(start));
         let mut tracks: HashMap<&str, [usize; ACTIVITY_BUCKETS]> = HashMap::new();
         let mut bucket_artists: [HashSet<String>; ACTIVITY_BUCKETS] = Default::default();
         for item in listener.listens.iter().rev() {
@@ -704,10 +741,7 @@ impl Stats {
                 (offset * buckets as u64 / activity_span) as usize
             };
             stats.count += 1;
-            stats.seconds += u64::from(track.duration);
             stats.activity[bucket] += 1;
-            stats.activity_seconds[bucket] += track.duration as usize;
-            stats.activity_known_lengths[bucket] += usize::from(track.duration > 0);
             if let Some(time) = local {
                 stats.hours[time.weekday().num_days_from_monday() as usize]
                     [time.hour() as usize] += 1;
@@ -720,6 +754,26 @@ impl Stats {
                 stats.latest_history.push((track.clone(), item.played_at));
             }
         }
+        let boundaries = playback_boundaries(period, activity_start, now);
+        let mut played_by_track = HashMap::<&str, u64>::new();
+        let mut activity_ms = [0_u64; ACTIVITY_BUCKETS];
+        let last = boundaries[buckets];
+        let mut total_ms = 0;
+        for span in listener.playback_time.iter() {
+            let played_ms = span.time_between(boundaries[0], last);
+            if played_ms == 0 {
+                continue;
+            }
+            total_ms += played_ms;
+            *played_by_track.entry(span.track_id.as_ref()).or_default() += played_ms;
+            for (bucket, pair) in boundaries.windows(2).enumerate() {
+                activity_ms[bucket] += span.time_between(pair[0], pair[1]);
+            }
+        }
+        stats.measured_playback = total_ms > 0;
+        stats.seconds = total_ms / 1000;
+        stats.activity_seconds = activity_ms.map(|ms| (ms / 1000) as usize);
+        stats.activity_measured = activity_ms.map(|ms| ms > 0);
         stats.unique_tracks = tracks.len();
         let mut albums = HashMap::new();
         for track in listener.tracks.values() {
@@ -772,13 +826,7 @@ impl Stats {
                     }
                 }
             }
-            let artist_genre =
-                |key: &String| crate::mixes::artist_genres_for(key, &library.taste).next();
-            let genre = recording_genre(library, id)
-                .or_else(|| credited.first().and_then(artist_genre))
-                .or_else(|| albums.get(track.album_id.as_str()).copied().flatten())
-                .or_else(|| credited.iter().skip(1).find_map(artist_genre));
-            if let Some(tag) = genre {
+            if let Some(tag) = track_genre(library, track, &albums) {
                 let genre = genres.entry(tag.to_owned()).or_default();
                 genre.echoes += count;
                 genre.tracks += 1;
@@ -789,10 +837,17 @@ impl Stats {
                         .or_insert_with(|| (artists[&key].0.name.clone(), 0));
                     entry.1 += count;
                 }
-                genre.seconds += u64::from(track.duration) * count as u64;
                 if genre.top_tracks.len() < 5 {
                     genre.top_tracks.push((track.clone(), count));
                 }
+            }
+        }
+        for (id, played_ms) in played_by_track {
+            if let Some(track) = listener.tracks.get(id)
+                && let Some(tag) = track_genre(library, track, &albums)
+                && let Some(genre) = genres.get_mut(tag)
+            {
+                genre.played_ms += played_ms;
             }
         }
         stats.unique_artists = artists.len();
@@ -818,7 +873,7 @@ impl Stats {
             for (_, genre) in stats.genres.drain(5..) {
                 other.echoes += genre.echoes;
                 other.tracks += genre.tracks;
-                other.seconds += genre.seconds;
+                other.played_ms += genre.played_ms;
                 for (key, (name, echoes)) in genre.artists {
                     other.artists.entry(key).or_insert((name, 0)).1 += echoes;
                 }
@@ -1027,16 +1082,6 @@ fn section_heading(
         )
 }
 
-fn profile_actions(action: Option<AnyElement>, grip: Option<AnyElement>) -> Option<AnyElement> {
-    match (action, grip) {
-        (Some(action), Some(grip)) => Some(
-            div().flex().items_center().gap(px(4.)).flex_shrink_0()
-                .child(action).child(grip).into_any_element(),
-        ),
-        (action, grip) => action.or(grip),
-    }
-}
-
 fn profile_inset() -> Div {
     home::inset_surface()
 }
@@ -1091,9 +1136,9 @@ fn empty_panel(icon: Icon, title: &'static str, detail: &'static str) -> Div {
 
 fn duration_label(seconds: u64) -> String {
     if seconds >= 3600 {
-        format!("{} h {} m", seconds / 3600, seconds / 60 % 60)
-    } else if seconds >= 60 || seconds == 0 {
-        format!("{} m", seconds / 60)
+        format!("{} h {} m {} s", seconds / 3600, seconds / 60 % 60, seconds % 60)
+    } else if seconds >= 60 {
+        format!("{} m {} s", seconds / 60, seconds % 60)
     } else {
         format!("{seconds} s")
     }
@@ -1531,7 +1576,7 @@ fn activity_graph(
     };
     let buckets = &series[..period.activity_buckets()];
     let peak = buckets.iter().copied().max().unwrap_or(0);
-    let unit = if show_time { 60 } else { 1 };
+    let unit = if show_time && peak >= 60 { 60 } else { 1 };
     let step = chart_step(peak.div_ceil(unit)) * unit;
     let labels: Vec<_> = match period {
         Period::Week => {
@@ -1555,6 +1600,7 @@ fn activity_graph(
     let measured = bounds.clone();
     let bucket_count = buckets.len();
     let update_hover = move |s: &mut Desk, position: Option<Point<Pixels>>, cx: &mut Context<Desk>| {
+        let position = position.filter(|_| !s.listener_view.overview_reorder.has_press());
         let next = position.and_then(|position| {
             let plot = chart_plot_bounds(bounds.get()?, true);
             if plot.size.width <= px(0.) {
@@ -1592,8 +1638,10 @@ fn activity_graph(
                     let value = (4 - tick) * step;
                     let label = if show_time && value >= 3600 && value % 3600 == 0 {
                         format!("{}h", value / 3600)
-                    } else if show_time {
+                    } else if show_time && unit == 60 {
                         format!("{}m", value / 60)
+                    } else if show_time {
+                        format!("{value}s")
                     } else {
                         count_label(value)
                     };
@@ -1627,7 +1675,7 @@ fn activity_graph(
     section_heading(
         "Echo activity",
         if show_time {
-            "Estimated time"
+            "Measured listening time"
         } else {
             "Recorded echoes"
         },
@@ -1655,7 +1703,7 @@ fn activity_graph(
                         update_hover(s, entered.then(|| window.mouse_position()), cx);
                     }))
                     .child(line_chart(buckets, step * 4, true, hovered.map(|hover| hover.index)))
-                    .when(show_time && peak == 0 && hovered.is_none(), |el| {
+                    .when(show_time && !stats.measured_playback && hovered.is_none(), |el| {
                         el.child(
                             div()
                                 .absolute()
@@ -1665,7 +1713,7 @@ fn activity_graph(
                                 .justify_center()
                                 .text_xs()
                                 .text_color(rgb(palette().muted))
-                                .child("No track lengths available"),
+                                .child("No measured playback in this period"),
                         )
                     }),
             ),
@@ -1674,21 +1722,12 @@ fn activity_graph(
     .when_some(hovered, |el, hover| {
         let index = hover.index;
         let echoes = stats.activity[index];
-        let known = stats.activity_known_lengths[index];
-        let estimate = if known == 0 && echoes > 0 {
+        let time = if !stats.activity_measured[index] && echoes > 0 {
             "—".into()
         } else {
             duration_label(stats.activity_seconds[index] as u64)
         };
-        let subtitle = if known < echoes {
-            format!(
-                "{} of period echoes · {} with known lengths",
-                share_label(echoes, stats.count),
-                count_label(known)
-            )
-        } else {
-            format!("{} of period echoes", share_label(echoes, stats.count))
-        };
+        let subtitle = format!("{} of period echoes", share_label(echoes, stats.count));
         el.child(chart_readout(
             hover.anchor,
             activity_interval(period, index, stats.activity_start, now),
@@ -1696,7 +1735,7 @@ fn activity_graph(
             palette().accent,
             [
                 ("Echoes", count_label(echoes)),
-                ("Est. time", estimate),
+                ("Listening time", time),
                 ("Tracks", count_label(stats.activity_tracks[index])),
                 ("Artists", count_label(stats.activity_artists[index])),
             ],
@@ -1713,7 +1752,7 @@ fn habit_color(echoes: usize, peak: usize) -> gpui::Rgba {
     rgba(accent_rgba(alpha))
 }
 
-fn listening_habit(stats: &Stats, period: Period, now: u64, grip: Option<AnyElement>) -> Div {
+fn listening_habit(stats: &Stats, period: Period, now: u64) -> Div {
     let days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     let subtitle = if period == Period::Week {
         "Last 7 days · local time"
@@ -1727,7 +1766,7 @@ fn listening_habit(stats: &Stats, period: Period, now: u64, grip: Option<AnyElem
         .zip(local_time(now))
         .filter(|_| peak > 0)
     else {
-        return section_heading("Listening habit", subtitle, grip).child(empty_panel(
+        return section_heading("Listening habit", subtitle, None).child(empty_panel(
             Icon::Clock,
             "No hourly activity",
             "Listening patterns appear as echoes are recorded.",
@@ -1808,7 +1847,7 @@ fn listening_habit(stats: &Stats, period: Period, now: u64, grip: Option<AnyElem
     let label_column = || div().w(px(29.)).flex_shrink_0();
     let grid_row = || div().flex().items_center().gap(px(4.));
     let band = || div().flex_1().min_w_0().flex().gap(px(2.));
-    section_heading("Listening habit", subtitle, profile_actions(Some(scale), grip)).child(
+    section_heading("Listening habit", subtitle, Some(scale)).child(
         profile_inset()
             .flex_1()
             .flex()
@@ -2011,11 +2050,11 @@ fn genre_metrics(genre: &GenreTotals) -> [(&'static str, String); 4] {
     [
         ("Echoes", count_label(genre.echoes)),
         (
-            "Est. time",
-            if genre.seconds == 0 {
+            "Listening time",
+            if genre.played_ms == 0 {
                 "—".into()
             } else {
-                duration_label(genre.seconds)
+                duration_label(genre.played_ms / 1000)
             },
         ),
         ("Tracks", count_label(genre.tracks)),
@@ -2292,7 +2331,6 @@ fn genre_graph(
     stats: &Stats,
     narrow: bool,
     selected: Option<usize>,
-    grip: Option<AnyElement>,
     cx: &Context<Desk>,
 ) -> Div {
     let total: usize = stats.genres.iter().map(|(_, genre)| genre.echoes).sum();
@@ -2315,7 +2353,7 @@ fn genre_graph(
         genre_visual(stats, if narrow { 112. } else { 132. }, total, selected, false, cx)
             .into_any_element()
     };
-    section_heading("Genre spread", description, grip)
+    section_heading("Genre spread", description, None)
         .min_h(px(202.))
         .child(content)
 }
@@ -2329,6 +2367,7 @@ fn metric(
     show_chart: bool,
 ) -> Stateful<Div> {
     let peak = values.iter().copied().max().unwrap_or(0).max(1);
+    let listening_time = label == "Listening time";
     home::surface()
         .id(label)
         .flex_1()
@@ -2337,7 +2376,7 @@ fn metric(
         .px(px(14.))
         .flex()
         .items_center()
-        .gap(px(12.))
+        .gap(px(if listening_time { 8. } else { 12. }))
         .child(
             div()
                 .size(px(36.))
@@ -2360,7 +2399,7 @@ fn metric(
                 .child(
                     div()
                         .truncate()
-                        .text_size(text_px(22.))
+                        .text_size(text_px(if listening_time { 17. } else { 22. }))
                         .line_height(px(25.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(value),
@@ -3632,6 +3671,7 @@ impl Desk {
                 MouseButton::Right,
                 cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
                     s.dialog = Some(Dialog::Track(menu_track.clone(), None, event.position));
+                    cx.stop_propagation();
                     cx.notify();
                 }),
             )
@@ -3679,7 +3719,7 @@ impl Desk {
             self.listener_view
                 .tab_motion
                 .begin(!self.library.data.lyrics.reduce_motion);
-            self.listener_view.overview_reordered = None;
+            self.listener_view.overview_reorder = Default::default();
             self.listener_view.reset_hover();
             self.listener_view.reset_list_motion();
             if self.listener_view.history_page != 0 {
@@ -3690,7 +3730,7 @@ impl Desk {
         }
     }
 
-    fn reorder_overview(&mut self, from: OverviewPanel, to: OverviewPanel) {
+    pub(super) fn reorder_overview(&mut self, from: OverviewPanel, to: OverviewPanel) {
         if self.listener_view.tab != ProfileTab::Overview || from == to {
             return;
         }
@@ -3703,35 +3743,94 @@ impl Desk {
             Arc::make_mut(&mut library.listener).overview_order = order;
             Ok(())
         }).is_some() {
-            self.listener_view.overview_reordered =
-                (!self.library.data.lyrics.reduce_motion).then(Instant::now);
             self.listener_view.reset_hover();
         }
     }
 
-    fn overview_grip(panel: OverviewPanel, cx: &Context<Self>) -> AnyElement {
-        let tooltip = format!("Drag to move {} · or focus and use arrow keys", panel.title());
+    pub(super) fn set_overview_width(&mut self, panel: OverviewPanel, width: OverviewWidth) {
+        self.edit(|library| {
+            let listener = Arc::make_mut(&mut library.listener);
+            listener.overview_full_width.retain(|&item| item != panel);
+            listener.overview_custom_width.remove(&panel);
+            match width {
+                OverviewWidth::Automatic => {}
+                OverviewWidth::Full => listener.overview_full_width.push(panel),
+                OverviewWidth::Custom(width) => {
+                    listener.overview_custom_width.insert(
+                        panel,
+                        width.clamp(OverviewWidth::MIN, OverviewWidth::MAX),
+                    );
+                }
+            }
+            Ok(())
+        });
+        self.listener_view.reset_hover();
+    }
+
+    fn overview_grip_line(color: gpui::Hsla) -> Div {
+        div().w(px(26.)).h(px(3.)).rounded_full().bg(color)
+    }
+
+    fn overview_grip_area(grip: impl IntoElement) -> Div {
+        div()
+            .absolute()
+            .top(px(2.))
+            .left_0()
+            .right_0()
+            .h(px(20.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(grip)
+    }
+
+    fn overview_grip(panel: OverviewPanel, dragging: bool, cx: &Context<Self>) -> Stateful<Div> {
+        let tooltip = format!("{} · Drag to reorder, click to resize", panel.title());
         div()
             .id(("overview-grip", panel as usize))
+            .group("overview-grip")
             .tab_index(0)
-            .size(px(23.))
+            .w(px(52.))
+            .h(px(20.))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(5.))
+            .rounded_full()
             .cursor(gpui::CursorStyle::OpenHand)
-            .hover(|el| el.bg(rgb(palette().hover)))
             .focus_visible(|el| el.bg(rgba(accent_rgba(0x38))))
-            .child(div().flex().flex_col().gap(px(2.5)).children((0..3).map(|_| {
-                div().flex().gap(px(2.5)).children((0..2).map(|_| {
-                    div().size(px(2.5)).rounded_full().bg(rgb(palette().muted))
-                }))
-            })))
-            .tooltip(move |_, cx| {
-                cx.new(|_| settings::SidebarTooltip(tooltip.clone())).into()
+            .child(
+                Self::overview_grip_line(rgba((palette().muted << 8) | 0x85).into())
+                    .when(!dragging, |line| {
+                        line.group_hover("overview-grip", |el| el.bg(rgb(palette().accent)))
+                    }),
+            )
+            .when(!dragging, |grip| {
+                grip.hover(|el| el.bg(rgb(palette().hover)))
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| settings::SidebarTooltip(tooltip.clone())).into()
+                    })
+                    .on_click(cx.listener(move |s, event: &ClickEvent, _, cx| {
+                        if !s.listener_view.overview_reorder.suppress_click() {
+                            s.dialog = Some(Dialog::OverviewCardSize(panel, event.position()));
+                            cx.notify();
+                        }
+                    }))
             })
-            .on_drag(OverviewDrag(panel), |drag, _, _, cx| cx.new(|_| *drag))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, event: &gpui::MouseDownEvent, window, _| {
+                    if !dragging {
+                        s.listener_view.overview_reorder.start(
+                            panel,
+                            event.position,
+                            &s.scroll,
+                            motion::ReorderAnchor::Pointer,
+                            window,
+                        );
+                    }
+                }),
+            )
             .on_key_down(cx.listener(move |s, event: &gpui::KeyDownEvent, window, cx| {
                 let delta = match event.keystroke.key.as_str() {
                     "left" | "up" => -1,
@@ -3742,7 +3841,8 @@ impl Desk {
                     return;
                 }
                 let order = s.library.data.listener.overview_order();
-                if let Some(index) = order.iter().position(|&item| item == panel)
+                if !s.listener_view.overview_reorder.has_press()
+                    && let Some(index) = order.iter().position(|&item| item == panel)
                     && let Some(target) = index.checked_add_signed(delta).and_then(|i| order.get(i))
                 {
                     s.reorder_overview(panel, *target);
@@ -3751,46 +3851,142 @@ impl Desk {
                 window.prevent_default();
                 cx.stop_propagation();
             }))
-            .into_any_element()
+    }
+
+    fn overview_rows(
+        widths: &[OverviewWidth],
+        wide: bool,
+        paired: bool,
+    ) -> Vec<usize> {
+        if !paired {
+            return vec![1; widths.len()];
+        }
+        if widths.iter().all(|width| *width == OverviewWidth::Automatic) {
+            return if wide { vec![3, 3] } else { vec![1, 2, 2, 1] };
+        }
+        let columns = if wide { 3_u16 } else { 2 };
+        let mut rows = Vec::new();
+        let mut count = 0;
+        let mut used = 0;
+        // Pack widths as integer fractions of the space left after the row gaps.
+        for width in widths {
+            let weight = match *width {
+                OverviewWidth::Automatic => 100,
+                OverviewWidth::Full => 100 * columns,
+                OverviewWidth::Custom(percent) => u16::from(percent) * columns,
+            };
+            if count > 0 && (used + weight > 100 * columns || count == usize::from(columns)) {
+                rows.push(std::mem::take(&mut count));
+                used = 0;
+            }
+            count += 1;
+            used += weight;
+        }
+        if count > 0 {
+            rows.push(count);
+        }
+        rows
     }
 
     fn overview_grid(
-        &self,
+        &mut self,
         mut cards: HashMap<OverviewPanel, Div>,
+        width: Pixels,
         wide: bool,
         paired: bool,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let groups: &[usize] = if wide { &[3, 3] } else if paired { &[1, 2, 2, 1] } else { &[1; 6] };
-        let mut order = self.library.data.listener.overview_order().into_iter();
-        div().flex().flex_col().gap(px(11.)).children(groups.iter().enumerate().map(|(row, &count)| {
-            div().flex().gap(px(10.)).children(order.by_ref().take(count).enumerate().map(|(column, panel)| {
-                let card = cards.remove(&panel).expect("every overview panel is rendered");
-                let tile = div()
-                    .id(("overview-drop", panel as usize))
-                    .flex()
-                    .min_w_0()
-                    .rounded(px(13.))
-                    .p(px(1.))
-                    .border_1()
-                    .border_color(transparent_black())
-                    .when(wide && row == 0 && column == 0, |el| el.w(relative(0.42)))
-                    .when(!(wide && row == 0 && column == 0), |el| el.flex_1())
-                    .drag_over(move |style, drag: &OverviewDrag, _, _| {
-                        if drag.0 == panel {
-                            style
+        let layout = self.listener_view.overview_reorder.layout(
+            self.library.data.listener.overview_order(),
+            &self.scroll,
+            self.library.data.lyrics.reduce_motion,
+            window,
+        );
+        let dragging = layout.dragging_card();
+        let listener = &self.library.data.listener;
+        let widths: Vec<_> = layout.order.iter().map(|&panel| listener.overview_width(panel)).collect();
+        let automatic = widths.iter().all(|width| *width == OverviewWidth::Automatic);
+        let groups = Self::overview_rows(&widths, wide, paired);
+        let mut order = layout.order.iter().copied().zip(widths);
+        let gap = px(10.);
+        div().flex().flex_col().gap(px(11.)).children(
+            groups.iter().enumerate().map(|(row, &count)| {
+                let available = (width - gap * count.saturating_sub(1)).max(px(0.));
+                div().flex().gap(gap).children(
+                    order.by_ref().take(count).enumerate().map(|(column, (panel, setting))| {
+                        let lead = automatic && wide && row == 0 && column == 0;
+                        let transition = layout.card(panel);
+                        let capturing = transition.is_some_and(motion::CardTransition::is_capturing);
+                        let opacity = transition.map_or(1., motion::CardTransition::card_opacity);
+                        let gap = transition.map_or(0., motion::CardTransition::gap_opacity);
+                        let card = cards
+                            .remove(&panel)
+                            .expect("every overview panel is rendered")
+                            .relative()
+                            .flex_1()
+                            .pt(px(25.))
+                            .when(opacity == 0., |card| card.invisible());
+                        let card = if let Some(capture) = transition.filter(|_| capturing) {
+                            capture.capture(card.child(Self::overview_grip_area(
+                                Self::overview_grip_line(rgb(palette().accent).into()),
+                            )))
                         } else {
-                            style.border_color(rgba(accent_rgba(0xbb))).bg(rgba(accent_rgba(0x20)))
-                        }
-                    })
-                    .on_drop(cx.listener(move |s, drag: &OverviewDrag, _, cx| {
-                        s.reorder_overview(drag.0, panel);
-                        cx.notify();
-                    }))
-                    .child(card.flex_1());
-                motion::snap_tile(("overview-panel", panel as usize), self.listener_view.overview_reordered, tile)
-            }))
-        }))
+                            motion::panel_fade(
+                                motion::pointer_events(card, !dragging && transition.is_none()),
+                                opacity,
+                            )
+                        };
+                        let tile = div()
+                            .relative()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .when(!dragging && transition.is_none(), |tile| {
+                                tile.on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
+                                        s.dialog = Some(Dialog::OverviewCardSize(panel, event.position));
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                )
+                            })
+                            .child(card)
+                            .when(gap > 0., |tile| {
+                                tile.child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .rounded(px(11.))
+                                        .border_1()
+                                        .border_color(rgba(accent_rgba(0x42)))
+                                        .bg(rgba(accent_rgba(0x0a)))
+                                        .opacity(gap),
+                                )
+                            })
+                            .child(
+                                Self::overview_grip_area(Self::overview_grip(
+                                    panel, dragging || transition.is_some(), cx,
+                                ))
+                                .opacity(if capturing { 0. } else { opacity }),
+                            )
+                            .when_some(transition.filter(|_| !capturing), |tile, motion| {
+                                tile.child(motion.overlay(&self.scroll))
+                            });
+                        let slot = div().flex().min_w_0();
+                        let slot = match setting {
+                            OverviewWidth::Custom(percent) if paired => {
+                                slot.w(available * (f32::from(percent) / 100.)).flex_shrink_0()
+                            }
+                            _ if lead => slot.w(relative(0.42)),
+                            _ => slot.flex_1(),
+                        };
+                        slot.child(layout.item(("overview-panel", panel as usize), panel, tile))
+                    }),
+                )
+            }),
+        )
     }
 
     fn set_profile_period(&mut self, period: Period) {
@@ -4284,7 +4480,7 @@ impl Desk {
     fn profile_empty(&self, has_history: bool, cx: &Context<Self>) -> Div {
         let (title, detail, action) = if has_history {
             (
-                "No echoes in this period",
+                "No listening activity in this period",
                 "Choose a wider date range to see your listening history.".to_owned(),
                 "View all time",
             )
@@ -4292,7 +4488,7 @@ impl Desk {
             (
                 "Your listening starts here",
                 format!(
-                    "Play a track for at least {} seconds to record your first echo and start building your listening stats.",
+                    "Listening time starts as audio plays. A track becomes an echo after {} seconds.",
                     crate::player::MIN_LISTEN_SECONDS
                 ),
                 "Browse music",
@@ -4377,7 +4573,6 @@ impl Desk {
         };
         let tab = self.listener_view.tab;
         let overview = tab == ProfileTab::Overview;
-        let grip = |panel, cx: &Context<Self>| overview.then(|| Self::overview_grip(panel, cx));
         let heading = self.profile_heading(width, inset, cx);
         let dashboard = div().flex().flex_col().child(heading);
         let finish = |body| dashboard.child(tab_motion.render(body, reduced));
@@ -4395,7 +4590,8 @@ impl Desk {
         });
         if tab != ProfileTab::Collections && stale && self.listener_view.stats_work.is_none() {
             let page = self.listener_view.history_page;
-            if self.library.data.listener.listens.len() > 4096 {
+            let listener = &self.library.data.listener;
+            if listener.listens.len() + listener.playback_time.len() > 4096 {
                 let library = self.library.data.clone();
                 self.listener_view.stats_work = Some(cx.spawn(async move |weak, cx| {
                     let (stats, page) = cx.background_executor()
@@ -4433,7 +4629,7 @@ impl Desk {
         let period = snapshot.period;
         let chart_time = snapshot.at;
         let history_page = snapshot.history_page;
-        if stats.count == 0 {
+        if stats.count == 0 && !stats.measured_playback {
             if tab == ProfileTab::Library {
                 body = body.child(self.profile_shortcuts(tab, compact, wide, window, cx));
             }
@@ -4450,10 +4646,22 @@ impl Desk {
         };
         if overview {
             let show_chart = width >= 1040. || (width >= 480. && !paired);
-            let listen_time = if stats.seconds == 0 && stats.count > 0 {
+            let listen_time = if !stats.measured_playback {
                 "—".to_owned()
+            } else if stats.seconds >= 3600 {
+                format!(
+                    "{}:{:02}:{:02}",
+                    stats.seconds / 3600,
+                    stats.seconds / 60 % 60,
+                    stats.seconds % 60
+                )
             } else {
-                duration_label(stats.seconds)
+                timestamp(stats.seconds as f64)
+            };
+            let listen_detail = if stats.measured_playback {
+                format!("{} measured from playback", duration_label(stats.seconds))
+            } else {
+                "Listening time is recorded as audio plays.".into()
             };
             let metric_data = [
                 (
@@ -4494,17 +4702,11 @@ impl Desk {
                         value,
                         &values[..bucket_count],
                         bars,
-                        show_chart,
+                        show_chart && (label != "Listening time" || width >= 1260.),
                     )
                     .when(label == "Listening time", |el| {
-                        el.tooltip(|_, cx| {
-                            cx.new(|_| {
-                                settings::SidebarTooltip(
-                                    "Estimated from known track lengths".into(),
-                                )
-                            })
-                            .into()
-                        })
+                        let detail = listen_detail.clone();
+                        el.tooltip(move |_, cx| cx.new(|_| settings::SidebarTooltip(detail.clone())).into())
                     })
                 });
             let columns = if paired { 4 } else { 2 };
@@ -4518,7 +4720,7 @@ impl Desk {
         }
         let show_time = self.listener_view.show_time;
         let toggle = || {
-            let switch = div()
+            div()
                 .flex_shrink_0()
                 .p(px(2.))
                 .rounded(px(8.))
@@ -4573,8 +4775,7 @@ impl Desk {
                                 }))
                         },
                     )))
-                .into_any_element();
-            profile_actions(Some(switch), grip(OverviewPanel::Activity, cx)).unwrap()
+                .into_any_element()
         };
         let activity_hover = self.listener_view.activity_hover;
         let mut overview_cards = HashMap::new();
@@ -4599,8 +4800,8 @@ impl Desk {
                         .iter()
                         .position(|(name, _)| *name == preview.selected)
                 });
-            let genres = genre_graph(&stats, width < 1260. && wide, selected_genre, grip(OverviewPanel::Genres, cx), cx);
-            let habit = listening_habit(&stats, period, chart_time, grip(OverviewPanel::Habit, cx));
+            let genres = genre_graph(&stats, width < 1260. && wide, selected_genre, cx);
+            let habit = listening_habit(&stats, period, chart_time);
             if overview {
                 overview_cards.extend([
                     (OverviewPanel::Activity, activity),
@@ -4644,11 +4845,8 @@ impl Desk {
             let tracks = section_heading(
                 "Top tracks",
                 "Echoes per song",
-                profile_actions(
-                    (overview && stats.tracks.len() > row_limit)
-                        .then(|| self.profile_more(ProfileTab::Library, "profile-more-tracks", cx)),
-                    grip(OverviewPanel::Tracks, cx),
-                ),
+                (overview && stats.tracks.len() > row_limit)
+                    .then(|| self.profile_more(ProfileTab::Library, "profile-more-tracks", cx)),
             )
             .flex_1()
             .child(track_rows);
@@ -4682,11 +4880,8 @@ impl Desk {
             let artists = section_heading(
                 "Top artists",
                 "Includes credited collaborators",
-                profile_actions(
-                    (overview && stats.artists.len() > row_limit)
-                        .then(|| self.profile_more(ProfileTab::Insights, "profile-more-artists", cx)),
-                    grip(OverviewPanel::Artists, cx),
-                ),
+                (overview && stats.artists.len() > row_limit)
+                    .then(|| self.profile_more(ProfileTab::Insights, "profile-more-artists", cx)),
             )
             .flex_1()
             .child(artist_rows)
@@ -4707,7 +4902,9 @@ impl Desk {
             let history = self.profile_history(&stats, history_page, overview, now, window, cx);
             if overview {
                 overview_cards.insert(OverviewPanel::History, history);
-                body = body.child(self.overview_grid(overview_cards, wide, paired, cx));
+                body = body.child(self.overview_grid(
+                    overview_cards, px(width - 2. * inset), wide, paired, window, cx,
+                ));
             } else {
                 body = body.child(history);
             }
@@ -4764,11 +4961,8 @@ impl Desk {
         let mut history = section_heading(
             "Echo history",
             "Most recent first",
-            profile_actions(
-                (overview && stats.count > PROFILE_PREVIEW_ROWS)
-                    .then(|| self.profile_more(ProfileTab::Activity, "profile-more-history", cx)),
-                overview.then(|| Self::overview_grip(OverviewPanel::History, cx)),
-            ),
+            (overview && stats.count > PROFILE_PREVIEW_ROWS)
+                .then(|| self.profile_more(ProfileTab::Activity, "profile-more-history", cx)),
         )
         .child(rows);
         let history_pages = stats.count.div_ceil(HISTORY_PAGE);

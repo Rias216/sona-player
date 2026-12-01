@@ -93,7 +93,7 @@ impl Desk {
 
     pub(crate) fn discord_status_text(&self) -> &'static str {
         if !self.library.data.discord.enabled {
-            return "Off · Show Spotify-style listening activity.";
+            return "Off · Show what you’re listening to on Discord.";
         }
         if matches!(self.state.status.as_str(), "Paused" | "Player asleep") {
             return "Paused · Your activity is hidden.";

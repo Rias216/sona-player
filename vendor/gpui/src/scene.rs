@@ -213,6 +213,84 @@ impl Scene {
         }
     }
 
+    pub(crate) fn replay_scaled(
+        &mut self,
+        source: &Scene,
+        scale: f32,
+        offset: Point<ScaledPixels>,
+        clip: Bounds<ScaledPixels>,
+        opacity: f32,
+    ) {
+        let project = |bounds: Bounds<ScaledPixels>| bounds.map(|px| px * scale) + offset;
+        let mut transform = TransformationMatrix::unit();
+        transform.rotation_scale = [[scale, 0.], [0., scale]];
+        transform.translation = [offset.x.0, offset.y.0];
+        let mut inverse = TransformationMatrix::unit();
+        inverse.rotation_scale = [[scale.recip(), 0.], [0., scale.recip()]];
+        inverse.translation = [-offset.x.0 / scale, -offset.y.0 / scale];
+
+        for operation in &source.paint_operations {
+            let mut primitive = match operation {
+                PaintOperation::Primitive(primitive) => primitive.clone(),
+                PaintOperation::Path(id) => {
+                    Primitive::Path(source.paths[source.path_indices[id.0]].clone())
+                }
+                PaintOperation::StartLayer(bounds) => {
+                    self.push_layer(project(*bounds).intersect(&clip));
+                    continue;
+                }
+                PaintOperation::EndLayer => {
+                    self.pop_layer();
+                    continue;
+                }
+            };
+            let (bounds, mask) = match &mut primitive {
+                Primitive::Shadow(shadow) => {
+                    shadow.blur_radius *= scale;
+                    shadow.corner_radii = shadow.corner_radii.map(|px| *px * scale);
+                    shadow.color = shadow.color.opacity(opacity);
+                    (&mut shadow.bounds, &mut shadow.content_mask)
+                }
+                Primitive::Quad(quad) => {
+                    quad.corner_radii = quad.corner_radii.map(|px| *px * scale);
+                    quad.border_widths = quad.border_widths.map(|px| *px * scale);
+                    quad.background = quad.background.opacity(opacity);
+                    quad.border_color = quad.border_color.opacity(opacity);
+                    (&mut quad.bounds, &mut quad.content_mask)
+                }
+                Primitive::Path(path) => {
+                    for vertex in &mut path.vertices {
+                        vertex.xy_position = vertex.xy_position * scale + offset;
+                    }
+                    path.color = path.color.opacity(opacity);
+                    (&mut path.bounds, &mut path.content_mask)
+                }
+                Primitive::Underline(underline) => {
+                    underline.thickness *= scale;
+                    underline.color = underline.color.opacity(opacity);
+                    (&mut underline.bounds, &mut underline.content_mask)
+                }
+                Primitive::MonochromeSprite(sprite) => {
+                    if sprite.transformation != TransformationMatrix::unit() {
+                        sprite.transformation =
+                            transform.compose(sprite.transformation).compose(inverse);
+                    }
+                    sprite.color = sprite.color.opacity(opacity);
+                    (&mut sprite.bounds, &mut sprite.content_mask)
+                }
+                Primitive::PolychromeSprite(sprite) => {
+                    sprite.corner_radii = sprite.corner_radii.map(|px| *px * scale);
+                    sprite.opacity *= opacity;
+                    (&mut sprite.bounds, &mut sprite.content_mask)
+                }
+                Primitive::Surface(surface) => (&mut surface.bounds, &mut surface.content_mask),
+            };
+            *bounds = project(*bounds);
+            mask.bounds = project(mask.bounds).intersect(&clip);
+            self.insert_primitive(primitive);
+        }
+    }
+
     pub fn finish(&mut self) {
         self.shadows.sort_by_key(|shadow| shadow.order);
         self.quads.sort_by_key(|quad| quad.order);

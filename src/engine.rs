@@ -1411,6 +1411,8 @@ struct RingState {
     volume: f32,
     seek_base_secs: f64,
     rendered_frames: u64,
+    // Audio submitted for this source, independent of seeks and media position.
+    listening_frames: u64,
     duration_secs: f64,
     eof: bool,
     seeking: bool,
@@ -1483,6 +1485,7 @@ impl AudioEngine {
                 volume: 1.0,
                 seek_base_secs: 0.0,
                 rendered_frames: 0,
+                listening_frames: 0,
                 duration_secs: 0.0,
                 eof: false,
                 seeking: false,
@@ -1891,6 +1894,12 @@ impl AudioEngine {
         }
     }
 
+    pub fn listened_seconds(&self, generation: u64) -> Option<f64> {
+        let state = self.shared.0.lock().unwrap();
+        (state.generation == generation)
+            .then(|| state.listening_frames as f64 / f64::from(self.mix.sample_rate))
+    }
+
     pub fn seek(&self, target_secs: f64) {
         let mut g = self.shared.0.lock().unwrap();
         g.pcm.clear();
@@ -1945,6 +1954,7 @@ impl AudioEngine {
             g.volume = volume;
             g.seek_base_secs = prepared.start_secs;
             g.rendered_frames = 0;
+            g.listening_frames = 0;
             g.duration_secs = prepared.duration;
             g.eof = false;
             g.seeking = false;
@@ -1993,6 +2003,7 @@ impl AudioEngine {
             g.volume = volume.clamp(0.0, 2.0) as f32;
             g.seek_base_secs = start_secs.max(0.0);
             g.rendered_frames = 0;
+            g.listening_frames = 0;
             g.duration_secs = meta_duration.unwrap_or(0.0);
             g.eof = false;
             g.seeking = false;
@@ -2028,6 +2039,7 @@ impl AudioEngine {
             g.volume = volume.clamp(0.0, 2.0) as f32;
             g.seek_base_secs = start_secs.max(0.0);
             g.rendered_frames = 0;
+            g.listening_frames = 0;
             g.duration_secs = 0.0;
             g.eof = false;
             g.seeking = false;
@@ -2420,7 +2432,9 @@ fn fill_wasapi_buffer(
                     }
                     let before = g.pcm.len();
                     g.pcm.drain(..take_floats);
-                    let _ = sess.render.ReleaseBuffer(take_frames, 0);
+                    if sess.render.ReleaseBuffer(take_frames, 0).is_ok() {
+                        g.listening_frames += u64::from(take_frames);
+                    }
                     sess.queued_generation = Some(generation);
                     g.rendered_frames += take_frames as u64;
                     if !g.started_notified {

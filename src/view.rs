@@ -33,7 +33,9 @@ mod theme;
 pub(crate) use color_picker::{ThemePicker, ThemePickerMotion};
 pub(crate) use home::{HomeMotion, LibraryIndex};
 pub(crate) use listener::{BannerCrop, ListenerView};
-pub(crate) use motion::{MeasuredReveal, NavigationMotion, PopupHeight, Reveal, Tween, WheelMotion};
+pub(crate) use motion::{
+    MeasuredReveal, NavigationMotion, PopupHeight, ReorderList, Reveal, Tween, WheelMotion,
+};
 pub(crate) use theme::ThemeMotion;
 use home::{labeled_tile, song_count};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -166,6 +168,7 @@ fn dialog_anchor(dialog: &Dialog) -> Option<gpui::Point<Pixels>> {
         | Dialog::AddTo(_, point)
         | Dialog::ProfileAvatar(point)
         | Dialog::ProfileBanner(point)
+        | Dialog::OverviewCardSize(_, point)
         | Dialog::PlaylistEditor(_, point) => Some(*point),
         _ => None,
     }
@@ -313,14 +316,11 @@ struct QueueDrag {
     source: (usize, usize),
     target: (usize, usize),
     id: String,
-    start: Point<Pixels>,
-    pointer: Point<Pixels>,
+    pointer: motion::DragPointer,
     grab_offset: Pixels,
     section_tops: [Pixels; 2],
     counts: [usize; 2],
     top: Pixels,
-    active: bool,
-    last_frame: Instant,
 }
 
 impl QueueDrag {
@@ -332,7 +332,7 @@ impl QueueDrag {
         let height = px(TRACK_ROW_HEIGHT);
         let viewport_top = -scroll.offset().y;
         let viewport_end = viewport_top + (scroll.bounds().size.height - height).max(px(0.));
-        let y = self.pointer.y - scroll.bounds().top() + viewport_top;
+        let y = self.pointer.position.y - scroll.bounds().top() + viewport_top;
         let first = usize::from(self.counts[0] == 0);
         let last = usize::from(self.counts[1] > 0);
         let end = (self.section_tops[last] + height * (self.counts[last] - 1))
@@ -987,7 +987,7 @@ fn visible_track_rows(
 
 impl Desk {
     fn finish_drag(&mut self, position: Point<Pixels>, window: &Window) -> bool {
-        if self.finish_queue_drag(position) {
+        if self.finish_queue_drag(position) || self.finish_reorder_drag(position, window) {
             return true;
         }
         match self.drag.take() {
@@ -1016,6 +1016,57 @@ impl Desk {
             None => return false,
         }
         true
+    }
+
+    fn finish_reorder_drag(&mut self, position: Point<Pixels>, window: &Window) -> bool {
+        let (dragged, change) = self
+            .listener_view
+            .overview_reorder
+            .finish(position, &self.scroll, window);
+        if dragged {
+            if self.page == Page::Profile && let Some((from, to)) = change {
+                self.reorder_overview(from, to);
+            }
+            return true;
+        }
+        let (dragged, change) = self
+            .sidebar_reorder
+            .finish(position, &self.sidebar_scroll, window);
+        if dragged {
+            if let Some((from, to)) = change {
+                self.reorder_sidebar(from, to);
+            }
+            return true;
+        }
+        let (dragged, change) = self
+            .sidebar_settings_reorder
+            .finish(position, &self.scroll, window);
+        if self.page == Page::Settings && self.settings_section == SettingsSection::Appearance
+            && let Some((from, to)) = change
+        {
+            self.reorder_sidebar(from, to);
+        }
+        dragged
+    }
+
+    fn move_reorder_pointer(&mut self, event: &gpui::MouseMoveEvent, cx: &mut Context<Self>) -> bool {
+        if let Some(redraw) = self.sidebar_reorder.move_pointer(event) {
+            if redraw {
+                App::notify(cx, self.panes.sidebar.entity_id());
+            }
+            return true;
+        }
+        let overview = self.listener_view.overview_reorder.move_pointer(event);
+        if overview == Some(true) {
+            self.listener_view.reset_hover();
+        }
+        if let Some(redraw) = overview.or_else(|| self.sidebar_settings_reorder.move_pointer(event)) {
+            if redraw {
+                App::notify(cx, self.panes.main.entity_id());
+            }
+            return true;
+        }
+        false
     }
 
     fn artist_links(
@@ -1306,7 +1357,10 @@ impl Desk {
                     )
                 },
             )
-            .on_click(cx.listener(move |s, _, window, cx| {
+            .on_click(cx.listener(move |s, event: &ClickEvent, window, cx| {
+                if matches!(event, ClickEvent::Mouse(_)) && s.sidebar_reorder.suppress_click() {
+                    return;
+                }
                 s.navigate(page);
                 if page == Page::Search {
                     s.open_search(window);
@@ -1351,7 +1405,10 @@ impl Desk {
                         .opacity(if dimmed { label_alpha * 0.55 } else { label_alpha }),
                 )
             })
-            .on_click(cx.listener(move |s, _, _, cx| {
+            .on_click(cx.listener(move |s, event: &ClickEvent, _, cx| {
+                if matches!(event, ClickEvent::Mouse(_)) && s.sidebar_reorder.suppress_click() {
+                    return;
+                }
                 s.navigate(page);
                 cx.notify();
             }))
@@ -2104,7 +2161,7 @@ impl Desk {
         let page = self.page;
         let lifted = page == Page::Queue
             && self.queue_motion.drag.as_ref().is_some_and(|drag| {
-                drag.active && drag.id == track.id && drag.source_index() == i
+                drag.pointer.active && drag.id == track.id && drag.source_index() == i
             });
         // A second copy of the current song in the queue is a different entry.
         let is_current = page != Page::Queue && self.is_current_track(&track.id);
@@ -2182,7 +2239,7 @@ impl Desk {
             }))
             .on_click(cx.listener(move |s, _, _, cx| {
                 if page == Page::Queue && (s.queue_motion.cancelled_press
-                    || s.queue_motion.drag.as_ref().is_some_and(|drag| drag.active))
+                    || s.queue_motion.drag.as_ref().is_some_and(|drag| drag.pointer.active))
                 {
                     return;
                 }
@@ -3365,14 +3422,11 @@ impl Desk {
             source: (section, row),
             target: (section, row),
             id: track.id.clone(),
-            start: position,
-            pointer: position,
+            pointer: motion::DragPointer::new(position),
             grab_offset: position.y - self.scroll.bounds().top() - self.scroll.offset().y - top,
             section_tops: self.track_rows_top.map(|top| top.unwrap_or_default()),
             counts,
             top,
-            active: false,
-            last_frame: Instant::now(),
         });
     }
 
@@ -3390,11 +3444,11 @@ impl Desk {
         let Some(mut drag) = self.queue_motion.drag.take() else {
             return false;
         };
-        if !drag.active {
+        if !drag.pointer.active {
             return false;
         }
         if self.scroll.bounds().contains(&position) && self.queue_drag_is_valid(&drag) {
-            drag.pointer = position;
+            drag.pointer.position = position;
             drag.locate(&self.scroll);
             let to = drag.target.0 * drag.counts[0] + drag.target.1;
             if let Some(target) = self.track_at(Page::Queue, to) {
@@ -3427,26 +3481,10 @@ impl Desk {
         {
             self.cancel_queue_drag();
         }
-        let Some(drag) = self.queue_motion.drag.as_mut().filter(|drag| drag.active) else {
+        let Some(drag) = self.queue_motion.drag.as_mut().filter(|drag| drag.pointer.active) else {
             return;
         };
-        let now = Instant::now();
-        let dt = now.duration_since(drag.last_frame).as_secs_f32().min(0.05);
-        drag.last_frame = now;
-        let bounds = self.scroll.bounds();
-        if drag.pointer.x >= bounds.left() && drag.pointer.x <= bounds.right() {
-            let edge = px(48.);
-            let up = (1. - (drag.pointer.y - bounds.top()) / edge).clamp(0., 1.);
-            let down = (1. - (bounds.bottom() - drag.pointer.y) / edge).clamp(0., 1.);
-            let mut offset = self.scroll.offset();
-            let next = (offset.y + px(620.) * ((up - down) * dt))
-                .clamp(-self.scroll.max_offset().height, px(0.));
-            if next != offset.y {
-                offset.y = next;
-                self.scroll.set_offset(offset);
-                window.request_animation_frame();
-            }
-        }
+        drag.pointer.scroll_at_edge(&self.scroll, window);
         drag.locate(&self.scroll);
     }
 
@@ -3690,7 +3728,7 @@ impl Desk {
             *occurrence += 1;
             (key, track.clone())
         });
-        let drag = self.queue_motion.drag.as_ref().filter(|drag| drag.active);
+        let drag = self.queue_motion.drag.as_ref().filter(|drag| drag.pointer.active);
         let section_top = self.track_rows_top[section].unwrap_or_default();
         let position = |index| drag.map_or((height * index, false), |drag| {
             drag.position(section, index, section_top)
@@ -3705,7 +3743,7 @@ impl Desk {
             &motion::RowGeometry {
                 height,
                 gap: px(0.),
-                duration: 0.24,
+                duration: motion::REORDER_DURATION,
             },
             Some(height * range.start..height * range.end),
             reduced,
@@ -3774,6 +3812,8 @@ impl Desk {
         if !coarse
             || self.library.data.lyrics.reduce_motion
             || self.queue_motion.drag.is_some()
+            || self.listener_view.overview_reorder.has_press()
+            || self.sidebar_settings_reorder.has_press()
             || limit <= px(0.)
         {
             self.main_wheel = None;
@@ -5550,6 +5590,23 @@ impl Desk {
         let scope = self.dialog_keys.scope.clone();
         let scroll = self.dialog_keys.scroll.clone();
         let track_scroll = matches!(dialog, Dialog::Track(..) | Dialog::Sidebar(..));
+        let next_scroll_row = Cell::new(1);
+        let scroll_row = || {
+            track_scroll.then(|| {
+                let index = next_scroll_row.get();
+                next_scroll_row.set(index + 1);
+                index
+            })
+        };
+        let menu_divider = || {
+            scroll_row();
+            div()
+                .flex_shrink_0()
+                .mx(px(9.))
+                .my(px(4.))
+                .h(px(1.))
+                .bg(rgb(palette().border))
+        };
         let register = |id: ElementId, button: Stateful<Div>, scroll_index| {
             if !interactive {
                 return button;
@@ -5569,7 +5626,7 @@ impl Desk {
                 .border_color(rgba(0x00000000))
                 .focus_visible(|style| {
                     style
-                        .border_color(rgb(palette().accent))
+                        .border_color(rgb(mix_color(palette().outline, palette().text, 0.45)))
                         .bg(rgb(palette().hover))
                 })
         };
@@ -5579,26 +5636,53 @@ impl Desk {
              kind: Icon,
              accent: u32,
              on_click: Box<dyn Fn(&mut Self, &mut Context<Self>)>| {
-                // Track and sidebar menus have a single header before their actions.
-                let scroll_index = track_scroll.then(|| items.borrow().len() + 1);
+                let scroll_index = scroll_row();
+                let label_color = if accent == palette().accent {
+                    palette().text
+                } else if accent == 0xff7a7a {
+                    mix_color(palette().text, accent, 0.65)
+                } else {
+                    accent
+                };
+                let icon_color = if accent == palette().text {
+                    palette().muted
+                } else {
+                    mix_color(palette().muted, accent, 0.42)
+                };
                 register(
                     id.into(),
                     div()
                         .id(id)
-                        .px_3()
-                        .py_2p5()
+                        .px(px(7.))
+                        .h(px(38.))
                         .flex_shrink_0()
-                        .rounded_md()
+                        .rounded(px(8.))
                         .flex()
                         .items_center()
-                        .gap_3()
+                        .gap(px(10.))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgba(0xffffff14)))
-                        .child(draw_icon(kind, 16., rgb(accent).into()))
+                        .hover(|style| {
+                            style.bg(rgb(mix_color(palette().hover, palette().accent, 0.035)))
+                                .border_color(rgb(palette().border))
+                        })
                         .child(
                             div()
-                                .text_sm()
-                                .text_color(rgb(accent))
+                                .size(px(26.))
+                                .rounded(px(6.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(rgb(mix_color(palette().card[0], palette().outline, 0.15)))
+                                .child(draw_icon(kind, 15., rgb(icon_color).into())),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(text_px(14.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(label_color))
                                 .truncate()
                                 .child(label),
                         )
@@ -5616,29 +5700,192 @@ impl Desk {
             | Dialog::Sidebar(_, position)
             | Dialog::AddTo(_, position)
             | Dialog::ProfileAvatar(position)
+            | Dialog::OverviewCardSize(_, position)
             | Dialog::ProfileBanner(position) => Some(*position),
             _ => None,
         };
-        let profile_menu = |id| {
+        let context_menu = |id, width| {
             div()
                 .id(id)
                 .occlude()
-                .w(px(228.))
+                .w(px(width))
+                .rounded(px(14.))
+                .bg(linear_gradient(
+                    155.,
+                    linear_color_stop(rgb(mix_color(palette().card[0], palette().modal, 0.25)), 0.),
+                    linear_color_stop(rgb(palette().card[1]), 1.),
+                ))
+                .border_1()
+                .border_color(rgb(mix_color(
+                    mix_color(palette().border, palette().outline, 0.25),
+                    palette().accent,
+                    0.065,
+                )))
+                .p(px(7.))
+                .map(|mut menu| {
+                    menu.style().box_shadow = Some(vec![
+                        gpui::BoxShadow {
+                            color: rgba(0x00000058).into(),
+                            offset: point(px(0.), px(3.)),
+                            blur_radius: px(10.),
+                            spread_radius: px(-1.),
+                        },
+                        gpui::BoxShadow {
+                            color: rgba(0x00000048).into(),
+                            offset: point(px(0.), px(12.)),
+                            blur_radius: px(32.),
+                            spread_radius: px(1.),
+                        },
+                    ]);
+                    menu
+                })
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        };
+        let menu_header = || {
+            div()
+                .flex()
+                .flex_shrink_0()
+                .min_w_0()
+                .items_center()
+                .gap(px(10.))
+                .px(px(10.))
+                .py(px(9.))
+                .mb(px(5.))
                 .rounded(px(8.))
-                .bg(rgb(palette().modal))
                 .border_1()
                 .border_color(rgb(palette().border))
-                .p_2()
-                .shadow_2xl()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .bg(linear_gradient(
+                    132.,
+                    linear_color_stop(rgb(mix_color(palette().card[0], palette().active, 0.28)), 0.),
+                    linear_color_stop(rgb(palette().card[0]), 1.),
+                ))
+        };
+        let menu_heading = |title: String| {
+            menu_header().child(
+                div()
+                    .min_w_0()
+                    .text_size(text_px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette().heading))
+                    .truncate()
+                    .child(title),
+            )
+        };
+        let primary_menu_action = |row: Stateful<Div>| {
+            row.bg(rgb(mix_color(palette().card[0], palette().active, 0.35)))
+                .border_color(rgb(palette().border))
         };
         let card: AnyElement = match dialog {
-            Dialog::ProfileAvatar(_) => profile_menu("profile-avatar-menu")
+            Dialog::OverviewCardSize(panel, _) => {
+                use crate::library::OverviewWidth;
+                let current = self.library.data.listener.overview_width(panel);
+                let custom = match current {
+                    OverviewWidth::Custom(percent) => Some(percent),
+                    _ => None,
+                };
+                let choices = [
+                    ("overview-size-auto", "Automatic width", Icon::Grid, OverviewWidth::Automatic),
+                    ("overview-size-full", "Full width", Icon::Maximize(false), OverviewWidth::Full),
+                    (
+                        "overview-size-custom",
+                        "Custom width",
+                        Icon::Settings,
+                        OverviewWidth::Custom(custom.unwrap_or(OverviewWidth::DEFAULT_CUSTOM)),
+                    ),
+                ];
+                context_menu("overview-card-size", 218.)
+                    .child(menu_heading(panel.title().into()))
+                    .children(choices.map(|(id, label, icon, width)| {
+                        let selected = current == width;
+                        let color = if selected { palette().accent } else { palette().text };
+                        menu_item(
+                            id, label.into(), icon, color,
+                            Box::new(move |s, _| {
+                                if !matches!(width, OverviewWidth::Custom(_)) {
+                                    s.dialog = None;
+                                }
+                                if !selected {
+                                    s.set_overview_width(panel, width);
+                                }
+                            }),
+                        )
+                        .when(selected, |row| {
+                            primary_menu_action(row)
+                                .child(draw_icon(Icon::Check, 14., rgb(palette().muted).into()))
+                        })
+                    }))
+                    .when_some(custom, |menu, percent| {
+                        let step = |id: &'static str, label: &'static str, value: u8| {
+                            let enabled = value != percent;
+                            let button = div()
+                                .id(id)
+                                .size(px(30.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .bg(rgb(palette().pill))
+                                .text_size(text_px(17.))
+                                .text_color(rgb(if enabled { palette().text } else { palette().dim }))
+                                .child(label);
+                            if enabled {
+                                register(
+                                    id.into(),
+                                    button
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(rgb(palette().hover)))
+                                        .on_click(cx.listener(move |s, _, _, cx| {
+                                            s.set_overview_width(panel, OverviewWidth::Custom(value));
+                                            cx.notify();
+                                        })),
+                                    None,
+                                )
+                            } else {
+                                button
+                            }
+                        };
+                        menu.child(
+                            div()
+                                .rounded(px(8.))
+                                .bg(rgb(palette().panel))
+                                .border_1()
+                                .border_color(rgb(palette().border))
+                                .mx(px(3.))
+                                .mt(px(3.))
+                                .p(px(5.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(step(
+                                    "overview-width-decrease", "−",
+                                    percent.saturating_sub(OverviewWidth::STEP).max(OverviewWidth::MIN),
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(text_px(15.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette().text))
+                                        .child(format!("{percent}%")),
+                                )
+                                .child(step(
+                                    "overview-width-increase", "+",
+                                    (percent + OverviewWidth::STEP).min(OverviewWidth::MAX),
+                                )),
+                        )
+                    })
+                    .into_any_element()
+            }
+            Dialog::ProfileAvatar(_) => context_menu("profile-avatar-menu", 228.)
+                .child(menu_heading("Profile picture".into()))
                 .child(menu_item(
                     "profile-photo-remove",
                     "Remove picture".into(),
                     Icon::Trash,
-                    palette().text,
+                    0xff7a7a,
                     Box::new(|s, _| {
                         s.remove_listener_avatar();
                         s.dialog = None;
@@ -5670,8 +5917,8 @@ impl Desk {
                         }),
                     )
                 };
-                profile_menu("profile-banner-menu")
-                    .w(px(270.))
+                context_menu("profile-banner-menu", 270.)
+                    .child(menu_heading("Profile banner".into()))
                     .child(style_item(
                         "profile-use-collage",
                         "Listening amalgamation",
@@ -5692,7 +5939,7 @@ impl Desk {
                             ListenerBanner::Uploaded,
                         ))
                     })
-                    .child(div().mx_2().my_1().h(px(1.)).bg(rgb(palette().border)))
+                    .child(menu_divider())
                     .child(menu_item(
                         "profile-change-banner",
                         "Upload image or GIF…".into(),
@@ -5757,42 +6004,28 @@ impl Desk {
                     Self::artist_links("track-menu-artists", &t.credits_cow(), cx);
                 let (t1, t2, t3, t4, t5) = (t.clone(), t.clone(), t.clone(), t.clone(), t.clone());
                 let mut list = div()
-                    .id("track-menu")
-                    .occlude()
-                    .w(px(290.))
-                    .max_h(window.viewport_size().height - px(20.))
-                    .track_scroll(&scroll)
-                    .overflow_y_scroll()
-                    .bg(rgb(palette().modal))
-                    .rounded(px(6.))
-                    .p_2p5()
-                    .shadow_2xl()
-                    .border_1()
-                    .border_color(rgba(0xffffff1a))
+                    .id("track-menu-items")
+                    .max_h((window.viewport_size().height - px(42.)).max(px(80.)))
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .gap(px(2.))
+                    .track_scroll(&scroll)
+                    .overflow_y_scroll()
                     .child(
-                        div()
-                            .p_2()
-                            .mb_1()
-                            .border_b_1()
-                            .border_color(rgba(BORDER_SUBTLE))
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(cover_tile(cover, 44., 4.))
+                        menu_header()
+                            .child(cover_tile(cover, 46., 6.))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
+                                    .gap(px(2.))
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::BOLD)
+                                            .text_size(text_px(15.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette().heading))
                                             .truncate()
                                             .child(t.title.clone()),
                                     )
@@ -5860,6 +6093,7 @@ impl Desk {
                             }),
                         ))
                     })
+                    .child(menu_divider())
                     .child(menu_item(
                         "dlg-like",
                         if liked {
@@ -5903,6 +6137,7 @@ impl Desk {
                             }),
                         ))
                     })
+                    .child(menu_divider())
                     .child(menu_item(
                         "dlg-copy-link",
                         "Copy song link".into(),
@@ -5942,7 +6177,7 @@ impl Desk {
                     } else {
                         "Remove from this playlist"
                     };
-                    list = list.child(menu_item(
+                    list = list.child(menu_divider()).child(menu_item(
                         "dlg-remove",
                         label.into(),
                         Icon::Trash,
@@ -5966,17 +6201,18 @@ impl Desk {
                         }),
                     ));
                 }
-                list.when(downloading, |el| {
-                    el.child(
-                        div()
-                            .px_3()
-                            .py_2()
-                            .text_sm()
-                            .text_color(rgb(palette().muted))
-                            .child("Download in progress"),
-                    )
-                })
-                .into_any_element()
+                context_menu("track-menu", 290.)
+                    .child(list.when(downloading, |el| {
+                        el.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .text_sm()
+                                .text_color(rgb(palette().muted))
+                                .child("Download in progress"),
+                        )
+                    }))
+                    .into_any_element()
             }
             Dialog::Sidebar(item, _) => {
                 let page = item.page();
@@ -5990,44 +6226,23 @@ impl Desk {
                             | crate::library::SidebarItem::NightDrive
                     );
                 let mut list = div()
-                    .id("sidebar-menu")
-                    .occlude()
-                    .w(px(230.))
-                    .max_h((window.viewport_size().height - px(16.)).max(px(140.)))
-                    .track_scroll(&scroll)
-                    .overflow_y_scroll()
-                    .bg(rgb(palette().modal))
-                    .rounded(px(6.))
-                    .p_2()
-                    .shadow_2xl()
-                    .border_1()
-                    .border_color(rgba(0xffffff1a))
+                    .id("sidebar-menu-items")
+                    .max_h((window.viewport_size().height - px(42.)).max(px(80.)))
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .px_3()
-                            .py_1p5()
-                            .mb_1()
-                            .border_b_1()
-                            .border_color(rgba(BORDER_SUBTLE))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette().muted))
-                            .truncate()
-                            .child(title),
-                    )
-                    .child(menu_item(
+                    .gap(px(2.))
+                    .track_scroll(&scroll)
+                    .overflow_y_scroll()
+                    .child(menu_heading(title))
+                    .child(primary_menu_action(menu_item(
                         "sb-open",
                         "Open".into(),
                         Icon::Forward,
-                        palette().text,
+                        palette().accent,
                         Box::new(move |s, _| {
                             s.navigate(page);
                         }),
-                    ));
+                    )));
                 if playable {
                     list = list
                         .child(menu_item(
@@ -6051,7 +6266,8 @@ impl Desk {
                             }),
                         ));
                 }
-                if let crate::library::SidebarItem::Playlist(id) = item {
+                list = list.child(menu_divider());
+                let playlist_id = if let crate::library::SidebarItem::Playlist(id) = item {
                     let fav = self
                         .library
                         .data
@@ -6059,8 +6275,7 @@ impl Desk {
                         .iter()
                         .find(|p| p.id == id)
                         .is_some_and(|p| p.favorite);
-                    list = list
-                        .child(menu_item(
+                    list = list.child(menu_item(
                             "sb-fav",
                             if fav {
                                 "Remove from Quick Access".into()
@@ -6077,18 +6292,12 @@ impl Desk {
                                 });
                                 s.dialog = None;
                             }),
-                        ))
-                        .child(menu_item(
-                            "sb-delete",
-                            "Delete playlist".into(),
-                            Icon::Trash,
-                            0xff7a7a,
-                            Box::new(move |s, _| {
-                                s.dialog = Some(Dialog::Delete(id));
-                            }),
                         ));
-                }
-                list.child(menu_item(
+                    Some(id)
+                } else {
+                    None
+                };
+                list = list.child(menu_item(
                     "sb-hide",
                     if hidden {
                         "Show in sidebar".into()
@@ -6108,31 +6317,33 @@ impl Desk {
                         });
                         s.dialog = None;
                     }),
-                ))
-                .into_any_element()
+                ));
+                if let Some(id) = playlist_id {
+                    list = list.child(menu_divider()).child(menu_item(
+                        "sb-delete",
+                        "Delete playlist".into(),
+                        Icon::Trash,
+                        0xff7a7a,
+                        Box::new(move |s, _| {
+                            s.dialog = Some(Dialog::Delete(id));
+                        }),
+                    ));
+                }
+                context_menu("sidebar-menu", 230.).child(list).into_any_element()
             }
             Dialog::AddTo(t, position) => {
                 let t_new = t.clone();
-                let mut menu = home::surface()
-                    .w(px(300.))
+                let mut menu = context_menu("add-to-menu", 300.)
                     .max_h((window.viewport_size().height - px(36.)).min(px(380.)))
-                    .p_2()
-                    .shadow_lg()
-                    .occlude()
-                    .flex()
-                    .flex_col()
                     .gap_2()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
-                        div()
-                            .flex()
-                            .px_2()
-                            .items_center()
+                        menu_header()
                             .justify_between()
                             .child(
                                 div()
-                                    .text_base()
-                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(text_px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette().heading))
                                     .child("Add to playlist"),
                             )
                             .child(icon_btn(
@@ -6146,7 +6357,7 @@ impl Desk {
                                 }),
                             )),
                     )
-                    .child(menu_item(
+                    .child(primary_menu_action(menu_item(
                         "addto-new",
                         "New playlist".into(),
                         Icon::Plus,
@@ -6154,7 +6365,7 @@ impl Desk {
                         Box::new(move |s, _| {
                             s.open_playlist_editor(PlaylistEditor::New(Some(t_new.clone())), position);
                         }),
-                    ));
+                    )));
                 let playlists: Vec<_> = self
                     .library
                     .data
@@ -6348,8 +6559,11 @@ impl Desk {
                                 } else {
                                     gpui::Corner::TopLeft
                                 })
-                                .position(position)
-                                .snap_to_window_with_margin(gpui::Edges::all(px(8.)))
+                                .position(position + point(
+                                    px(if banner_menu { -4. } else { 4. }),
+                                    px(6. * amount),
+                                ))
+                                .snap_to_window_with_margin(gpui::Edges::all(px(12.)))
                                 .child(card),
                         ),
                     interactive,
@@ -6554,14 +6768,14 @@ impl Render for Desk {
                             s.cancel_queue_drag();
                             cx.notify();
                         } else {
-                            drag.pointer = e.position;
-                            if (drag.pointer - drag.start).magnitude() >= f64::from(px(5.)) {
-                                drag.active = true;
-                            }
-                            if drag.active {
+                            drag.pointer.move_to(e.position);
+                            if drag.pointer.active {
                                 App::notify(cx, s.panes.main.entity_id());
                             }
                         }
+                        return;
+                    }
+                    if s.move_reorder_pointer(e, cx) {
                         return;
                     }
                     match s.drag {

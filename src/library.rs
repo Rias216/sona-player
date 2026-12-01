@@ -265,11 +265,17 @@ pub struct ListenerProfile {
     pub banner_style: Option<ListenerBanner>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub overview_order: Vec<OverviewPanel>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub overview_full_width: Vec<OverviewPanel>,
+    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub overview_custom_width: std::collections::HashMap<OverviewPanel, u8>,
     pub tracks: Shared<std::collections::HashMap<String, Track>>,
     #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub recording_genres: Shared<std::collections::HashMap<String, Option<String>>>,
     #[serde(alias = "scrobbles", deserialize_with = "deserialize_listens")]
     pub listens: Shared<Vec<Listen>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub playback_time: Shared<Vec<PlaybackSpan>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,7 +297,31 @@ pub enum OverviewPanel {
     History,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OverviewWidth {
+    Automatic,
+    Full,
+    Custom(u8),
+}
+
+impl OverviewWidth {
+    pub const MIN: u8 = 30;
+    pub const MAX: u8 = 95;
+    pub const STEP: u8 = 5;
+    pub const DEFAULT_CUSTOM: u8 = 50;
+}
+
 impl ListenerProfile {
+    pub fn overview_width(&self, panel: OverviewPanel) -> OverviewWidth {
+        if self.overview_full_width.contains(&panel) {
+            OverviewWidth::Full
+        } else if let Some(&width) = self.overview_custom_width.get(&panel) {
+            OverviewWidth::Custom(width.clamp(OverviewWidth::MIN, OverviewWidth::MAX))
+        } else {
+            OverviewWidth::Automatic
+        }
+    }
+
     pub fn overview_order(&self) -> Vec<OverviewPanel> {
         use OverviewPanel::*;
         let mut order = Vec::with_capacity(6);
@@ -325,6 +355,40 @@ impl ListenerProfile {
 pub struct Listen {
     pub track_id: Arc<str>,
     pub played_at: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PlaybackSpan {
+    pub track_id: Arc<str>,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub played_ms: u64,
+}
+
+impl PlaybackSpan {
+    pub fn merge(&mut self, next: &Self) -> bool {
+        if self.track_id != next.track_id
+            || next.end_ms <= self.end_ms
+            || self.end_ms.abs_diff(next.start_ms) > 125
+        {
+            return false;
+        }
+        self.end_ms = next.end_ms;
+        self.played_ms = self.played_ms.saturating_add(next.played_ms);
+        true
+    }
+
+    pub fn time_between(&self, start_ms: u64, end_ms: u64) -> u64 {
+        let duration = self.end_ms.saturating_sub(self.start_ms);
+        if duration == 0 || start_ms >= end_ms {
+            return 0;
+        }
+        let elapsed = |at: u64| {
+            let offset = at.saturating_sub(self.start_ms).min(duration);
+            (u128::from(self.played_ms) * u128::from(offset) / u128::from(duration)) as u64
+        };
+        elapsed(end_ms) - elapsed(start_ms)
+    }
 }
 
 fn deserialize_listens<'de, D: serde::Deserializer<'de>>(data: D) -> Result<Shared<Vec<Listen>>, D::Error> {
@@ -364,6 +428,13 @@ fn deserialize_listens<'de, D: serde::Deserializer<'de>>(data: D) -> Result<Shar
 
 pub fn unix_time() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+pub fn unix_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -1327,6 +1327,14 @@ pub struct ContentMask<P: Clone + Debug + Default + PartialEq> {
     pub bounds: Bounds<P>,
 }
 
+/// Recorded drawing commands for a static, non-interactive preview in the same window.
+pub struct PaintSnapshot {
+    scene: Scene,
+    origin: Point<ScaledPixels>,
+    scale_factor: f32,
+    images: Vec<ImageId>,
+}
+
 impl ContentMask<Pixels> {
     /// Scale the content mask's pixel units by the given scaling factor.
     pub fn scale(&self, factor: f32) -> ContentMask<ScaledPixels> {
@@ -2507,6 +2515,50 @@ impl Window {
         } else {
             f(self)
         }
+    }
+
+    /// Record an uncached subtree's drawing commands with its full bounds as the clip.
+    pub fn capture_paint(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        paint: impl FnOnce(&mut Self),
+    ) -> PaintSnapshot {
+        self.invalidator.debug_assert_paint();
+        let scene = mem::take(&mut self.next_frame.scene);
+        let first_image = self.next_frame.images.len();
+        let opacity = mem::replace(&mut self.element_opacity, 1.);
+        self.content_mask_stack.push(ContentMask { bounds });
+        paint(self);
+        self.content_mask_stack.pop();
+        self.element_opacity = opacity;
+        let mut capture = mem::replace(&mut self.next_frame.scene, scene);
+        capture.finish();
+        PaintSnapshot {
+            scene: capture,
+            origin: bounds.origin.scale(self.scale_factor),
+            scale_factor: self.scale_factor,
+            images: self.next_frame.images.split_off(first_image),
+        }
+    }
+
+    /// Replay recorded paint at a translated origin and uniform scale.
+    pub fn paint_snapshot(
+        &mut self,
+        snapshot: &PaintSnapshot,
+        origin: Point<Pixels>,
+        scale: f32,
+        opacity: f32,
+    ) {
+        self.invalidator.debug_assert_paint();
+        debug_assert!(scale.is_finite() && scale > 0.);
+        self.next_frame.images.extend_from_slice(&snapshot.images);
+        let opacity = opacity * self.element_opacity();
+        let clip = self.content_mask().scale(self.scale_factor).bounds;
+        let scale = scale * self.scale_factor / snapshot.scale_factor;
+        let offset = origin.scale(self.scale_factor) - snapshot.origin * scale;
+        self.next_frame
+            .scene
+            .replay_scaled(&snapshot.scene, scale, offset, clip, opacity);
     }
 
     /// Updates the global element offset relative to the current offset. This is used to implement

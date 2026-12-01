@@ -3,7 +3,7 @@ use crate::{
     catalog::{AlbumDetails, ArtistProfile, SearchResults, Track},
     downloads::Downloads,
     engine::{AudioEngine, EngineEvent, PreparedAudio, ensure_com_mta},
-    library::EqualizerPreferences,
+    library::{Collection, EqualizerPreferences, PlaybackSpan, unix_time_ms},
     net::NetClient,
     stream::{ActiveStream, Request, Resolver, Stream},
 };
@@ -93,6 +93,7 @@ impl Default for State {
 pub enum Event {
     Player(State),
     Listen(Track),
+    ListeningTime,
     PlaybackFailed(String),
     Download(Track, Result<()>),
     Ended,
@@ -283,34 +284,107 @@ pub fn track_gain_for(
 
 pub(crate) const MIN_LISTEN_SECONDS: u64 = 20;
 
+#[derive(Clone, Default)]
+pub(crate) struct PlaybackLog(Arc<Mutex<PlaybackUpdates>>);
+
+#[derive(Default)]
+struct PlaybackUpdates {
+    spans: Vec<(Track, PlaybackSpan)>,
+    unreported_ms: u64,
+}
+
+impl PlaybackLog {
+    fn record(&self, track: &Track, end_ms: u64, played_ms: u64) {
+        let span = PlaybackSpan {
+            track_id: Arc::from(track.id.as_str()),
+            start_ms: end_ms.saturating_sub(played_ms),
+            end_ms,
+            played_ms,
+        };
+        let mut updates = self.0.lock().unwrap();
+        updates.unreported_ms += played_ms;
+        if !updates
+            .spans
+            .last_mut()
+            .is_some_and(|(_, last)| last.merge(&span))
+        {
+            updates.spans.push((track.clone(), span));
+        }
+    }
+
+    fn report_due(&self, flush: bool) -> bool {
+        let mut updates = self.0.lock().unwrap();
+        if updates.unreported_ms >= 5000 || (flush && updates.unreported_ms > 0) {
+            updates.unreported_ms = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.0.lock().unwrap().spans.is_empty()
+    }
+
+    pub(crate) fn save(&self, library: &mut Collection) -> Result<bool> {
+        let spans = std::mem::take(&mut self.0.lock().unwrap().spans);
+        if spans.is_empty() {
+            return Ok(false);
+        }
+        let result = library.edit(|library| {
+            let listener = Arc::make_mut(&mut library.listener);
+            for (track, span) in &spans {
+                if !listener.tracks.contains_key(&track.id) {
+                    listener.tracks.insert(track.id.clone(), track.clone());
+                }
+                if !listener
+                    .playback_time
+                    .last_mut()
+                    .is_some_and(|last| last.merge(span))
+                {
+                    listener.playback_time.push(span.clone());
+                }
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            let mut updates = self.0.lock().unwrap();
+            updates.unreported_ms += spans.iter().map(|(_, span)| span.played_ms).sum::<u64>();
+            let newer = std::mem::take(&mut updates.spans);
+            updates.spans = spans.into_iter().chain(newer).collect();
+        }
+        result.map(|()| true)
+    }
+}
+
 #[derive(Default)]
 struct ListeningProgress {
-    last: Option<(Instant, f64)>,
+    media_sample: Option<(Instant, f64)>,
+    last_sample: Option<Instant>,
+    engine_seconds: f64,
     seconds: f64,
     counted: bool,
     seeking: bool,
 }
 
 impl ListeningProgress {
-    fn sample(&mut self, now: Instant, position: f64) -> bool {
-        if let Some((at, prior)) = self.last.replace((now, position)) {
-            let elapsed = now.duration_since(at).as_secs_f64();
-            let advance = position - prior;
-            // Count audio advancement, never the distance jumped by a seek.
-            if advance > 0. && advance <= elapsed + 0.35 {
-                self.seconds += advance.min(elapsed + 0.05);
-            }
+    fn media_advance(&mut self, now: Instant, position: f64) -> f64 {
+        let Some((at, prior)) = self.media_sample.replace((now, position)) else {
+            return 0.;
+        };
+        let elapsed = now.duration_since(at).as_secs_f64();
+        let advance = position - prior;
+        if advance > 0. && advance <= elapsed + 0.35 {
+            advance.min(elapsed + 0.05)
+        } else {
+            0.
         }
-        if !self.counted && self.seconds >= MIN_LISTEN_SECONDS as f64 {
-            self.counted = true;
-            return true;
-        }
-        false
     }
 }
 
 struct Player {
     listening: ListeningProgress,
+    playback_log: PlaybackLog,
     volume: f64,
     track_gain: f64,
     current_loudness_db: Option<f32>,
@@ -432,7 +506,9 @@ impl Player {
     }
 
     fn release_source(&mut self, async_dispose: bool, keep_engine: bool) {
-        self.listening.last = None;
+        self.listening.media_sample = None;
+        self.listening.last_sample = None;
+        self.listening.engine_seconds = 0.;
         self.listening.seeking = false;
         // Ignore callbacks still in flight from the old source, including EOF.
         self.generation = self.next_gen();
@@ -803,7 +879,6 @@ impl Player {
     fn tracks_listening(&self) -> bool {
         self.opened
             && self.state.playing
-            && !self.listening.counted
             && !self.listening.seeking
             && self
                 .state
@@ -813,15 +888,48 @@ impl Player {
     }
 
     fn sample_listening(&mut self) {
-        if self.tracks_listening() {
+        let Some(track) = self.state.track.clone().filter(|track| track.id != "fixture") else {
+            return;
+        };
+        let tracking = self.tracks_listening();
+        if tracking {
             self.read_clock();
-            if self.listening.sample(Instant::now(), self.state.position)
-                && let Some(track) = self.state.track.clone()
-            {
-                let _ = self.ui.send_blocking(Event::Listen(track));
+        }
+        let now = Instant::now();
+        self.listening.last_sample = tracking.then_some(now);
+        let advance = match &self.backend {
+            Backend::Engine => self
+                .engine
+                .as_ref()
+                .and_then(|engine| engine.listened_seconds(self.generation))
+                .map_or(0., |seconds| {
+                    let prior = std::mem::replace(&mut self.listening.engine_seconds, seconds);
+                    (seconds - prior).max(0.)
+                }),
+            Backend::Media(_) if tracking => {
+                self.listening.media_advance(now, self.state.position)
             }
-        } else {
-            self.listening.last = None;
+            _ => {
+                self.listening.media_sample = None;
+                0.
+            }
+        };
+        let prior_ms = (self.listening.seconds * 1000.).round() as u64;
+        self.listening.seconds += advance;
+        let played_ms = (self.listening.seconds * 1000.).round() as u64 - prior_ms;
+        if played_ms > 0 {
+            self.playback_log.record(&track, unix_time_ms(), played_ms);
+            self.report_listening_time(false);
+        }
+        if !self.listening.counted && self.listening.seconds >= MIN_LISTEN_SECONDS as f64 {
+            self.listening.counted = true;
+            let _ = self.ui.send_blocking(Event::Listen(track));
+        }
+    }
+
+    fn report_listening_time(&self, flush: bool) {
+        if self.playback_log.report_due(flush) {
+            let _ = self.ui.send_blocking(Event::ListeningTime);
         }
     }
 
@@ -929,7 +1037,7 @@ impl Player {
             }
             AudioEvent::Seeked => {
                 self.listening.seeking = false;
-                self.listening.last = None;
+                self.listening.media_sample = None;
                 self.read_clock();
                 self.advanced = Some((Instant::now(), self.state.position));
                 if self.benchmark {
@@ -993,7 +1101,7 @@ impl Player {
             }
             EngineEvent::Seeked(actual) => {
                 self.listening.seeking = false;
-                self.listening.last = None;
+                self.listening.media_sample = None;
                 self.state.position = actual;
                 self.advanced = Some((Instant::now(), actual));
                 if self.benchmark {
@@ -1484,7 +1592,7 @@ impl Player {
                 }
                 .clamp(0., self.state.duration);
                 if self.opened {
-                    self.listening.last = None;
+                    self.listening.media_sample = None;
                     self.listening.seeking = true;
                     match &self.backend {
                         Backend::Engine => {
@@ -1539,8 +1647,8 @@ impl Player {
             let listening_deadline = self.tracks_listening().then(|| {
                 (
                     self.listening
-                        .last
-                        .map_or_else(Instant::now, |(at, _)| at + Duration::from_secs(1)),
+                        .last_sample
+                        .map_or_else(Instant::now, |at| at + Duration::from_secs(1)),
                     Timeout::Listening,
                 )
             });
@@ -1591,13 +1699,26 @@ impl Player {
             if matches!(msg, Message::Quit) {
                 break;
             }
+            let was_playing = self.state.playing;
+            let flush = matches!(
+                msg,
+                Message::Play(_)
+                    | Message::Resume(..)
+                    | Message::Seek(_)
+                    | Message::SeekTo(_)
+                    | Message::Engine(_, EngineEvent::BlendReady)
+            );
             if let Err(e) = self.handle(msg) {
                 self.failure(&format!("{e:#}"));
             }
-            if !self.state.playing || self.listening.last.is_none() {
+            if !self.state.playing || !was_playing || self.listening.last_sample.is_none() {
                 self.sample_listening();
             }
+            if flush || (was_playing && !self.state.playing) {
+                self.report_listening_time(true);
+            }
         }
+        self.report_listening_time(true);
         self.warm_player = None;
         self.resume_prepared = None;
         self.release_standby(false);
@@ -1612,12 +1733,15 @@ pub fn start(
     fixture: Option<Url>,
     net: NetClient,
     data_dir: Option<PathBuf>,
+    playback_log: PlaybackLog,
 ) -> (Sender<Message>, thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
     let worker_tx = tx.clone();
     let worker = thread::Builder::new()
         .name("sona-player".into())
-        .spawn(move || run_player(ui, benchmark, fixture, net, data_dir, worker_tx, rx))
+        .spawn(move || {
+            run_player(ui, benchmark, fixture, net, data_dir, playback_log, worker_tx, rx)
+        })
         .expect("start player");
     (tx, worker)
 }
@@ -1628,6 +1752,7 @@ fn run_player(
     fixture: Option<Url>,
     net: NetClient,
     data_dir: Option<PathBuf>,
+    playback_log: PlaybackLog,
     tx: Sender<Message>,
     rx: Receiver<Message>,
 ) {
@@ -1822,6 +1947,7 @@ fn run_player(
 
     let player = Player {
         listening: ListeningProgress::default(),
+        playback_log,
         volume: 1.,
         track_gain: 1.,
         current_loudness_db: None,
@@ -1904,7 +2030,7 @@ mod tests {
 
         let (ui_tx, ui_rx) = async_channel::unbounded();
         let net = NetClient::new(crate::stream::USER_AGENT).unwrap();
-        let (tx, worker) = start(ui_tx, false, Some(fixture_url), net, None);
+        let (tx, worker) = start(ui_tx, false, Some(fixture_url), net, None, PlaybackLog::default());
 
         let wait_until = |pred: &dyn Fn(&State) -> bool| {
             let start = Instant::now();
@@ -1981,6 +2107,7 @@ mod tests {
         });
         let player = Player {
             listening: ListeningProgress::default(),
+            playback_log: PlaybackLog::default(),
             volume: 1.,
             track_gain: 1.,
             current_loudness_db: None,

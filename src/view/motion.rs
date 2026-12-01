@@ -1,11 +1,13 @@
 use gpui::{
-    AnyElement, App, Bounds, Corners, Div, Element, ElementId, GlobalElementId, Hsla,
-    InspectorElementId, InteractiveElement, IntoElement, LayoutId, ParentElement, Pixels, Point,
-    Stateful, Styled, Window, point, prelude::FluentBuilder, px,
+    AnyElement, App, Bounds, ContentMask, Corners, Div, Element, ElementId, GlobalElementId, Hsla,
+    InspectorElementId, InteractiveElement, IntoElement, LayoutId, PaintSnapshot, ParentElement,
+    Pixels, Point, ScrollHandle, Size, Stateful, Styled, Window, canvas, point,
+    prelude::FluentBuilder, px,
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::HashMap,
+    hash::Hash,
     ops::Range,
     rc::Rc,
     time::{Duration, Instant},
@@ -15,35 +17,615 @@ pub(super) fn ease_out(t: f32) -> f32 {
     1. - (1. - t).powi(3)
 }
 
-pub(super) const TILE_REFLOW_DURATION: Duration = Duration::from_millis(260);
-
-/// Animate a reordered tile from its last displayed position into its new slot.
-pub(super) fn snap_tile(
-    id: impl Into<ElementId>,
-    started: Option<Instant>,
-    content: impl IntoElement,
-) -> AnyElement {
-    SettlingTile {
-        id: id.into(),
-        started,
-        content: content.into_any_element(),
-    }
-    .into_any_element()
+pub(super) struct DragPointer {
+    start: Point<Pixels>,
+    pub position: Point<Pixels>,
+    pub active: bool,
+    last_frame: Instant,
 }
 
-struct SettlingTile {
-    id: ElementId,
-    started: Option<Instant>,
+impl DragPointer {
+    pub fn new(position: Point<Pixels>) -> Self {
+        Self {
+            start: position,
+            position,
+            active: false,
+            last_frame: Instant::now(),
+        }
+    }
+
+    pub fn move_to(&mut self, position: Point<Pixels>) {
+        self.position = position;
+        self.active |= (position - self.start).magnitude() >= f64::from(px(5.));
+    }
+
+    pub fn scroll_at_edge(&mut self, scroll: &ScrollHandle, window: &Window) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.05);
+        self.last_frame = now;
+        let bounds = scroll.bounds();
+        if self.position.x >= bounds.left() && self.position.x <= bounds.right() {
+            let edge = super::px(48.);
+            let up = (1. - (self.position.y - bounds.top()) / edge).clamp(0., 1.);
+            let down = (1. - (bounds.bottom() - self.position.y) / edge).clamp(0., 1.);
+            let mut offset = scroll.offset();
+            let next = (offset.y + super::px(620.) * ((up - down) * dt))
+                .clamp(-scroll.max_offset().height, px(0.));
+            if next != offset.y {
+                offset.y = next;
+                scroll.set_offset(offset);
+                window.request_animation_frame();
+            }
+        }
+    }
+}
+
+pub(super) const REORDER_DURATION: f32 = 0.24;
+pub(super) const TILE_REFLOW_DURATION: Duration = Duration::from_millis(260);
+
+type ReorderSlots<K> = Rc<RefCell<HashMap<K, (Bounds<Pixels>, Point<Pixels>)>>>;
+
+#[derive(Clone, Copy)]
+pub(super) enum ReorderAnchor {
+    Row,
+    Pointer,
+}
+
+/// Reorder items with measured sizes while keeping the saved order until release.
+pub(crate) struct ReorderList<K> {
+    order: Vec<K>,
+    slots: ReorderSlots<K>,
+    drag: Option<TileDrag<K>>,
+    landing: Option<(K, CardLanding)>,
+    cancelled_press: bool,
+}
+
+impl<K> Default for ReorderList<K> {
+    fn default() -> Self {
+        Self {
+            order: Vec::new(),
+            slots: Rc::default(),
+            drag: None,
+            landing: None,
+            cancelled_press: false,
+        }
+    }
+}
+
+struct TileDrag<K> {
+    pointer: DragPointer,
+    slots: Vec<Bounds<Pixels>>,
+    order: Vec<K>,
+    source: usize,
+    grab_offset: Point<Pixels>,
+    horizontal: bool,
+    anchor: ReorderAnchor,
+    card: Option<Rc<RefCell<CardLift>>>,
+    viewport: (Size<Pixels>, Size<Pixels>),
+}
+
+fn scroll_origin(scroll: &ScrollHandle) -> Point<Pixels> {
+    scroll.bounds().origin + scroll.offset()
+}
+
+impl<K> TileDrag<K> {
+    fn viewport_matches(&self, scroll: &ScrollHandle, window: &Window) -> bool {
+        self.viewport == (window.viewport_size(), scroll.bounds().size)
+    }
+
+    fn origin(&self, scroll: &ScrollHandle) -> Point<Pixels> {
+        let bounds = scroll.bounds();
+        let size = self.slots[self.source].size;
+        let position = self.pointer.position - self.grab_offset;
+        let y = if size.height > bounds.size.height {
+            position.y
+        } else {
+            position.y.clamp(bounds.top(), bounds.bottom() - size.height)
+        };
+        let x = if self.horizontal {
+            position.x.clamp(
+                bounds.left(),
+                (bounds.right() - size.width).max(bounds.left()),
+            )
+        } else {
+            self.slots[self.source].left() + scroll_origin(scroll).x
+        };
+        point(x, y)
+    }
+
+    fn target(&self, scroll: &ScrollHandle) -> usize {
+        let source = self.slots[self.source];
+        let position = self.pointer.position - scroll_origin(scroll);
+        let target = match self.anchor {
+            ReorderAnchor::Row => position - self.grab_offset
+                + point(source.size.width * 0.5, source.size.height * 0.5),
+            ReorderAnchor::Pointer => position,
+        };
+        // Use the original slots so the target doesn't shift as neighbors make room.
+        let distance = |value: Pixels, start: Pixels, end: Pixels| {
+            (start - value).max(value - end).max(px(0.))
+        };
+        self.slots
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, slot)| {
+                (
+                    distance(target.y, slot.top(), slot.bottom()),
+                    if self.horizontal {
+                        distance(target.x, slot.left(), slot.right())
+                    } else {
+                        px(0.)
+                    },
+                )
+            })
+            .map_or(self.source, |(index, _)| index)
+    }
+}
+
+impl<K: Copy + Eq + Hash> ReorderList<K> {
+    pub(super) fn start(
+        &mut self,
+        item: K,
+        position: Point<Pixels>,
+        scroll: &ScrollHandle,
+        anchor: ReorderAnchor,
+        window: &Window,
+    ) {
+        self.cancelled_press = false;
+        let Some(source) = self.order.iter().position(|key| *key == item) else {
+            return;
+        };
+        let measured = self.slots.borrow();
+        let Some(slots) = self
+            .order
+            .iter()
+            .map(|key| measured.get(key).map(|(bounds, _)| *bounds))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
+        let horizontal = slots.windows(2).any(|pair| pair[0].top() == pair[1].top());
+        let grab_offset = position - (measured[&item].1 + scroll_origin(scroll));
+        let card = matches!(anchor, ReorderAnchor::Pointer).then(|| {
+            Rc::new(RefCell::new(CardLift {
+                grab_offset,
+                capture: None,
+            }))
+        });
+        if self.landing.as_ref().is_some_and(|(key, _)| *key == item) {
+            self.landing = None;
+        }
+        self.drag = Some(TileDrag {
+            pointer: DragPointer::new(position),
+            slots,
+            order: self.order.clone(),
+            source,
+            grab_offset,
+            horizontal,
+            anchor,
+            card,
+            viewport: (window.viewport_size(), scroll.bounds().size),
+        });
+    }
+
+    pub(super) fn move_pointer(&mut self, event: &gpui::MouseMoveEvent) -> Option<bool> {
+        let drag = self.drag.as_mut()?;
+        if !event.dragging() {
+            self.cancel();
+            return Some(true);
+        }
+        drag.pointer.move_to(event.position);
+        Some(drag.pointer.active)
+    }
+
+    pub(super) fn suppress_click(&self) -> bool {
+        self.cancelled_press || self.drag.as_ref().is_some_and(|drag| drag.pointer.active)
+    }
+
+    pub(super) fn has_press(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    pub(crate) fn cancel(&mut self) -> bool {
+        let Some(drag) = self.drag.take() else {
+            return false;
+        };
+        self.land_card(&drag);
+        self.cancelled_press = true;
+        true
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        position: Point<Pixels>,
+        scroll: &ScrollHandle,
+        window: &Window,
+    ) -> (bool, Option<(K, K)>) {
+        self.cancelled_press = false;
+        let Some(mut drag) = self.drag.take().filter(|drag| drag.pointer.active) else {
+            return (false, None);
+        };
+        self.land_card(&drag);
+        if !scroll.bounds().contains(&position) || !drag.viewport_matches(scroll, window) {
+            return (true, None);
+        }
+        drag.pointer.position = position;
+        let target = drag.target(scroll);
+        (
+            true,
+            (target != drag.source).then(|| (drag.order[drag.source], drag.order[target])),
+        )
+    }
+
+    fn land_card(&mut self, drag: &TileDrag<K>) {
+        let Some(card) = &drag.card else {
+            return;
+        };
+        let lift = card.borrow();
+        if let Some(capture) = &lift.capture {
+            self.landing = Some((
+                drag.order[drag.source],
+                CardLanding {
+                    card: card.clone(),
+                    from: capture.shown,
+                    motion: CardMotion::new(),
+                },
+            ));
+        }
+    }
+
+    pub(super) fn layout(
+        &mut self,
+        order: Vec<K>,
+        scroll: &ScrollHandle,
+        reduced: bool,
+        window: &Window,
+    ) -> ReorderLayout<K> {
+        if self
+            .drag
+            .as_ref()
+            .is_some_and(|drag| drag.order != order || !drag.viewport_matches(scroll, window))
+        {
+            self.cancel();
+        }
+        self.order.clone_from(&order);
+        self.slots = Rc::default();
+        let mut order = order;
+        let reduced = reduced || !window.interactive_style_animations_enabled();
+        let now = Instant::now();
+        let landing = self.landing.as_mut().and_then(|(key, landing)| {
+            let progress = landing.motion.advance(now, CARD_LAND, reduced);
+            (progress < 1.).then(|| {
+                window.request_animation_frame();
+                (
+                    *key,
+                    CardTransition {
+                        card: landing.card.clone(),
+                        stage: CardStage::Land {
+                            progress,
+                            from: landing.from,
+                        },
+                    },
+                )
+            })
+        });
+        if landing.is_none() {
+            self.landing = None;
+        }
+        let lifted = self
+            .drag
+            .as_mut()
+            .filter(|drag| drag.pointer.active)
+            .map(|drag| {
+                let card = drag.card.as_ref().map(|card| {
+                    let stage = card.borrow_mut().capture.as_mut().map_or(
+                        CardStage::Capture,
+                        |capture| {
+                            let progress = capture.motion.advance(now, CARD_PICKUP, reduced);
+                            if progress < 1. {
+                                window.request_animation_frame();
+                            }
+                            CardStage::Drag { pointer: drag.pointer.position, progress }
+                        },
+                    );
+                    CardTransition {
+                        card: card.clone(),
+                        stage,
+                    }
+                });
+                // Record the card in its current slot before the grid makes room for it.
+                let target = if card.as_ref().is_some_and(CardTransition::is_capturing) {
+                    drag.source
+                } else {
+                    drag.pointer.scroll_at_edge(scroll, window);
+                    drag.target(scroll)
+                };
+                let item = order.remove(drag.source);
+                order.insert(target, item);
+                let visual = card.map_or_else(
+                    || DragVisual::Lifted(drag.origin(scroll)),
+                    DragVisual::Card,
+                );
+                (item, visual)
+            });
+        ReorderLayout {
+            order,
+            lifted,
+            landing,
+            slots: self.slots.clone(),
+            scroll: scroll.clone(),
+            reduced,
+        }
+    }
+}
+
+pub(super) struct ReorderLayout<K> {
+    pub order: Vec<K>,
+    lifted: Option<(K, DragVisual)>,
+    landing: Option<(K, CardTransition)>,
+    slots: ReorderSlots<K>,
+    scroll: ScrollHandle,
+    reduced: bool,
+}
+
+enum DragVisual {
+    Lifted(Point<Pixels>),
+    Card(CardTransition),
+}
+
+impl<K: Copy + Eq + Hash + 'static> ReorderLayout<K> {
+    pub fn is_lifted(&self, key: K) -> bool {
+        self.lifted.as_ref().is_some_and(|(item, _)| *item == key)
+    }
+
+    pub fn dragging_card(&self) -> bool {
+        matches!(&self.lifted, Some((_, DragVisual::Card(_))))
+    }
+
+    pub fn card(&self, key: K) -> Option<&CardTransition> {
+        if let Some((item, DragVisual::Card(card))) = &self.lifted
+            && *item == key
+        {
+            return Some(card);
+        }
+        self.landing
+            .as_ref()
+            .filter(|(item, _)| *item == key)
+            .map(|(_, card)| card)
+    }
+
+    fn overlay(&self, content: impl IntoElement) -> AnyElement {
+        gpui::deferred(NoPointerEvents {
+            content: content.into_any_element(),
+            clip: Some(self.scroll.clone()),
+        })
+        .into_any_element()
+    }
+
+    pub fn item(&self, id: impl Into<ElementId>, key: K, content: impl IntoElement) -> AnyElement {
+        let lifted = match &self.lifted {
+            Some((item, DragVisual::Lifted(origin))) if *item == key => Some(*origin),
+            _ => None,
+        };
+        let content = if lifted.is_some() {
+            self.overlay(content)
+        } else {
+            content.into_any_element()
+        };
+        ReorderTile {
+            id: id.into(),
+            key,
+            lifted,
+            content,
+            scroll: self.scroll.clone(),
+            slots: self.slots.clone(),
+            reduced: self.reduced,
+        }
+        .into_any_element()
+    }
+}
+
+const CARD_PICKUP: Duration = Duration::from_millis(130);
+const CARD_LAND: Duration = Duration::from_millis(215);
+
+struct CardMotion {
+    last_frame: Instant,
+    elapsed: Duration,
+}
+
+impl CardMotion {
+    fn new() -> Self {
+        Self {
+            last_frame: Instant::now(),
+            elapsed: Duration::ZERO,
+        }
+    }
+
+    fn advance(&mut self, now: Instant, duration: Duration, reduced: bool) -> f32 {
+        // Keep a delayed frame from skipping the crossfade into the destination.
+        let delta = now
+            .saturating_duration_since(self.last_frame)
+            .min(Duration::from_millis(34));
+        self.last_frame = now;
+        self.elapsed = if reduced {
+            duration
+        } else {
+            (self.elapsed + delta).min(duration)
+        };
+        self.elapsed.as_secs_f32() / duration.as_secs_f32()
+    }
+}
+
+fn smooth_step(value: f32) -> f32 {
+    let value = value.clamp(0., 1.);
+    value * value * (3. - 2. * value)
+}
+
+#[derive(Clone, Copy)]
+struct CardPose {
+    origin: Point<Pixels>,
+    scale: f32,
+    lift: f32,
+}
+
+impl CardPose {
+    fn interpolate(self, to: Self, amount: f32) -> Self {
+        Self {
+            origin: self.origin + (to.origin - self.origin) * amount,
+            scale: self.scale + (to.scale - self.scale) * amount,
+            lift: self.lift + (to.lift - self.lift) * amount,
+        }
+    }
+}
+
+struct CapturedCard {
+    snapshot: PaintSnapshot,
+    bounds: Bounds<Pixels>,
+    shown: CardPose,
+    motion: CardMotion,
+}
+
+struct CardLift {
+    grab_offset: Point<Pixels>,
+    capture: Option<CapturedCard>,
+}
+
+struct CardLanding {
+    card: Rc<RefCell<CardLift>>,
+    from: CardPose,
+    motion: CardMotion,
+}
+
+#[derive(Clone, Copy)]
+enum CardStage {
+    Capture,
+    Drag { pointer: Point<Pixels>, progress: f32 },
+    Land { progress: f32, from: CardPose },
+}
+
+pub(super) struct CardTransition {
+    card: Rc<RefCell<CardLift>>,
+    stage: CardStage,
+}
+
+impl CardTransition {
+    pub fn is_capturing(&self) -> bool {
+        matches!(self.stage, CardStage::Capture)
+    }
+
+    pub fn card_opacity(&self) -> f32 {
+        match self.stage {
+            CardStage::Capture => 1.,
+            CardStage::Drag { .. } => 0.,
+            CardStage::Land { progress, .. } => smooth_step((progress - 0.53) / 0.36),
+        }
+    }
+
+    pub fn gap_opacity(&self) -> f32 {
+        match self.stage {
+            CardStage::Capture => 0.,
+            CardStage::Drag { progress, .. } => smooth_step(progress),
+            CardStage::Land { progress, from } => from.lift * (1. - smooth_step(progress / 0.85)),
+        }
+    }
+
+    pub fn capture(&self, content: impl IntoElement) -> AnyElement {
+        CardCapture {
+            card: self.card.clone(),
+            content: content.into_any_element(),
+        }
+        .into_any_element()
+    }
+
+    pub fn overlay(&self, scroll: &ScrollHandle) -> AnyElement {
+        let stage = self.stage;
+        let card = self.card.clone();
+        let scroll = scroll.clone();
+        gpui::deferred(
+            canvas(
+                |_, _, _| (),
+                move |slot, _, window, _| {
+                    let mut lift = card.borrow_mut();
+                    let grab_offset = lift.grab_offset;
+                    let Some(capture) = lift.capture.as_mut() else {
+                        return;
+                    };
+                    let viewport = scroll.bounds();
+                    let source = capture.bounds;
+                    if viewport.is_empty() || source.is_empty() || slot.is_empty() {
+                        return;
+                    }
+                    let (pose, opacity) = match stage {
+                        CardStage::Capture => return,
+                        CardStage::Drag { pointer, progress } => {
+                            let available = viewport.inset(super::px(10.));
+                            if available.is_empty() {
+                                return;
+                            }
+                            let max_width = (available.size.width * 0.55).min(super::px(440.));
+                            let max_height = (available.size.height * 0.66).min(super::px(300.));
+                            let scale = 0.82_f32
+                                .min(max_width / source.size.width)
+                                .min(max_height / source.size.height);
+                            let size = source.size.map(|length| length * scale);
+                            let position = pointer - grab_offset * scale;
+                            let origin = point(
+                                position.x.clamp(
+                                    available.left(),
+                                    (available.right() - size.width).max(available.left()),
+                                ),
+                                position.y.clamp(
+                                    available.top(),
+                                    (available.bottom() - size.height).max(available.top()),
+                                ),
+                            );
+                            let from = CardPose { origin: source.origin, scale: 1., lift: 0. };
+                            let to = CardPose { origin, scale, lift: 1. };
+                            (from.interpolate(to, smooth_step(progress)), 1.)
+                        }
+                        CardStage::Land { progress, from } => {
+                            let scale = (slot.size.width / source.size.width)
+                                .min(slot.size.height / source.size.height)
+                                .min(1.);
+                            let size = source.size.map(|length| length * scale);
+                            let origin = slot.center() - point(size.width * 0.5, size.height * 0.5);
+                            let to = CardPose { origin, scale, lift: 0. };
+                            let opacity = 1. - smooth_step((progress - 0.64) / 0.36);
+                            (from.interpolate(to, smooth_step(progress / 0.88)), opacity)
+                        }
+                    };
+                    capture.shown = pose;
+                    let size = source.size.map(|length| length * pose.scale);
+                    let bounds = Bounds::new(pose.origin, size);
+                    window.with_content_mask(Some(ContentMask { bounds: viewport }), |window| {
+                        let radius = Corners::all(super::px(11.) * pose.scale);
+                        window.paint_shadows(
+                            bounds,
+                            radius,
+                            &[gpui::BoxShadow {
+                                color: Hsla::from(gpui::rgba(0x00000068)).opacity(pose.lift * opacity),
+                                offset: point(px(0.), super::px(9.) * pose.lift),
+                                blur_radius: super::px(26.),
+                                spread_radius: px(0.),
+                            }],
+                        );
+                        window.paint_snapshot(&capture.snapshot, pose.origin, pose.scale, opacity);
+                    });
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .into_any_element()
+    }
+}
+
+struct CardCapture {
+    card: Rc<RefCell<CardLift>>,
     content: AnyElement,
 }
 
-struct TilePosition {
-    started: Option<Instant>,
-    origin: Point<Pixels>,
-    from: Point<Pixels>,
-}
-
-impl IntoElement for SettlingTile {
+impl IntoElement for CardCapture {
     type Element = Self;
 
     fn into_element(self) -> Self {
@@ -51,7 +633,91 @@ impl IntoElement for SettlingTile {
     }
 }
 
-impl Element for SettlingTile {
+impl Element for CardCapture {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.content.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.without_pointer_events(|window| self.content.prepaint(window, cx));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if bounds.is_empty() {
+            return;
+        }
+        let snapshot = window.capture_paint(bounds, |window| {
+            window.without_pointer_events(|window| self.content.paint(window, cx));
+        });
+        window.paint_snapshot(&snapshot, bounds.origin, 1., 1.);
+        self.card.borrow_mut().capture = Some(CapturedCard {
+            snapshot,
+            bounds,
+            shown: CardPose { origin: bounds.origin, scale: 1., lift: 0. },
+            motion: CardMotion::new(),
+        });
+        window.request_animation_frame();
+    }
+}
+
+struct ReorderTile<K> {
+    id: ElementId,
+    key: K,
+    lifted: Option<Point<Pixels>>,
+    content: AnyElement,
+    scroll: ScrollHandle,
+    slots: ReorderSlots<K>,
+    reduced: bool,
+}
+
+struct TilePosition {
+    x: Tween,
+    y: Tween,
+}
+
+impl<K: Copy + Eq + Hash + 'static> IntoElement for ReorderTile<K> {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl<K: Copy + Eq + Hash + 'static> Element for ReorderTile<K> {
     type RequestLayoutState = ();
     type PrepaintState = ();
 
@@ -82,28 +748,27 @@ impl Element for SettlingTile {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let started = self.started.filter(|_| window.interactive_style_animations_enabled());
-        let started = started.filter(|start| start.elapsed() < TILE_REFLOW_DURATION);
-        let remaining = started.map_or(0., |start| {
-            let t = (start.elapsed().as_secs_f32() / TILE_REFLOW_DURATION.as_secs_f32()).min(1.);
-            (1. - t).powi(2) * (1. - 1.5 * t)
-        });
-        let offset = window.with_element_state(id.expect("tile has a stable ID"), |previous, _| {
-            let from = previous.map_or(Point::default(), |previous: TilePosition| {
-                if previous.started == started {
-                    previous.from
-                } else {
-                    previous.origin - bounds.origin
-                }
+        let origin = scroll_origin(&self.scroll);
+        let natural = bounds - origin;
+        let target = self.lifted.map_or(natural.origin, |position| position - origin);
+        let immediate = self.reduced
+            || self.lifted.is_some()
+            || !window.interactive_style_animations_enabled();
+        let shown = window.with_element_state(id.expect("tile has a stable ID"), |state, _| {
+            let mut state = state.unwrap_or_else(|| TilePosition {
+                x: Tween::new(f32::from(target.x)),
+                y: Tween::new(f32::from(target.y)),
             });
-            let offset = from * remaining;
-            (offset, TilePosition { started, origin: bounds.origin + offset, from })
+            let shown = point(
+                px(state.x.update(f32::from(target.x), REORDER_DURATION, immediate)),
+                px(state.y.update(f32::from(target.y), REORDER_DURATION, immediate)),
+            );
+            (shown, state)
         });
-        let mut displayed = bounds;
-        displayed.origin += offset;
-        if started.is_some() && (bounds.intersects(&window.content_mask().bounds)
-            || displayed.intersects(&window.content_mask().bounds))
-        {
+        self.slots.borrow_mut().insert(self.key, (natural, shown));
+        let offset = shown - natural.origin;
+        let clip = window.content_mask().bounds;
+        if shown != target && (bounds.intersects(&clip) || (bounds + offset).intersects(&clip)) {
             window.request_animation_frame();
         }
         window.with_element_offset(offset, |window| self.content.prepaint(window, cx));
@@ -904,7 +1569,11 @@ pub(super) fn pointer_events(content: impl IntoElement, enabled: bool) -> AnyEle
     if enabled {
         content.into_any_element()
     } else {
-        NoPointerEvents(content.into_any_element()).into_any_element()
+        NoPointerEvents {
+            content: content.into_any_element(),
+            clip: None,
+        }
+        .into_any_element()
     }
 }
 
@@ -1009,7 +1678,10 @@ impl<const N: usize> Element for AnimatedValues<N> {
     }
 }
 
-struct NoPointerEvents(AnyElement);
+struct NoPointerEvents {
+    content: AnyElement,
+    clip: Option<ScrollHandle>,
+}
 
 impl IntoElement for NoPointerEvents {
     type Element = Self;
@@ -1038,7 +1710,7 @@ impl Element for NoPointerEvents {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, ()) {
-        (self.0.request_layout(window, cx), ())
+        (self.content.request_layout(window, cx), ())
     }
 
     fn prepaint(
@@ -1050,7 +1722,12 @@ impl Element for NoPointerEvents {
         window: &mut Window,
         cx: &mut App,
     ) {
-        window.without_pointer_events(|window| self.0.prepaint(window, cx));
+        let mask = self.clip.as_ref().map(|scroll| ContentMask {
+            bounds: scroll.bounds(),
+        });
+        window.with_content_mask(mask, |window| {
+            window.without_pointer_events(|window| self.content.prepaint(window, cx));
+        });
     }
 
     fn paint(
@@ -1063,6 +1740,11 @@ impl Element for NoPointerEvents {
         window: &mut Window,
         cx: &mut App,
     ) {
-        window.without_pointer_events(|window| self.0.paint(window, cx));
+        let mask = self.clip.as_ref().map(|scroll| ContentMask {
+            bounds: scroll.bounds(),
+        });
+        window.with_content_mask(mask, |window| {
+            window.without_pointer_events(|window| self.content.paint(window, cx));
+        });
     }
 }

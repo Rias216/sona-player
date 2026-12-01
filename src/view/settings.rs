@@ -10,25 +10,6 @@ const RAIL_WIDTH: f32 = 61.;
 const COLLAPSE_AT: f32 = 138.;
 const SIDEBAR_DURATION: Duration = Duration::from_millis(260);
 
-#[derive(Clone)]
-struct SidebarDrag {
-    item: SidebarItem,
-    name: String,
-}
-
-impl Render for SidebarDrag {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .bg(rgb(palette().active))
-            .text_color(rgb(palette().text))
-            .shadow_md()
-            .child(self.name.clone())
-    }
-}
-
 impl SidebarItem {
     pub(super) fn page(self) -> Page {
         match self {
@@ -284,18 +265,18 @@ impl Desk {
         })
     }
 
-    fn reorder_sidebar(&mut self, from: SidebarItem, to: SidebarItem, after: bool) {
+    pub(super) fn reorder_sidebar(&mut self, from: SidebarItem, to: SidebarItem) {
         if from == to {
             return;
         }
         self.edit(|lib| {
             let mut order = lib.sidebar_items();
-            if order.contains(&from) {
-                order.retain(|item| *item != from);
-                if let Some(target) = order.iter().position(|item| *item == to) {
-                    order.insert(target + usize::from(after), from);
-                    lib.sidebar.order = order;
-                }
+            if let Some(source) = order.iter().position(|item| *item == from)
+                && let Some(target) = order.iter().position(|item| *item == to)
+            {
+                order.remove(source);
+                order.insert(target, from);
+                lib.sidebar.order = order;
             }
             Ok(())
         });
@@ -310,34 +291,6 @@ impl Desk {
             }
             Ok(())
         });
-    }
-
-    fn sidebar_drag_target(
-        &self,
-        row: Stateful<Div>,
-        item: SidebarItem,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let midpoint = std::rc::Rc::new(std::cell::Cell::new(None));
-        let measured = midpoint.clone();
-        div()
-            .on_children_prepainted(move |children, _, _| {
-                measured.set(children.first().map(|bounds| bounds.center().y));
-            })
-            .child(
-                row.drag_over(|style, _: &SidebarDrag, _, _| {
-                    style
-                        .bg(rgb(palette().active))
-                        .border_color(rgba(accent_rgba(0x88)))
-                })
-                .on_drop(cx.listener(move |s, drag: &SidebarDrag, window, cx| {
-                    let after = midpoint
-                        .get()
-                        .is_some_and(|y| window.mouse_position().y >= y);
-                    s.reorder_sidebar(drag.item, item, after);
-                    cx.notify();
-                })),
-            )
     }
 
     pub(super) fn render_sidebar(
@@ -374,9 +327,15 @@ impl Desk {
 
         let gap = window.rem_size() * 0.25;
         let mut list = div().flex().flex_col().gap(gap);
-        let mut row_top = gpui::px(0.);
         let resizing = self.sidebar_motion.is_some() || self.sidebar_drag_width.is_some();
-        for (index, item) in items_to_show.into_iter().enumerate() {
+        let layout = self.sidebar_reorder.layout(
+            items_to_show,
+            &self.sidebar_scroll,
+            resizing || self.library.data.lyrics.reduce_motion,
+            window,
+        );
+        for &item in &layout.order {
+            let key = sidebar_item_key(item);
             let page = item.page();
             let hidden = self.library.data.sidebar.hidden_items.contains(&item);
             let mut row = match item {
@@ -452,7 +411,7 @@ impl Desk {
                         .flex_shrink_0()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(pill_btn(
-                            ("sidebar-inline-toggle", index),
+                            ("sidebar-inline-toggle", key),
                             if hidden { "Show" } else { "Hide" },
                             hidden,
                             cx.listener(move |s, _, _, cx| {
@@ -464,11 +423,9 @@ impl Desk {
                 );
             }
 
-            let name = self.page_title(page);
-            let tooltip = name.clone();
-            let drag = SidebarDrag { item, name };
-            let target = self.sidebar_drag_target(
-                row.on_mouse_down(
+            let tooltip = self.page_title(page);
+            let row = row
+                .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
                         s.close_search();
@@ -476,31 +433,27 @@ impl Desk {
                         cx.notify();
                     }),
                 )
-                .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |s, event: &gpui::MouseDownEvent, window, _| {
+                        s.sidebar_reorder.start(
+                            item,
+                            event.position,
+                            &s.sidebar_scroll,
+                            motion::ReorderAnchor::Row,
+                            window,
+                        );
+                    }),
+                )
+                .when(layout.is_lifted(item), |el| {
+                    el.bg(rgb(palette().active))
+                        .border_color(rgba(accent_rgba(0x88)))
+                        .shadow_md()
+                })
                 .when(rail, |row| {
                     row.tooltip(move |_, cx| cx.new(|_| SidebarTooltip(tooltip.clone())).into())
-                }),
-                item,
-                cx,
-            );
-            let top = f32::from(row_top);
-            let height = px(sidebar_row_height(
-                open_t,
-                matches!(item, Liked | NightDrive | Playlist(_)),
-            ));
-            row_top += height + gap;
-            let key = sidebar_item_key(item);
-            list = list.child(motion::animate_value(
-                ("sidebar-row-position", key),
-                top,
-                resizing,
-                move |shown| {
-                    target
-                        .relative()
-                        .top(gpui::px(shown - top))
-                        .into_any_element()
-                },
-            ));
+                });
+            list = list.child(layout.item(("sidebar-row-position", key), item, row));
         }
 
         let full_px = if expanded_w < 210. { 8. } else { 13. };
@@ -520,6 +473,7 @@ impl Desk {
                 div()
                     .id("sidebar-scroll")
                     .h_full()
+                    .track_scroll(&self.sidebar_scroll)
                     .overflow_y_scroll()
                     .px(px(scroll_px))
                     .pb_4()
@@ -685,6 +639,7 @@ impl Desk {
         self.theme_edit = None;
         self.theme_picker_motion = Default::default();
         self.settings_slider_drag = None;
+        self.sidebar_settings_reorder.cancel();
         self.settings_section = section;
         self.settings_tab_changed = (!self.library.data.lyrics.reduce_motion)
             .then(std::time::Instant::now);
@@ -1152,7 +1107,7 @@ impl Desk {
                 vec![
                     Self::group_row(
                         "Loudness normalization",
-                        "Match perceived volume across songs using YouTube loudness metadata.",
+                        "Match perceived volume across songs using loudness metadata.",
                         div()
                             .flex()
                             .items_center()
@@ -1193,7 +1148,7 @@ impl Desk {
                         .when(!norm_enabled, |el| el.opacity(0.42))
                         .child(self.inline_slider(
                             "Target loudness",
-                            "Set the reference loudness ceiling (-14 LUFS matches YouTube).",
+                            "Set the target level for normalized playback. The default is -14 LUFS.",
                             norm_target,
                             -20..=-8,
                             1,
@@ -1698,7 +1653,7 @@ impl Desk {
                     .child(
                         Self::group_row(
                             "6-band parametric equalizer",
-                            "Drag sliders or pick a Spotify-style preset. Click any band label to zero it.",
+                            "Drag the sliders or choose a preset. Click a band label to reset it to 0 dB.",
                             div()
                                 .flex()
                                 .items_center()
@@ -2201,14 +2156,16 @@ impl Desk {
             );
 
         let mut order = div().flex().flex_col();
-        let len = items.len();
+        let layout = self.sidebar_settings_reorder.layout(
+            items,
+            &self.scroll,
+            self.library.data.lyrics.reduce_motion,
+            window,
+        );
+        let len = layout.order.len();
         let row_stride = even_px(22.) + px(20.) + gpui::px(1.);
-        for (index, &item) in items.iter().enumerate() {
+        for (index, &item) in layout.order.iter().enumerate() {
             let name = self.page_title(item.page());
-            let drag = SidebarDrag {
-                item,
-                name: name.clone(),
-            };
             let shown = !self.library.data.sidebar.hidden_items.contains(&item);
             let has_separator = index + 1 < len;
             let row = div()
@@ -2224,6 +2181,9 @@ impl Desk {
                 } else {
                     palette().panel
                 }))
+                .when(layout.is_lifted(item), |el| {
+                    el.bg(rgb(palette().active)).shadow_md()
+                })
                 .flex()
                 .items_center()
                 .justify_between()
@@ -2237,7 +2197,18 @@ impl Desk {
                         .flex()
                         .items_center()
                         .gap(px(10.))
-                        .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |s, event: &gpui::MouseDownEvent, window, _| {
+                                s.sidebar_settings_reorder.start(
+                                    item,
+                                    event.position,
+                                    &s.scroll,
+                                    motion::ReorderAnchor::Row,
+                                    window,
+                                );
+                            }),
+                        )
                         .child(div().text_xs().text_color(rgb(palette().dim)).child("⋮⋮"))
                         .child(draw_icon(
                             item.icon(),
@@ -2280,13 +2251,10 @@ impl Desk {
                         cx.notify();
                     }),
                 ));
-            let row = self.sidebar_drag_target(row, item, cx);
-            let top = f32::from(row_stride * index);
-            order = order.child(motion::animate_value(
+            order = order.child(layout.item(
                 ("settings-sidebar-row-position", sidebar_item_key(item)),
-                top,
-                false,
-                move |shown| row.relative().top(gpui::px(shown - top)).into_any_element(),
+                item,
+                row,
             ));
         }
 

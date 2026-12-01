@@ -179,6 +179,7 @@ enum Dialog {
     ProfileAvatar(Point<Pixels>),
     ProfileBanner(Point<Pixels>),
     ProfileBannerCrop(view::BannerCrop),
+    OverviewCardSize(library::OverviewPanel, Point<Pixels>),
     AddTo(Track, Point<Pixels>),
     PlaylistEditor(PlaylistEditor, Point<Pixels>),
     Delete(u64),
@@ -437,6 +438,9 @@ struct Desk {
     sidebar_drag_width: Option<f32>,
     sidebar_motion: Option<(f32, Instant)>,
     sidebar_customizing: bool,
+    sidebar_scroll: gpui::ScrollHandle,
+    sidebar_reorder: view::ReorderList<library::SidebarItem>,
+    sidebar_settings_reorder: view::ReorderList<library::SidebarItem>,
     home_motion: view::HomeMotion,
     navigation_motion: view::NavigationMotion,
     settings_tab_changed: Option<Instant>,
@@ -706,6 +710,9 @@ impl Desk {
         self.theme_picker_motion = Default::default();
         self.listener_name = None;
         self.settings_slider_drag = None;
+        if page != Page::Settings {
+            self.sidebar_settings_reorder.cancel();
+        }
         self.theater.number_edit = None;
         if page != Page::Profile {
             self.listener_view.reset_hover();
@@ -2386,7 +2393,10 @@ impl Desk {
             return;
         }
         if k.key == "escape" {
-            let stopped_drag = self.cancel_queue_drag();
+            let stopped_drag = self.cancel_queue_drag()
+                | self.listener_view.overview_reorder.cancel()
+                | self.sidebar_reorder.cancel()
+                | self.sidebar_settings_reorder.cancel();
             let closed_overlay =
                 self.dialog.is_some() || self.editing_search || self.drag.is_some() || stopped_drag;
             self.dialog = None;
@@ -2968,12 +2978,14 @@ fn run() -> Result<()> {
     };
     let net = net::NetClient::new(stream::USER_AGENT)?;
     net::NetClient::init_shared(&net);
+    let playback_log = player::PlaybackLog::default();
     let (player, worker) = player::start(
         ui.clone(),
         benchmark,
         fixture,
         net.clone(),
         Some(data.clone()),
+        playback_log.clone(),
     );
     if playback.volume != 1. {
         let _ = player.send(Message::Volume(playback.volume.clamp(0., 1.)));
@@ -3061,6 +3073,7 @@ fn run() -> Result<()> {
             }
         });
     }
+    let profile_playback = playback_log.clone();
     Application::new()
         .with_assets(art::EmbeddedAssets)
         .run(move |cx: &mut App| {
@@ -3141,6 +3154,16 @@ fn run() -> Result<()> {
                                     }
                                     Event::Ended => desk.next(true),
                                     Event::Listen(track) => desk.record_listen(track),
+                                    Event::ListeningTime => {
+                                        match profile_playback.save(&mut desk.library) {
+                                            Ok(true) => desk.listener_view.invalidate(),
+                                            Ok(false) => return,
+                                            Err(error) => {
+                                                eprintln!("Could not save listening time: {error:#}");
+                                                return;
+                                            }
+                                        }
+                                    }
                                     Event::Blended(old, next) => desk.on_song_blended(old, next),
                                     Event::Search(id, result) if id == desk.request => {
                                         desk.apply_search_results(result)
@@ -3372,6 +3395,9 @@ fn run() -> Result<()> {
                     sidebar_drag_width: None,
                     sidebar_motion: None,
                     sidebar_customizing: false,
+                    sidebar_scroll: Default::default(),
+                    sidebar_reorder: Default::default(),
+                    sidebar_settings_reorder: Default::default(),
                     home_motion: view::HomeMotion::default(),
                     navigation_motion: Default::default(),
                     settings_tab_changed: None,
@@ -3403,6 +3429,10 @@ fn run() -> Result<()> {
     });
     let _ = finish.send(Message::Quit);
     let _ = worker.join();
+    if playback_log.has_pending() {
+        let mut library = Collection::open(data.join("library.json"))?;
+        playback_log.save(&mut library)?;
+    }
     Ok(())
 }
 
