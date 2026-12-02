@@ -42,6 +42,77 @@ pub fn current_day() -> u64 {
         / 86_400
 }
 
+pub(crate) fn transition_mix(library: &Library, day: u64) -> Vec<Track> {
+    const SIZE: usize = 24;
+    const POOL_SIZE: usize = 100;
+    let history = &library.listener.listens;
+    let mut heard = HashMap::new();
+    let mut pairs = HashMap::new();
+    for (index, listen) in history.iter().enumerate().rev().take(4_000) {
+        *heard.entry(listen.track_id.as_ref()).or_insert(0_u32) += 1;
+        if let Some(previous) = index.checked_sub(1).and_then(|i| history.get(i))
+            && let Some(gap) = listen.played_at.checked_sub(previous.played_at)
+            && gap <= 30 * 60
+            && listen.track_id != previous.track_id
+        {
+            *pairs
+                .entry((previous.track_id.as_ref(), listen.track_id.as_ref()))
+                .or_insert(0_u32) += 1;
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut candidates: Vec<_> = library
+        .liked
+        .iter()
+        .chain(library.recent.iter())
+        .chain(
+            heard.keys().filter_map(|&id| library.listener.tracks.get(id)),
+        )
+        .filter(|track| !track.id.is_empty() && track.id != "fixture" && seen.insert(&track.id))
+        .collect();
+    let liked: HashSet<_> = library.liked.iter().map(|track| track.id.as_str()).collect();
+    candidates.sort_unstable_by_key(|track| {
+        let plays = library.taste.plays.get(&track.id).copied().unwrap_or(0);
+        let listens = heard.get(track.id.as_str()).copied().unwrap_or(0);
+        (
+            std::cmp::Reverse(
+                plays.max(listens)
+                    .saturating_add(u32::from(liked.contains(track.id.as_str()))),
+            ),
+            &track.id,
+        )
+    });
+    candidates.truncate(POOL_SIZE);
+    if candidates.len() < 2 {
+        return Vec::new();
+    }
+    let mut random = fastrand::Rng::with_seed(day);
+    let first = random.usize(..candidates.len().min(10));
+    let mut pool: Vec<_> = candidates
+        .into_iter()
+        .map(|track| (track, primary(track), random.u64(..)))
+        .collect();
+    let (mut current, mut artist, _) = pool.swap_remove(first);
+    let mut tracks = vec![current.clone()];
+    while !pool.is_empty() && tracks.len() < SIZE {
+        let index = pool
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (next, next_artist, jitter))| {
+                let pair = (current.id.as_str(), next.id.as_str());
+                let count = pairs.get(&pair).copied().unwrap_or(0)
+                    + pairs.get(&(pair.1, pair.0)).copied().unwrap_or(0);
+                (count, !artist.is_empty() && artist == *next_artist, *jitter)
+            })
+            .map(|(index, _)| index)
+            .expect("nonempty track pool");
+        (current, artist, _) = pool.swap_remove(index);
+        tracks.push(current.clone());
+    }
+    tracks
+}
+
 #[derive(Default)]
 pub struct MixDiscovery {
     pub radio: HashMap<String, Vec<Track>>,
@@ -1314,6 +1385,35 @@ mod tests {
             duration,
             ..Default::default()
         }.into()
+    }
+
+    #[test]
+    fn transition_mix_prefers_familiar_songs_with_unfamiliar_neighbors() {
+        let mut library = Library::default();
+        let a = track("a", "One", "", 180);
+        let b = track("b", "Two", "", 180);
+        let c = track("c", "Three", "", 180);
+        library.liked.push(a.clone());
+        assert!(transition_mix(&library, 1).is_empty());
+        library.recent.extend([a, b.clone()]);
+        let listener = std::sync::Arc::make_mut(&mut library.listener);
+        listener.tracks.insert(c.id.clone(), c);
+        listener.listens = [(1_000, "a"), (1_180, "b"), (4_000, "c")]
+            .into_iter()
+            .map(|(played_at, id)| crate::library::Listen { played_at, track_id: id.into() })
+            .collect::<Vec<_>>()
+            .into();
+        let mut checked = 0;
+        for day in 1..=30 {
+            let mix = transition_mix(&library, day);
+            assert_eq!(mix.len(), 3);
+            if mix[0].id != "c" {
+                assert_eq!(mix[1].id, "c");
+                checked += 1;
+            }
+            assert_eq!(mix, transition_mix(&library, day));
+        }
+        assert!(checked > 0);
     }
 
     #[test]

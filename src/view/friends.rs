@@ -37,6 +37,17 @@ enum SessionKind {
     Following { ready: bool },
 }
 
+impl SessionKind {
+    fn end_label(self) -> Option<&'static str> {
+        match self {
+            Self::Link => None,
+            Self::Hosting { .. } => Some("End session"),
+            Self::Following { ready: true } => Some("Leave session"),
+            Self::Following { ready: false } => Some("Cancel join"),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct SessionPanel {
     kind: SessionKind,
@@ -287,7 +298,7 @@ fn photo(encoded: &str) -> Option<Arc<gpui::Image>> {
     )))
 }
 
-fn avatar(profile: Option<&Profile>, size: f32) -> Div {
+pub(super) fn avatar(profile: Option<&Profile>, size: f32) -> Div {
     let photo = profile.and_then(|profile| photo(&profile.avatar));
     div()
         .size(px(size))
@@ -940,6 +951,8 @@ impl Desk {
             cx.listener(move |s, _, _, cx| {
                 if s.social.prompt == Some((peer, id)) && s.social.invitation(peer) == Some(id) {
                     s.join_social_room(peer);
+                } else {
+                    s.show_action_notice("That invitation changed or expired. Ask your friend for a fresh invite.", cx);
                 }
                 cx.notify();
             }),
@@ -1005,7 +1018,7 @@ impl Desk {
             });
         }
         let contacts = &self.library.data.social.contacts;
-        let now = crate::library::unix_time_ms();
+        let now = crate::social::room_time_ms();
         let local_playback = || {
             if self.social.waiting_for_song() {
                 (None, false)
@@ -1024,9 +1037,12 @@ impl Desk {
                     now,
                 );
                 let (track, playing) = if stage.turn.dj != host {
-                    link.playback.as_ref().map_or((None, false), |frame| {
-                        (frame.live.track.clone(), frame.live.playing)
-                    })
+                    link.playback
+                        .as_ref()
+                        .filter(|frame| frame.playback_fresh())
+                        .map_or((None, false), |frame| {
+                            (frame.live.track.clone(), frame.live.playing)
+                        })
                 } else {
                     local_playback()
                 };
@@ -1045,7 +1061,12 @@ impl Desk {
                     stage: Some(stage),
                     track,
                     playing,
-                    unavailable: failed_track.is_some(),
+                    unavailable: failed_track.as_ref().is_some_and(|id| {
+                        self.state
+                            .track
+                            .as_ref()
+                            .is_some_and(|track| track.id == *id)
+                    }),
                 }
             }
             Room::Following {
@@ -1063,6 +1084,7 @@ impl Desk {
                 let name = link
                     .as_ref()
                     .map(|link| link.name.as_str())
+                    .filter(|name| !name.is_empty())
                     .or_else(|| contacts.get(host).map(Contact::name))
                     .unwrap_or("your friend");
                 let stage = link.as_ref().and_then(|link| link.stage.as_ref());
@@ -1085,6 +1107,8 @@ impl Desk {
                         format!("Connecting to {name}…")
                     } else if *reconnecting {
                         format!("Reconnecting to {name}…")
+                    } else if link.as_ref().is_some_and(|link| link.passing_dj()) {
+                        "Waiting for the host to confirm the DJ handoff…".into()
                     } else {
                         stage.map_or_else(
                             || format!("Listening with {name}"),
@@ -1096,10 +1120,23 @@ impl Desk {
                     track,
                     playing,
                     controls_turn,
-                    unavailable: failed_track.is_some(),
+                    unavailable: failed_track.as_ref().is_some_and(|id| {
+                        self.state
+                            .track
+                            .as_ref()
+                            .is_some_and(|track| track.id == *id)
+                    }),
                 }
             }
         };
+        if !self.social.connected {
+            panel.summary = "Connecting to a relay…".into();
+        } else if let Some(Room::Hosting { link, .. }) = &self.social.room
+            && link.turn.dj != link.magnet.host
+            && link.playback.as_ref().is_none_or(|frame| !frame.playback_fresh())
+        {
+            panel.summary = "Waiting for updates from the guest DJ…".into();
+        }
         panel.unavailable |= panel
             .track
             .as_ref()
@@ -1177,14 +1214,29 @@ impl Desk {
                     }),
                 )
                 .h(px(32.)),
-            ),
+            )
+            .when_some(panel.kind.end_label(), |el, label| {
+                el.child(
+                    social_button(
+                        "leave-friends-room",
+                        Icon::Close,
+                        label,
+                        false,
+                        cx.listener(|s, _, _, cx| {
+                            s.end_social_room();
+                            cx.notify();
+                        }),
+                    )
+                    .h(px(32.)),
+                )
+            }),
         };
         let summary = if let Some(track) = panel.track.as_ref() {
             format!("{} · {}", panel.summary, track_label(track))
         } else {
             panel.summary
         };
-        let stacked = matches!(panel.kind, SessionKind::Link) && width < 470.;
+        let stacked = width < 470.;
         let body = home::surface()
             .px(px(11.))
             .py(px(8.))
@@ -1632,16 +1684,14 @@ impl Desk {
             }),
         ))
         .tooltip(control_tooltip("Close room"));
-        let (end_label, shared) = match panel.kind {
-            SessionKind::Hosting { shared } => ("End session", Some(shared)),
-            SessionKind::Following { ready: true } => ("Leave session", None),
-            SessionKind::Following { ready: false } => ("Cancel join", None),
-            SessionKind::Link => return None,
+        let shared = match panel.kind {
+            SessionKind::Hosting { shared } => Some(shared),
+            _ => None,
         };
         let end = social_button(
             "end-friends-room",
             Icon::Close,
-            end_label,
+            panel.kind.end_label()?,
             false,
             cx.listener(|s, _, _, cx| {
                 s.end_social_room();
@@ -2208,7 +2258,7 @@ impl Desk {
         match &self.social.room {
             Some(Room::Following { .. }) => FriendInviteAction::Unavailable,
             Some(Room::Hosting { link, .. })
-                if link.has_guest(peer, crate::library::unix_time_ms()) =>
+                if link.has_guest(peer, crate::social::room_time_ms()) =>
             {
                 FriendInviteAction::Unavailable
             }

@@ -7,7 +7,7 @@ use crate::{
     player::Message,
     stream::ActiveStream,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::VecDeque,
     fs::File,
@@ -1279,6 +1279,74 @@ impl TrackDecoder {
                 }
             }
         }
+    }
+}
+
+pub(crate) const WAVEFORM_BARS: usize = 96;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Waveform {
+    pub duration_ms: u32,
+    pub peaks: Vec<u8>,
+}
+
+impl Waveform {
+    pub(crate) const MIX: MixFormat = MixFormat {
+        sample_rate: 8_000,
+        channels: 2,
+        is_float: true,
+        bits_per_sample: 32,
+    };
+
+    pub(crate) fn decode(mut decoder: TrackDecoder, aborted: &AtomicBool) -> Result<Self> {
+        // Keep mean-square energy per 20 ms of PCM. Use decoded frame counts so the
+        // waveform stays aligned even when a decoder returns uneven batches.
+        let rate = Self::MIX.sample_rate as usize;
+        let channels = Self::MIX.channels as usize;
+        let bucket_samples = rate * channels / 50;
+        let mut samples = 0_usize;
+        let mut energy = 0_f32;
+        let mut buckets = Vec::new();
+        let mut pcm = Vec::new();
+        loop {
+            ensure!(!aborted.load(Ordering::Relaxed), "Waveform cancelled");
+            pcm.clear();
+            if !decoder.decode_next(&mut pcm)? {
+                break;
+            }
+            for value in &pcm {
+                energy += value * value;
+                samples += 1;
+                if samples.is_multiple_of(bucket_samples) {
+                    buckets.push(energy / bucket_samples as f32);
+                    energy = 0.;
+                }
+            }
+        }
+        ensure!(samples >= channels, "The song contained no decoded audio");
+        if !samples.is_multiple_of(bucket_samples) {
+            buckets.push(energy / (samples % bucket_samples) as f32);
+        }
+        let duration_ms = ((samples / channels) as u64 * 1_000 / rate as u64).max(1);
+        ensure!(
+            duration_ms <= crate::social::MAX_DURATION_MS,
+            "Audio is too long"
+        );
+        // A single transient can reach full scale in nearly every interval of
+        // a mastered song. RMS keeps quieter verses and fades legible.
+        let levels: Vec<_> = (0..WAVEFORM_BARS)
+            .map(|index| {
+                let first = index * buckets.len() / WAVEFORM_BARS;
+                let last = ((index + 1) * buckets.len() / WAVEFORM_BARS).max(first + 1);
+                (buckets[first..last].iter().sum::<f32>() / (last - first) as f32).sqrt()
+            })
+            .collect();
+        let loudest = levels.iter().copied().fold(0.08_f32, f32::max);
+        let peaks = levels.into_iter().map(|level| (level / loudest * 255.).round() as u8).collect();
+        Ok(Self {
+            duration_ms: duration_ms as u32,
+            peaks,
+        })
     }
 }
 

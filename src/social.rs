@@ -1,12 +1,18 @@
 mod relay;
 mod session;
+mod share;
+pub(crate) use session::time_ms as room_time_ms;
 pub(crate) use session::{MAX_SUGGESTIONS, Magnet, Member, Stage, SuggestionKey};
+pub(crate) use share::{
+    NOTE_LIMIT, ReceivedShare, SongHighlight, SongNote, prepare_share_attachment,
+    read_share_attachment,
+};
 
 use crate::{
     Desk,
     catalog::{Track, TrackData},
-    library::unix_time_ms,
-    player::Message,
+    library::{ListenerProfile, unix_time_ms},
+    player::{Message, RoomPlayback},
 };
 use anyhow::{Result, ensure};
 use gpui::{Context, Task};
@@ -26,7 +32,10 @@ const CONTACT_REFRESH: u64 = 12 * 60 * 60 * 1000;
 const PROFILE_RENEW: u64 = 6 * 60 * 60 * 1000;
 const LIVE_TTL: u64 = 80_000;
 const ROOM_TTL: u64 = 28_000;
-const MAX_DURATION_MS: u64 = 24 * 60 * 60 * 1000;
+const RELAY_WARNING_AFTER: Duration = Duration::from_secs(10);
+const DJ_RECOVERED: &str =
+    "The guest DJ left or stopped confirming updates. DJ control returned to you.";
+pub(crate) const MAX_DURATION_MS: u64 = 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -34,11 +43,13 @@ pub(crate) struct Preferences {
     pub enabled: bool,
     identity: Vec<u8>,
     pub contacts: BTreeMap<PublicKey, Contact>,
+    #[serde(skip_serializing_if = "share::SongShares::is_empty")]
+    pub shares: share::SongShares,
 }
 
 impl Preferences {
     pub(crate) fn is_empty(&self) -> bool {
-        !self.enabled && self.identity.is_empty() && self.contacts.is_empty()
+        !self.enabled && self.identity.is_empty() && self.contacts.is_empty() && self.shares.is_empty()
     }
 
     fn make_contact(&mut self, peer: PublicKey) -> Option<&mut Contact> {
@@ -55,10 +66,15 @@ impl Preferences {
     }
 
     fn can_receive_approval(&self, peer: PublicKey, action: &Approval) -> bool {
-        if let Some(contact) = self.contacts.get(&peer) {
-            return contact.remote.as_ref().is_none_or(|old| old.at < action.at);
+        let contact = self.contacts.get(&peer);
+        if contact
+            .and_then(|contact| contact.remote.as_ref())
+            .is_some_and(|old| old.at >= action.at)
+        {
+            return false;
         }
         !action.approved
+            || contact.is_some_and(Contact::visible)
             || self
                 .contacts
                 .values()
@@ -84,6 +100,9 @@ impl Preferences {
         };
         contact.remote = Some(action);
         contact.dismissed = false;
+        if matches!(change, ApprovalChange::Withdrawn) {
+            self.shares.drop_outgoing(peer);
+        }
         Some(change)
     }
 }
@@ -101,6 +120,8 @@ pub(crate) struct Contact {
     remote: Option<Approval>,
     dismissed: bool,
     pub profile: Option<(u64, Arc<Profile>)>,
+    #[serde(skip_serializing_if = "session::is_false")]
+    scoped_profile: bool,
 }
 
 impl Contact {
@@ -138,6 +159,36 @@ impl Contact {
             now / 120_000 + 1
         } else {
             0
+        }
+    }
+
+    fn profile_consent(&self) -> Option<ProfileConsent> {
+        let local = self.local.as_ref().filter(|approval| approval.approved)?;
+        let remote = self
+            .remote
+            .as_ref()
+            .filter(|approval| approval.approved && !self.dismissed)?;
+        Some(ProfileConsent {
+            sender: local.at,
+            recipient: remote.at,
+        })
+    }
+
+    fn accepts_profile(&self, at: u64, update: &ProfileUpdate) -> bool {
+        let Some(consent) = self.profile_consent() else {
+            return false;
+        };
+        at >= consent.recipient
+            && update.consent.map_or(!self.scoped_profile, |pair| {
+                pair.sender == consent.recipient && pair.recipient == consent.sender
+            })
+            && self.profile.as_ref().is_none_or(|(newest, _)| at > *newest)
+    }
+
+    fn receive_profile(&mut self, at: u64, update: ProfileUpdate) {
+        if self.accepts_profile(at, &update) {
+            self.scoped_profile |= update.consent.is_some();
+            self.profile = Some((at, update.profile));
         }
     }
 }
@@ -249,10 +300,24 @@ pub(crate) struct Profile {
     pub playlists: Vec<(String, usize)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct ProfileConsent {
+    sender: u64,
+    recipient: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ProfileUpdate {
+    #[serde(flatten)]
+    profile: Arc<Profile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    consent: Option<ProfileConsent>,
+}
+
 impl Profile {
     fn fit(mut self) -> Self {
         let fits = |profile: &Self| {
-            serde_json::to_vec(profile).is_ok_and(|bytes| bytes.len() < relay::MAX_PAYLOAD - 128)
+            serde_json::to_vec(profile).is_ok_and(|bytes| bytes.len() < relay::MAX_PAYLOAD - 160)
         };
         if !fits(&self) {
             self.history.truncate(8);
@@ -284,6 +349,19 @@ impl Profile {
     }
 }
 
+fn profile_appearance_changed(
+    previous: &Arc<ListenerProfile>,
+    current: &Arc<ListenerProfile>,
+) -> bool {
+    !Arc::ptr_eq(previous, current)
+        && (previous.username != current.username
+            || !Arc::ptr_eq(&previous.avatar.bytes(), &current.avatar.bytes())
+            || previous.active_banner() != current.active_banner()
+            || previous.banner_position != current.banner_position
+            || !Arc::ptr_eq(&previous.banner.bytes(), &current.banner.bytes())
+            || !Arc::ptr_eq(&previous.banner_collage.bytes(), &current.banner_collage.bytes()))
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum RoomSignal {
     #[default]
@@ -305,6 +383,8 @@ pub(crate) struct Live {
     profile_request: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     invite_ticket: Option<session::Ticket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    playback_valid_ms: Option<u64>,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -319,6 +399,7 @@ impl Live {
             && self.duration_ms <= MAX_DURATION_MS
             && (!self.playing || self.track.is_some())
             && (self.invite_ticket.is_none() || matches!(self.room, RoomSignal::Host(_)))
+            && self.playback_valid_ms.is_none_or(|ms| ms <= ROOM_TTL)
     }
 
     fn position(&self, age_ms: u64) -> u64 {
@@ -333,16 +414,17 @@ impl Live {
             || self.profile_request != old.profile_request
             || self.invite_ticket != old.invite_ticket
             || self.duration_ms != old.duration_ms
-            || (sync_position && self.position_ms.abs_diff(old.position(age)) > 900)
+            || (sync_position && self.position_ms.abs_diff(old.position(age)) > 200)
     }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 enum Body {
     Contact(Approval),
-    Profile(Arc<Profile>),
+    Profile(ProfileUpdate),
     Live(Live),
     Session(session::Message),
+    Share(share::SharePart),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -351,6 +433,7 @@ enum Topic {
     Profile,
     Live,
     Session,
+    Share,
 }
 
 impl Topic {
@@ -359,6 +442,7 @@ impl Topic {
             Self::Contact => "sona-friends-v1",
             Self::Profile => "sona-profile-v1",
             Self::Live | Self::Session => "sona-listening-v1",
+            Self::Share => "sona-song-share-v1",
         }
     }
 
@@ -384,10 +468,14 @@ impl Packet {
             Body::Profile(_) => Topic::Profile,
             Body::Live(_) => Topic::Live,
             Body::Session(_) => Topic::Session,
+            Body::Share(_) => Topic::Share,
         }
     }
 
     fn valid(&self) -> bool {
+        if let Body::Session(message) = &self.body {
+            return message.timely(self.at, session::time_ms()) && message.valid();
+        }
         let now = unix_time_ms();
         if self.at > now.saturating_add(60_000) {
             return false;
@@ -397,9 +485,10 @@ impl Packet {
             Body::Contact(action) => {
                 age <= 31 * 86_400_000 && action.at <= self.at && action.name.len() <= 128
             }
-            Body::Profile(profile) => age <= 31 * 86_400_000 && profile.valid(),
+            Body::Profile(update) => age <= 31 * 86_400_000 && update.profile.valid(),
             Body::Live(live) => age < LIVE_TTL && live.valid(),
-            Body::Session(message) => age < ROOM_TTL && message.valid(),
+            Body::Share(part) => age < share::SHARE_TTL && part.valid(),
+            Body::Session(_) => unreachable!(),
         }
     }
 }
@@ -407,12 +496,15 @@ impl Packet {
 pub(crate) enum NetworkEvent {
     Connected(bool),
     Incoming(PublicKey, Packet),
+    ShareAccepted(PublicKey, u64),
 }
 
 pub(crate) struct Presence {
     pub at: u64,
     pub live: Live,
     received: Instant,
+    age_at_receive: u64,
+    timed: bool,
 }
 
 impl Presence {
@@ -422,8 +514,53 @@ impl Presence {
     }
 
     pub fn room_fresh(&self) -> bool {
-        unix_time_ms().saturating_sub(self.at) < ROOM_TTL
-            && self.received.elapsed() < Duration::from_millis(ROOM_TTL)
+        self.age() < ROOM_TTL
+    }
+
+    fn age(&self) -> u64 {
+        self.age_at(Instant::now())
+    }
+
+    fn age_at(&self, now: Instant) -> u64 {
+        self.age_at_receive
+            .saturating_add(now.saturating_duration_since(self.received).as_millis() as u64)
+    }
+
+    fn position_at(&self, now: Instant) -> u64 {
+        self.live.position(self.age_at(now))
+    }
+
+    fn relayed_at(&self, now: Instant) -> Live {
+        Live {
+            position_ms: self.position_at(now),
+            playback_valid_ms: Some(
+                self.playback_deadline()
+                    .saturating_duration_since(now)
+                    .as_millis() as u64,
+            ),
+            ..self.live.clone()
+        }
+    }
+
+    fn playback_timeout(&self) -> Duration {
+        if self.timed {
+            session::PLAYBACK_TIMEOUT
+        } else {
+            session::LEGACY_PLAYBACK_TIMEOUT
+        }
+    }
+
+    pub(crate) fn playback_fresh(&self) -> bool {
+        Instant::now() < self.playback_deadline()
+    }
+
+    fn playback_deadline(&self) -> Instant {
+        let window = self
+            .live
+            .playback_valid_ms
+            .map_or_else(|| self.playback_timeout(), Duration::from_millis)
+            .min(self.playback_timeout());
+        self.received + window.saturating_sub(Duration::from_millis(self.age_at_receive))
     }
 
     pub fn listening_in(&self, id: u64) -> bool {
@@ -446,6 +583,11 @@ pub(crate) enum Room {
     },
 }
 
+struct ProfileFrame {
+    packet: Arc<Packet>,
+    resent_at: Option<u64>,
+}
+
 #[derive(Default)]
 pub(crate) struct Social {
     service: Option<relay::Service>,
@@ -453,6 +595,8 @@ pub(crate) struct Social {
     generation: u64,
     pub key: Option<PublicKey>,
     pub connected: bool,
+    room_relay_wait: RelayWait,
+    pending_room_notice: Option<&'static str>,
     pub error: Option<&'static str>,
     pub hint: Option<&'static str>,
     pub prompt: Option<(PublicKey, u64)>,
@@ -463,13 +607,26 @@ pub(crate) struct Social {
     live: BTreeMap<PublicKey, Arc<Packet>>,
     session_frames: BTreeMap<PublicKey, Arc<Packet>>,
     session_departures: BTreeMap<PublicKey, Arc<Packet>>,
+    share_parts: share::ShareParts,
     closed_links: VecDeque<(Instant, Magnet)>,
-    profile: Option<Arc<Packet>>,
-    profile_resends: HashMap<PublicKey, Arc<Packet>>,
+    profile: Option<(u64, Arc<Profile>)>,
+    profile_frames: HashMap<PublicKey, ProfileFrame>,
+    profile_source: Option<Arc<ListenerProfile>>,
     profile_work: Option<Task<()>>,
     profile_built: Option<Instant>,
     had_friends: bool,
     turn_start: TurnStart,
+    following_track: Option<String>,
+    player_in_room: bool,
+    resume_dj_on_reconnect: bool,
+}
+
+#[derive(Default)]
+enum RelayWait {
+    #[default]
+    Idle,
+    Waiting(Instant),
+    Reported,
 }
 
 #[derive(Default)]
@@ -480,7 +637,56 @@ enum TurnStart {
     Starting(String),
 }
 
+#[derive(PartialEq, Eq)]
+enum GuestExit {
+    Leave,
+    Timeout,
+    PlayLocally,
+}
+
 impl Social {
+    fn profile_for(
+        &mut self,
+        peer: PublicKey,
+        contact: &Contact,
+        now: u64,
+        refresh: bool,
+    ) -> Option<Arc<Packet>> {
+        let (built_at, profile) = self.profile.as_ref()?;
+        let consent = contact.profile_consent()?;
+        let previous = self.profile_frames.get(&peer);
+        let resent_at = previous.and_then(|frame| frame.resent_at);
+        let refresh = refresh && resent_at.is_none_or(|at| now.saturating_sub(at) >= 30_000);
+        if let Some(previous) = previous
+            && let Body::Profile(update) = &previous.packet.body
+            && update.consent == Some(consent)
+            && Arc::ptr_eq(&update.profile, profile)
+            && previous.packet.at >= *built_at
+            && !refresh
+        {
+            return Some(previous.packet.clone());
+        }
+        let at = now
+            .max(*built_at)
+            .max(consent.sender)
+            .max(previous.map_or(0, |frame| frame.packet.at + 1));
+        let packet = Arc::new(Packet {
+            at,
+            body: Body::Profile(ProfileUpdate {
+                profile: profile.clone(),
+                consent: Some(consent),
+            }),
+        });
+        self.profile_frames.insert(
+            peer,
+            ProfileFrame {
+                packet: packet.clone(),
+                resent_at: if refresh { Some(now) } else { resent_at },
+            },
+        );
+        Some(packet)
+    }
+
     pub fn is_following(&self) -> bool {
         match &self.room {
             Some(Room::Hosting { link, .. }) => link.turn.dj != link.magnet.host,
@@ -488,12 +694,10 @@ impl Social {
                 link, reconnecting, ..
             }) => {
                 *reconnecting
-                    || link.as_ref().is_none_or(|link| {
-                        link.stage.as_ref().map_or_else(
-                            || link.playback.is_some(),
-                            |stage| Some(stage.turn.dj) != self.key,
-                        )
-                    })
+                    || link
+                        .as_ref()
+                        .and_then(|link| link.stage.as_ref())
+                        .is_none_or(|stage| Some(stage.turn.dj) != self.key)
             }
             _ => false,
         }
@@ -510,7 +714,7 @@ impl Social {
                 *reconnecting
                     || link.stage.as_ref().map_or_else(
                         || link.playback.is_none(),
-                        |stage| Some(stage.turn.dj) != self.key || link.pass_to.is_some(),
+                        |stage| Some(stage.turn.dj) != self.key || link.passing_dj(),
                     )
             }
             _ => false,
@@ -636,6 +840,22 @@ fn protect(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
 }
 
 impl Desk {
+    fn report_room_event(&mut self, message: &'static str) {
+        crate::compat::append_log(&format!(
+            "{} [Listen Together] {message}",
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        ));
+        self.add_notification_as(crate::NotificationKind::ListenTogether, message.into());
+        self.social.pending_room_notice = Some(message);
+    }
+
+    fn show_room_notice(&mut self, cx: &mut Context<Self>) {
+        if let Some(message) = self.social.pending_room_notice.take() {
+            self.show_action_notice(message, cx);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn set_social_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if enabled && self.library.data.social.identity.is_empty() {
             let keys = Keys::generate();
@@ -702,14 +922,26 @@ impl Desk {
                 self.social.error = None;
                 self.social_tick(cx);
             }
-            Err(_) => {
-                self.social.error =
-                    Some("Couldn’t open your Friends identity on this Windows account.")
+            Err(error) => {
+                crate::compat::append_log(&format!(
+                    "{} [Friends startup] {error:#}",
+                    chrono::Utc::now()
+                ));
+                let message = if self.social.room.is_some() {
+                    self.stop_social();
+                    "The session ended because Friends couldn’t restart. Reopen Sona and try again."
+                } else {
+                    "Friends couldn’t start. Check the Sona log for details, then reopen the app."
+                };
+                self.social.error = Some(message);
+                self.report_room_event(message);
+                self.show_room_notice(cx);
             }
         }
     }
 
     fn stop_social(&mut self) {
+        let _ = self.player.send(Message::SetRoomActive(false));
         if self.social.is_following() {
             let _ = self.player.send(Message::SetPlaying(false));
         }
@@ -717,6 +949,7 @@ impl Desk {
             generation: self.social.generation.wrapping_add(1),
             ..Default::default()
         };
+        self.publish_social();
         self.sync_preload();
     }
 
@@ -790,6 +1023,7 @@ impl Desk {
             contact.dismissed = !approve;
             if !approve {
                 contact.profile = None;
+                prefs.shares.drop_outgoing(peer);
             }
             Ok(true)
         });
@@ -807,9 +1041,10 @@ impl Desk {
     }
 
     fn drop_friend_session(&mut self, peer: PublicKey) {
+        self.social.share_parts.drop_peer(peer);
         self.social.presence.remove(&peer);
         self.social.live.remove(&peer);
-        self.social.profile_resends.remove(&peer);
+        self.social.profile_frames.remove(&peer);
         self.social.declined.remove(&peer);
         match &mut self.social.room {
             Some(Room::Following {
@@ -828,7 +1063,7 @@ impl Desk {
         if !self.library.data.social.enabled
             || matches!(self.social.room, Some(Room::Following { .. }))
             || matches!(&self.social.room, Some(Room::Hosting { link, .. })
-                if link.has_guest(peer, unix_time_ms()) || self.social.presence.get(&peer)
+                if link.has_guest(peer, session::time_ms()) || self.social.presence.get(&peer)
                     .is_some_and(|p| p.live.room == RoomSignal::Declined(link.magnet.id)))
             || !self
                 .library
@@ -852,7 +1087,7 @@ impl Desk {
     pub(crate) fn cancel_room_invite(&mut self, peer: PublicKey) -> bool {
         let Social { room, presence, .. } = &mut self.social;
         if let Some(Room::Hosting { link, .. }) = room
-            && !link.has_guest(peer, unix_time_ms())
+            && !link.has_guest(peer, session::time_ms())
             && !presence
                 .get(&peer)
                 .is_some_and(|p| p.listening_in(link.magnet.id))
@@ -885,6 +1120,7 @@ impl Desk {
             .and_then(|presence| presence.live.invite_ticket)
             .map(|ticket| session::GuestLink::new(Magnet { host, id, ticket }));
         self.end_social_room();
+        self.social.hint = None;
         self.social.room = Some(Room::Following {
             host,
             id,
@@ -906,7 +1142,7 @@ impl Desk {
         }
     }
 
-    pub(crate) fn leave_following(&mut self, pause: bool) -> bool {
+    fn leave_following(&mut self, reason: GuestExit) -> bool {
         let Some(Room::Following {
             host,
             id,
@@ -918,7 +1154,9 @@ impl Desk {
             return false;
         };
         let host = *host;
-        if *friend_invite {
+        let pause = reason != GuestExit::PlayLocally
+            && link.as_ref().is_none_or(|link| link.playback.is_some());
+        if *friend_invite && reason != GuestExit::Timeout {
             self.social.declined.insert(host, *id);
         }
         if let Some(link) = link {
@@ -927,6 +1165,8 @@ impl Desk {
         }
         self.social.room = None;
         self.social.turn_start = TurnStart::Live;
+        self.social.following_track = None;
+        self.social.resume_dj_on_reconnect = false;
         if pause {
             let _ = self.player.send(Message::SetPlaying(false));
         }
@@ -936,9 +1176,7 @@ impl Desk {
 
     pub(crate) fn end_social_room(&mut self) {
         let was_following = self.social.is_following();
-        let guest_joined = matches!(&self.social.room, Some(Room::Following { link, .. })
-            if link.as_ref().is_none_or(|link| link.playback.is_some()));
-        if self.leave_following(guest_joined) {
+        if self.leave_following(GuestExit::Leave) {
             self.sync_preload();
         } else {
             if let Some(Room::Hosting { link, .. }) = self.social.room.take() {
@@ -948,11 +1186,12 @@ impl Desk {
                     .push_front((Instant::now(), magnet));
                 self.social.closed_links.truncate(4);
                 let name = listener_name(&self.library.data.listener.username);
-                for (peer, magnet) in link.guest_magnets(unix_time_ms()) {
+                for (peer, magnet) in link.guest_magnets(session::time_ms()) {
                     self.session_departure(peer, magnet.host_message(name.clone(), None, None));
                 }
             }
             self.social.turn_start = TurnStart::Live;
+            self.social.following_track = None;
             if was_following {
                 let _ = self.player.send(Message::SetPlaying(false));
             }
@@ -974,6 +1213,12 @@ impl Desk {
             self.social.hint = None;
             self.publish_social();
             self.open_listening_room();
+            cx.notify();
+        } else {
+            self.show_action_notice(
+                self.social.error.unwrap_or("Enable Friends before starting a session."),
+                cx,
+            );
             cx.notify();
         }
     }
@@ -1026,6 +1271,7 @@ impl Desk {
             return;
         };
         let Some(self_key) = self.social.key else {
+            self.social.hint = self.social.error.or(Some("Enable Friends before joining this session."));
             return;
         };
         self.social.pending_magnet = None;
@@ -1033,8 +1279,8 @@ impl Desk {
             self.social.hint = Some("This link points to a room you host.");
             return;
         }
-        if matches!(&self.social.room, Some(Room::Following { host, id, .. })
-            if *host == magnet.host && *id == magnet.id)
+        if matches!(&self.social.room, Some(Room::Following { link: Some(link), .. })
+            if link.magnet == magnet && link.playback.is_some())
         {
             return;
         }
@@ -1048,13 +1294,14 @@ impl Desk {
             friend_invite: false,
             reconnecting: false,
         });
+        self.sync_room_playback();
         self.sync_preload();
         self.publish_social();
         self.open_listening_room();
     }
 
     fn session_departure(&mut self, peer: PublicKey, message: session::Message) {
-        let at = unix_time_ms().max(
+        let at = session::time_ms().max(
             self.social
                 .session_frames
                 .get(&peer)
@@ -1064,13 +1311,13 @@ impl Desk {
             peer,
             Arc::new(Packet {
                 at,
-                body: Body::Session(message),
+                body: Body::Session(message.timed(Default::default())),
             }),
         );
     }
 
     fn receive_session(&mut self, peer: PublicKey, at: u64, message: session::Message) {
-        let now = unix_time_ms();
+        let now = session::time_ms();
         if let Some(magnet) = self
             .social
             .closed_links
@@ -1095,10 +1342,13 @@ impl Desk {
             Some(Room::Hosting { link, .. }) => {
                 let turn = link.turn;
                 let previous = link.playback.as_ref().map(|frame| frame.at);
-                link.receive(peer, at, message, now);
+                let recovered = link.receive(peer, at, message, now);
                 if link.turn != turn {
                     self.room_turn_changed();
                     self.sync_room_playback();
+                    if recovered {
+                        self.report_room_event(DJ_RECOVERED);
+                    }
                 } else if link.playback.as_ref().map(|frame| frame.at) != previous {
                     self.sync_room_playback();
                 }
@@ -1108,26 +1358,46 @@ impl Desk {
             }) => {
                 let initial = link.playback.is_none();
                 let turn = link.stage.as_ref().map(|stage| stage.turn);
+                let passing = link.passing_dj();
                 match link.frame(peer, at, message, now) {
                     session::Frame::Playback => {
                         let next_turn = link.stage.as_ref().map(|stage| stage.turn);
-                        let reconnected = if let Some(Room::Following { reconnecting, .. }) =
-                            &mut self.social.room
-                        {
-                            std::mem::take(reconnecting)
-                        } else {
-                            false
-                        };
+                        let target_left = passing && !link.passing_dj() && next_turn == turn;
+                        let reconnected = link.phase(Instant::now()) == session::Phase::Live
+                            && if let Some(Room::Following { reconnecting, .. }) =
+                                &mut self.social.room
+                            {
+                                std::mem::take(reconnecting)
+                            } else {
+                                false
+                            };
                         if turn != next_turn {
                             self.room_turn_changed();
+                            if !passing && turn.is_some_and(|turn| Some(turn.dj) == self.social.key)
+                                && next_turn.is_some_and(|turn| turn.dj == peer)
+                            {
+                                self.report_room_event("DJ control returned to the host.");
+                            }
                         } else if initial || reconnected {
                             self.sync_preload();
+                            if reconnected
+                                && std::mem::take(&mut self.social.resume_dj_on_reconnect)
+                                && !self.social.is_following()
+                            {
+                                let _ = self.player.send(Message::SetPlaying(true));
+                            }
+                        }
+                        if target_left {
+                            self.report_room_event("That listener is no longer available to DJ. Choose another listener.");
+                        } else if reconnected {
+                            self.report_room_event("Reconnected to the host.");
                         }
                         self.sync_room_playback();
                     }
                     session::Frame::Closed => {
                         self.end_social_room();
                         self.social.hint = Some("The host ended the Listen Together session.");
+                        self.report_room_event("The host ended the Listen Together session.");
                     }
                     session::Frame::Ignore => (),
                 }
@@ -1155,18 +1425,19 @@ impl Desk {
             self.drag_seek = None;
         }
         self.seek_preview = None;
+        self.social.following_track = None;
+        self.social.resume_dj_on_reconnect = false;
+        let _ = self.player.send(Message::SyncRoom(None));
+        if let Some(Room::Following { failed_track, .. } | Room::Hosting { failed_track, .. }) =
+            &mut self.social.room
+        {
+            *failed_track = None;
+        }
         self.social.turn_start = if self.social.is_following() {
             TurnStart::Live
         } else {
-            let _ = self.player.send(Message::SetPlaying(false));
             TurnStart::Waiting
         };
-        match &mut self.social.room {
-            Some(Room::Hosting { failed_track, .. } | Room::Following { failed_track, .. }) => {
-                *failed_track = None;
-            }
-            None => (),
-        }
         self.sync_preload();
     }
 
@@ -1207,7 +1478,7 @@ impl Desk {
         if !self.room_accepts_suggestions() || song.as_ref().is_some_and(|track| track.video.is_none()) {
             return;
         }
-        let now = unix_time_ms();
+        let now = session::time_ms();
         let queue = match &self.social.room {
             Some(Room::Hosting { link, .. }) => link.stage(String::new(), now).suggestion_queue,
             Some(Room::Following { link: Some(link), .. }) => link.displayed_suggestions(),
@@ -1241,8 +1512,12 @@ impl Desk {
             return;
         }
         let changed = match &mut self.social.room {
-            Some(Room::Hosting { link, .. }) => link.reorder_suggestions(from, to, unix_time_ms()),
-            Some(Room::Following { link: Some(link), .. }) => link.reorder_suggestions(from, to),
+            Some(Room::Hosting { link, .. }) => {
+                link.reorder_suggestions(from, to, session::time_ms())
+            }
+            Some(Room::Following {
+                link: Some(link), ..
+            }) => link.reorder_suggestions(from, to),
             _ => false,
         };
         if changed {
@@ -1251,11 +1526,12 @@ impl Desk {
     }
 
     pub(crate) fn pass_session_baton(&mut self, peer: PublicKey, cx: &mut Context<Self>) {
-        let now = unix_time_ms();
+        let now = session::time_ms();
         let Some(local) = self.social.key else { return };
         match &mut self.social.room {
             Some(Room::Hosting { link, .. }) if link.turn.dj == local => {
                 if !link.pass(peer, now) {
+                    self.report_room_event("Couldn’t pass DJ control. Check the current listener list and try again.");
                     return;
                 }
                 self.room_turn_changed();
@@ -1265,7 +1541,7 @@ impl Desk {
                 link: Some(link),
                 reconnecting: false,
                 ..
-            }) if link.pass_to.is_none()
+            }) if !link.passing_dj()
                 && peer != local
                 && link.stage.as_ref().is_some_and(|stage| {
                     stage.turn.dj == local
@@ -1275,9 +1551,12 @@ impl Desk {
                             .any(|member| member.key == peer && member.can_dj)
                 }) =>
             {
-                link.pass_to = Some(peer);
+                link.pending_pass = Some((peer, now));
             }
-            _ => return,
+            _ => {
+                self.report_room_event("DJ handoff unavailable. Check your connection and who has DJ control.");
+                return;
+            }
         }
         self.social.hint = None;
         self.publish_social();
@@ -1288,7 +1567,7 @@ impl Desk {
         if self.social.playback_locked() {
             return false;
         }
-        if self.social.is_following() && self.leave_following(false) {
+        if self.social.is_following() && self.leave_following(GuestExit::PlayLocally) {
             self.sync_preload();
         }
         true
@@ -1302,6 +1581,12 @@ impl Desk {
 
     pub(crate) fn update_dj_song(&mut self) {
         if self.state.playing
+            && let Some(Room::Following { failed_track, .. } | Room::Hosting { failed_track, .. }) =
+                &mut self.social.room
+        {
+            *failed_track = None;
+        }
+        if self.state.playing
             && let TurnStart::Starting(id) = &self.social.turn_start
             && self.is_current_track(id)
         {
@@ -1310,7 +1595,7 @@ impl Desk {
         }
     }
 
-    fn received_approval(&mut self, peer: PublicKey, action: Approval) {
+    fn received_approval(&mut self, peer: PublicKey, action: Approval, cx: &mut Context<Self>) {
         if !self.library.data.social.can_receive_approval(peer, &action) {
             return;
         }
@@ -1321,39 +1606,44 @@ impl Desk {
             .flatten()
         {
             Some(ApprovalChange::Withdrawn) => self.drop_friend_session(peer),
-            Some(ApprovalChange::Request(name)) => self.add_notification(format!(
+            Some(ApprovalChange::Paired) => self.complete_song_shares(peer, cx),
+            Some(ApprovalChange::Request(name)) => self.add_notification_as(crate::NotificationKind::Friends, format!(
                 "{name} sent a friend request. Open Profile → Friends to review it."
             )),
             _ => (),
         }
     }
 
-    pub(crate) fn receive_social(&mut self, generation: u64, event: NetworkEvent) {
+    pub(crate) fn receive_social(
+        &mut self,
+        generation: u64,
+        event: NetworkEvent,
+        cx: &mut Context<Self>,
+    ) {
         if generation != self.social.generation || !self.library.data.social.enabled {
             return;
         }
         match event {
             NetworkEvent::Connected(connected) => self.social.connected = connected,
+            NetworkEvent::ShareAccepted(peer, id) => self.share_accepted(peer, id, cx),
             NetworkEvent::Incoming(peer, Packet { at, body }) => match body {
+                Body::Share(part) => self.receive_song_part(peer, at, part, cx),
                 Body::Session(message) => self.receive_session(peer, at, message),
-                Body::Contact(action) => self.received_approval(peer, action),
-                Body::Profile(profile) => {
+                Body::Contact(action) => self.received_approval(peer, action, cx),
+                Body::Profile(update) => {
                     if self
                         .library
                         .data
                         .social
                         .contacts
                         .get(&peer)
-                        .is_some_and(|c| {
-                            c.approved() && c.profile.as_ref().is_none_or(|(old, _)| *old < at)
-                        })
+                        .is_some_and(|contact| contact.accepts_profile(at, &update))
                     {
                         self.edit(move |library| {
                             if let Some(contact) =
                                 Arc::make_mut(&mut library.social).contacts.get_mut(&peer)
-                                && contact.approved()
                             {
-                                contact.profile = Some((at, profile));
+                                contact.receive_profile(at, update);
                             }
                             Ok(())
                         });
@@ -1391,13 +1681,28 @@ impl Desk {
                             at,
                             live,
                             received: Instant::now(),
+                            age_at_receive: unix_time_ms().saturating_sub(at),
+                            timed: false,
                         },
                     );
                     if first_frame {
                         self.social.live.remove(&peer);
                     }
-                    if matches!(self.social.room, Some(Room::Following { host, link: None, .. }) if host == peer)
+                    if let Some(Room::Following { host, id, link, .. }) = &mut self.social.room
+                        && *host == peer
+                        && link.is_none()
                     {
+                        let presence = &self.social.presence[&peer];
+                        if presence.live.room == RoomSignal::Host(*id)
+                            && presence.room_fresh()
+                            && let Some(ticket) = presence.live.invite_ticket
+                        {
+                            *link = Some(session::GuestLink::new(Magnet {
+                                host: peer,
+                                id: *id,
+                                ticket,
+                            }));
+                        }
                         self.sync_room_playback();
                     }
                 }
@@ -1416,95 +1721,61 @@ impl Desk {
         {
             return;
         }
-        let Some(profile) = &self.social.profile else {
-            return;
-        };
-        let now = unix_time_ms();
-        if self
-            .social
-            .profile_resends
-            .get(&peer)
-            .is_some_and(|previous| now.saturating_sub(previous.at) < 30_000)
-        {
-            return;
+        if let Some(contact) = self.library.data.social.contacts.get(&peer) {
+            self.social.profile_for(peer, contact, unix_time_ms(), true);
         }
-        let at = now.max(profile.at + 1);
-        self.social.profile_resends.insert(
-            peer,
-            Arc::new(Packet {
-                at,
-                body: profile.body.clone(),
-            }),
-        );
     }
 
     fn sync_room_playback(&mut self) {
         if !self.social.is_following() {
             return;
         }
-        let (presence, failed_track) = match &mut self.social.room {
-            Some(Room::Hosting {
-                link, failed_track, ..
-            }) => (link.playback.as_ref(), failed_track),
+        let presence = match &mut self.social.room {
+            Some(Room::Hosting { link, .. }) => link.playback.as_ref(),
             Some(Room::Following {
                 link: Some(link),
-                failed_track,
                 ..
-            }) => (link.playback.as_ref(), failed_track),
-            Some(Room::Following {
-                host,
-                id,
-                failed_track,
-                reconnecting,
-                ..
-            }) => {
+            }) => link.playback.as_ref(),
+            Some(Room::Following { host, id, .. }) => {
                 let Some(presence) = self.social.presence.get(host) else {
                     return;
                 };
                 if presence.live.room != RoomSignal::Host(*id) {
                     self.end_social_room();
                     self.social.hint = Some("The Listen Together session ended.");
+                    self.report_room_event("The Listen Together session ended.");
                     return;
                 }
-                *reconnecting = false;
-                (Some(presence), failed_track)
+                Some(presence)
             }
             None => return,
         };
-        let Some(presence) = presence else {
-            let _ = self.player.send(Message::SetPlaying(false));
-            return;
-        };
-        if !presence.room_fresh() {
-            return;
-        }
-        let live = &presence.live;
-        let Some(mut track) = live.track.as_ref().and_then(SharedTrack::playable) else {
-            *failed_track = None;
-            let _ = self.player.send(Message::SetPlaying(false));
-            return;
-        };
-        if failed_track.as_ref() == Some(&track.id) {
-            return;
-        }
-        *failed_track = None;
-        let age = unix_time_ms().saturating_sub(presence.at).min(4_000);
-        let target = live.position(age) as f64 / 1000.;
-        let duration = live.duration_ms;
-        let playing = live.playing && (duration == 0 || target + 0.15 < duration as f64 / 1000.);
-        if !self.is_current_track(&track.id) {
-            track = self.playback_track(track);
-            track.duration = track.duration.max(duration.div_ceil(1000) as u32);
-            self.record_track_switch(&track, Some(false), true);
-            let _ = self.player.send(Message::Follow(track, target, playing));
-        } else {
-            let tolerance = if playing { 1.1 } else { 0.35 };
-            if self.state.duration > 0. && (self.elapsed() - target).abs() > tolerance {
-                let _ = self
-                    .player
-                    .send(Message::SeekTo(target.min(self.state.duration)));
+        let sampled_at = Instant::now();
+        let desired = presence
+            .filter(|frame| frame.playback_fresh())
+            .and_then(|frame| {
+                let live = &frame.live;
+                let track = live.track.as_ref()?.playable()?;
+                Some(RoomPlayback {
+                    track,
+                    position: frame.position_at(sampled_at) as f64 / 1000.,
+                    duration: live.duration_ms as f64 / 1000.,
+                    playing: live.playing,
+                    sampled_at,
+                    valid_until: frame.playback_deadline(),
+                })
+            });
+        if let Some(mut desired) = desired {
+            if self.social.following_track.as_ref() != Some(&desired.track.id) {
+                self.social.following_track = Some(desired.track.id.clone());
+                if !self.is_current_track(&desired.track.id) {
+                    self.record_track_switch(&desired.track, Some(false), true);
+                }
             }
-            let _ = self.player.send(Message::SetPlaying(playing));
+            desired.track = self.playback_track(desired.track);
+            let _ = self.player.send(Message::SyncRoom(Some(desired)));
+        } else {
+            let _ = self.player.send(Message::SyncRoom(None));
         }
     }
 
@@ -1525,6 +1796,9 @@ impl Desk {
         {
             self.social.service.take();
             self.social.connected = false;
+            if self.social.room.is_some() {
+                self.report_room_event("The relay service stopped. Sona is restarting the connection.");
+            }
             self.start_social(cx);
             cx.notify();
             return;
@@ -1532,6 +1806,11 @@ impl Desk {
         let previous_prompt = self.social.prompt;
         let room_state = (self.social.room.is_some(), self.social.playback_locked());
         self.sync_room_timeout();
+        if self.social.is_following() {
+            self.sync_room_playback();
+        } else if self.social.room.is_some() && self.state.playing {
+            let _ = self.player.send(Message::SampleRoom);
+        }
         let has_friends = self
             .library
             .data
@@ -1541,20 +1820,27 @@ impl Desk {
             .any(Contact::mutual);
         let newly_paired = has_friends && !self.social.had_friends;
         self.social.had_friends = has_friends;
-        let name = listener_name(&self.library.data.listener.username);
-        let changed_name = self.social.profile.as_ref().is_some_and(
-            |packet| matches!(&packet.body, Body::Profile(profile) if profile.name != name),
-        );
+        let listener = &self.library.data.listener;
+        let appearance_changed = self
+            .social
+            .profile_source
+            .as_ref()
+            .is_some_and(|previous| profile_appearance_changed(previous, listener));
         if has_friends
             && self.social.profile_work.is_none()
             && (newly_paired
-                || changed_name
+                || appearance_changed
                 || self
                     .social
                     .profile_built
                     .is_none_or(|t| t.elapsed() >= PROFILE_REFRESH))
         {
             let library = self.library.data.clone();
+            let source = library.listener.clone();
+            self.social.profile_source = Some(source.clone());
+            if appearance_changed {
+                self.social.profile = None;
+            }
             let generation = self.social.generation;
             self.social.profile_work = Some(cx.spawn(async move |desk, cx| {
                 let profile = cx
@@ -1566,22 +1852,22 @@ impl Desk {
                         return;
                     }
                     desk.social.profile_work.take();
+                    if profile_appearance_changed(&source, &desk.library.data.listener) {
+                        return;
+                    }
                     desk.social.profile_built = Some(Instant::now());
                     let now = unix_time_ms();
-                    if desk.social.profile.as_ref().is_none_or(|previous| {
-                        now.saturating_sub(previous.at) >= PROFILE_RENEW
-                            || !matches!(&previous.body, Body::Profile(old) if **old == profile)
+                    if desk.social.profile.as_ref().is_none_or(|(at, previous)| {
+                        now.saturating_sub(*at) >= PROFILE_RENEW || **previous != profile
                     }) {
-                        desk.social.profile = Some(Arc::new(Packet {
-                            at: now,
-                            body: Body::Profile(Arc::new(profile)),
-                        }));
+                        desk.social.profile = Some((now, Arc::new(profile)));
                         desk.publish_social();
                     }
                 });
             }));
         }
         self.publish_social();
+        self.show_room_notice(cx);
         if self.social.prompt != previous_prompt
             || matches!(self.page, crate::Page::Friend(_))
             || (self.page == crate::Page::Profile && self.listener_view.friends_selected())
@@ -1589,13 +1875,40 @@ impl Desk {
         {
             cx.notify();
         }
+        let interval = if self.social.room.is_some() {
+            200
+        } else {
+            1_000
+        };
         self.social.tick = Some(cx.spawn(async move |desk, cx| {
-            cx.background_executor().timer(Duration::from_secs(1)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(interval))
+                .await;
             let _ = desk.update(cx, |desk, cx| desk.social_tick(cx));
         }));
     }
 
     fn sync_room_timeout(&mut self) {
+        if self.social.room.is_some() {
+            match (&self.social.room_relay_wait, self.social.connected) {
+                (RelayWait::Idle, false) => {
+                    self.social.room_relay_wait = RelayWait::Waiting(Instant::now());
+                }
+                (RelayWait::Waiting(since), false) if since.elapsed() >= RELAY_WARNING_AFTER => {
+                    self.social.room_relay_wait = RelayWait::Reported;
+                    self.report_room_event("No relay connection for 10 seconds. Sona is retrying. Check your internet connection.");
+                }
+                (RelayWait::Reported, true) => {
+                    self.social.room_relay_wait = RelayWait::Idle;
+                    self.report_room_event("Relay connection restored.");
+                }
+                (_, true) => self.social.room_relay_wait = RelayWait::Idle,
+                _ => {}
+            }
+        }
+        let resume_dj = !self.social.is_following()
+            && self.state.can_pause()
+            && !self.social.waiting_for_song();
         let Some(Room::Following {
             host,
             link,
@@ -1605,6 +1918,9 @@ impl Desk {
         else {
             return;
         };
+        let pass_expired = link
+            .as_mut()
+            .is_some_and(|link| link.expire_pass(session::time_ms()));
         let phase = match link {
             Some(link) => link.phase(Instant::now()),
             None => self
@@ -1612,31 +1928,62 @@ impl Desk {
                 .presence
                 .get(host)
                 .map_or(session::Phase::Disconnected, |p| {
-                    session::Phase::since_frame(p.received.elapsed())
+                    session::Phase::since_frame(
+                        p.received.elapsed(),
+                        p.playback_timeout().saturating_sub(Duration::from_millis(p.age_at_receive)),
+                    )
                 }),
         };
         let problem = match phase {
             session::Phase::JoinTimedOut => {
-                Some("The host didn’t respond. Check that the session is still open.")
+                Some(if self.social.connected {
+                    "Join timed out after 30 seconds. Ask the host to confirm the room is open and resend the invite."
+                } else {
+                    "Join timed out after 30 seconds. No relay is connected. Check your internet connection and retry the invite."
+                })
             }
-            session::Phase::Disconnected => {
-                Some("Lost the connection to the Listen Together host.")
-            }
+            session::Phase::Disconnected => Some(if link.is_some() || self.social.presence.contains_key(host) {
+                "No host updates for 90 seconds. The session disconnected. Rejoin using the current invite."
+            } else {
+                "Lost the connection to the host. Rejoin using the current invite."
+            }),
             session::Phase::Reconnecting if !*reconnecting => {
+                self.social.resume_dj_on_reconnect = resume_dj;
                 *reconnecting = true;
-                let _ = self.player.send(Message::SetPlaying(false));
+                let _ = self.player.send(Message::SyncRoom(None));
                 self.sync_preload();
+                self.report_room_event("Host updates stopped. Playback is paused while Sona reconnects.");
+                None
+            }
+            session::Phase::Live if *reconnecting && link.is_none() => {
+                *reconnecting = false;
+                self.report_room_event("Reconnected to the host.");
                 None
             }
             _ => None,
         };
         if let Some(problem) = problem {
-            self.end_social_room();
+            self.leave_following(GuestExit::Timeout);
+            self.sync_preload();
             self.social.hint = Some(problem);
+            self.report_room_event(problem);
+        } else if pass_expired {
+            self.report_room_event("The host didn’t confirm the DJ handoff within 12 seconds. Check who has control before trying again.");
         }
     }
 
     pub(crate) fn publish_social(&mut self) {
+        let in_room = self.social.room.is_some();
+        if !in_room {
+            self.social.room_relay_wait = RelayWait::Idle;
+        }
+        if !in_room && matches!(self.dialog, Some(crate::Dialog::ListeningSession)) {
+            self.dialog = None;
+        }
+        if in_room != self.social.player_in_room {
+            self.social.player_in_room = in_room;
+            let _ = self.player.send(Message::SetRoomActive(in_room));
+        }
         self.social.refresh_invitation(&self.library.data.social);
         if !self.library.data.social.enabled {
             return;
@@ -1645,12 +1992,12 @@ impl Desk {
             return;
         }
         let now = unix_time_ms();
-        if let Some(Room::Hosting { link, .. }) = &mut self.social.room {
-            let turn = link.turn;
-            link.recover_dj(now);
-            if link.turn != turn {
-                self.room_turn_changed();
-            }
+        let room_now = session::time_ms();
+        if let Some(Room::Hosting { link, .. }) = &mut self.social.room
+            && link.recover_dj(room_now)
+        {
+            self.room_turn_changed();
+            self.report_room_event(DJ_RECOVERED);
         }
         let mut outbox: relay::Outbox = Vec::new();
         let current = self.state.track.as_ref().map(SharedTrack::new);
@@ -1663,25 +2010,29 @@ impl Desk {
             duration_ms,
             ..Default::default()
         };
-        let dj_playback = if self.social.waiting_for_song() {
-            Live::default()
-        } else {
-            playback.clone()
+        let dj_playback = match &self.social.turn_start {
+            TurnStart::Live => playback.clone(),
+            TurnStart::Starting(id) if self.is_current_track(id) && self.state.can_pause() => {
+                playback.clone()
+            }
+            TurnStart::Waiting | TurnStart::Starting(_) => Live::default(),
         };
         let hosted_playback = match &self.social.room {
             Some(Room::Hosting { link, .. }) if link.turn.dj != link.magnet.host => link
                 .playback
                 .as_ref()
-                .filter(|frame| frame.room_fresh())
-                .map_or_else(Live::default, |frame| Live {
-                    position_ms: frame.live.position(now.saturating_sub(frame.at).min(4_000)),
-                    ..frame.live.clone()
-                }),
+                .filter(|frame| frame.playback_fresh())
+                .map_or_else(Live::default, |frame| frame.relayed_at(Instant::now())),
             _ => dj_playback.clone(),
         };
-        self.publish_session(now, &dj_playback, &hosted_playback, &mut outbox);
+        self.publish_session(room_now, &dj_playback, &hosted_playback, &mut outbox);
         let prefs = &self.library.data.social;
-        let profile = &self.social.profile;
+        prefs.publish_shares(&mut outbox, now);
+        let share_profile = self
+            .social
+            .profile_source
+            .as_ref()
+            .is_some_and(|source| !profile_appearance_changed(source, &self.library.data.listener));
         let contact_epoch = now / CONTACT_REFRESH * CONTACT_REFRESH;
         let last = self.library.data.recent.first().map(SharedTrack::new);
         for (&peer, contact) in &prefs.contacts {
@@ -1698,6 +2049,7 @@ impl Desk {
             }
             if !contact.mutual() {
                 self.social.live.remove(&peer);
+                self.social.profile_frames.remove(&peer);
                 continue;
             }
             let room = self.social.signal(peer);
@@ -1735,14 +2087,10 @@ impl Desk {
                 });
             }
             outbox.push((peer, entry.clone()));
-            if let Some(profile) = profile {
-                let profile = self
-                    .social
-                    .profile_resends
-                    .get(&peer)
-                    .filter(|sent| sent.at > profile.at)
-                    .unwrap_or(profile);
-                outbox.push((peer, profile.clone()));
+            if share_profile
+                && let Some(profile) = self.social.profile_for(peer, contact, now, false)
+            {
+                outbox.push((peer, profile));
             }
         }
         if let Some(service) = &self.social.service {
@@ -1764,30 +2112,33 @@ impl Desk {
                 link.clear_playing_suggestion(hosted_playback);
                 let stage = link.stage(name.clone(), now);
                 active.extend(link.guest_magnets(now).map(|(peer, magnet)| {
-                    let frame = magnet.host_message(
-                        name.clone(),
-                        Some(hosted_playback.clone()),
-                        Some(stage.clone()),
-                    );
+                    let frame = magnet
+                        .host_message(
+                            name.clone(),
+                            Some(hosted_playback.clone()),
+                            Some(stage.clone()),
+                        )
+                        .timed(link.echo(peer));
                     (peer, frame)
                 }));
             }
             Some(Room::Following {
                 host,
                 link: Some(link),
+                reconnecting,
                 ..
             }) => {
                 let turn = link
                     .stage
                     .as_ref()
                     .map(|stage| stage.turn)
-                    .filter(|turn| Some(turn.dj) == self.social.key);
+                    .filter(|turn| !*reconnecting && Some(turn.dj) == self.social.key);
                 let frame = if let Some(turn) = turn {
                     link.dj_message(name, turn, dj_playback.clone())
                 } else {
                     link.guest_message(true, name)
                 };
-                active.push((*host, frame));
+                active.push((*host, frame.timed(link.echo())));
             }
             _ => (),
         }
@@ -1801,10 +2152,15 @@ impl Desk {
                 })
             });
             let age = now.saturating_sub(entry.at);
-            if age >= session::HEARTBEAT_MS
+            if age >= message.interval_ms()
                 || matches!(&entry.body, Body::Session(old) if message.changed(old, age))
             {
-                let at = now.max(entry.at + 1);
+                let at = now.max(entry.at + 1).max(
+                    self.social
+                        .session_departures
+                        .get(&peer)
+                        .map_or(0, |packet| packet.at + 1),
+                );
                 *entry = Arc::new(Packet {
                     at,
                     body: Body::Session(message),
@@ -1864,6 +2220,11 @@ impl Desk {
                 }
             }
             "end" => self.end_social_room(),
+            "pass" => {
+                if let Some(peer) = friend_code(value) {
+                    self.pass_session_baton(peer, cx);
+                }
+            }
             "seek" => {
                 if let Ok(position) = value.parse::<f64>() {
                     self.seek_to(position);
@@ -1902,6 +2263,7 @@ impl Desk {
                         "online_friends": self.social.presence.values().filter(|presence| presence.online()).count(),
                         "has_magnet": self.social.pending_magnet.is_some(),
                         "room": room,
+                        "controls_playback": self.social.room.is_some() && !self.social.playback_locked(),
                         "playing": self.state.playing,
                         "track": self.state.track.as_ref().map(|track| &track.id),
                         "position": self.elapsed(),
@@ -1969,7 +2331,13 @@ mod tests {
         .fit();
         let packet = Packet {
             at: unix_time_ms(),
-            body: Body::Profile(Arc::new(profile)),
+            body: Body::Profile(ProfileUpdate {
+                profile: Arc::new(profile),
+                consent: Some(ProfileConsent {
+                    sender: 1,
+                    recipient: 2,
+                }),
+            }),
         };
         assert!(packet.valid());
         assert!(serde_json::to_vec(&packet).unwrap().len() <= relay::MAX_PAYLOAD);
@@ -2009,6 +2377,152 @@ mod tests {
         assert!(!prefs.contacts[&peer].visible());
         assert!(prefs.contacts[&peer].profile.is_none());
         assert!(prefs.receive_approval(peer, approval(4, true)).is_none());
+    }
+
+    #[test]
+    fn profile_updates_require_current_bilateral_consent_and_a_newer_snapshot() {
+        let sender = Keys::generate().public_key();
+        let recipient = Keys::generate().public_key();
+        let mut contacts = Preferences::default();
+        contacts.make_contact(sender).unwrap().local = Some(approval(10, true));
+
+        let snapshot = |name: &str| {
+            Arc::new(Profile {
+                name: name.into(),
+                ..Default::default()
+            })
+        };
+        let legacy = serde_json::to_value(snapshot("Legacy snapshot")).unwrap();
+        let legacy: ProfileUpdate = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.consent.is_none());
+        assert_eq!(legacy.profile.name, "Legacy snapshot");
+        let update = |name, consent| ProfileUpdate {
+            profile: snapshot(name),
+            consent,
+        };
+        let original = ProfileConsent {
+            sender: 20,
+            recipient: 10,
+        };
+        let contact = contacts.contacts.get_mut(&sender).unwrap();
+        contact.receive_profile(30, update("Before mutual consent", Some(original)));
+        assert!(contact.profile.is_none());
+
+        contacts.receive_approval(sender, approval(20, true));
+        let contact = contacts.contacts.get_mut(&sender).unwrap();
+        contact.receive_profile(19, update("Before sender approval", None));
+        assert!(contact.profile.is_none());
+        contact.receive_profile(30, update("Old protocol", None));
+        contact.receive_profile(32, update("Current profile", Some(original)));
+        contact.receive_profile(31, update("Reordered profile", Some(original)));
+        contact.receive_profile(33, update("Unscoped replay", None));
+        assert_eq!(contact.name(), "Current profile");
+
+        contacts.receive_approval(sender, approval(40, false));
+        let mut contacts: Preferences =
+            serde_json::from_slice(&serde_json::to_vec(&contacts).unwrap()).unwrap();
+        let contact = contacts.contacts.get_mut(&sender).unwrap();
+        contact.receive_profile(41, update("After removal", Some(original)));
+        assert!(contact.profile.is_none() && contact.scoped_profile);
+
+        contacts.receive_approval(sender, approval(50, true));
+        let contact = contacts.contacts.get_mut(&sender).unwrap();
+        contact.local = Some(approval(60, true));
+        contact.receive_profile(70, update("Old pairing", Some(original)));
+        contact.receive_profile(
+            71,
+            update(
+                "Wrong recipient approval",
+                Some(ProfileConsent {
+                    sender: 50,
+                    recipient: 10,
+                }),
+            ),
+        );
+        contact.receive_profile(72, update("Legacy replay", None));
+        assert!(contact.profile.is_none());
+
+        let mut publisher = Social {
+            profile: Some((20, snapshot("Current consent"))),
+            ..Default::default()
+        };
+        let remote_contact = Contact {
+            local: Some(approval(50, true)),
+            remote: Some(approval(60, true)),
+            ..Default::default()
+        };
+        let sent = publisher
+            .profile_for(recipient, &remote_contact, 73, false)
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &sent,
+            &publisher
+                .profile_for(recipient, &remote_contact, 74, false)
+                .unwrap()
+        ));
+        let Body::Profile(wire) =
+            serde_json::from_slice::<Packet>(&serde_json::to_vec(&sent).unwrap())
+                .unwrap()
+                .body
+        else {
+            panic!("expected a profile packet");
+        };
+        contact.receive_profile(sent.at, wire);
+        assert_eq!(contact.name(), "Current consent");
+
+        let refreshed = publisher
+            .profile_for(recipient, &remote_contact, 75, true)
+            .unwrap();
+        assert!(refreshed.at > sent.at);
+        assert!(Arc::ptr_eq(
+            &refreshed,
+            &publisher
+                .profile_for(recipient, &remote_contact, 76, true)
+                .unwrap()
+        ));
+        assert!(
+            publisher
+                .profile_for(recipient, &Contact::default(), 30_074, true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn profile_appearance_changes_are_detected_while_a_snapshot_is_building() {
+        let original = Arc::new(ListenerProfile {
+            username: "Synthetic listener".into(),
+            avatar: vec![1, 2, 3].into(),
+            ..Default::default()
+        });
+        let mut current = original.clone();
+        Arc::make_mut(&mut current).overview_order.clear();
+        assert!(!profile_appearance_changed(&original, &current));
+        Arc::make_mut(&mut current).avatar = Default::default();
+        assert!(profile_appearance_changed(&original, &current));
+
+        let mut current = original.clone();
+        Arc::make_mut(&mut current).banner_position = Some([0.75, 0.25]);
+        assert!(profile_appearance_changed(&original, &current));
+    }
+
+    #[test]
+    fn old_contact_records_cannot_bypass_the_pending_request_limit() {
+        let mut prefs = Preferences::default();
+        let returning = Keys::generate().public_key();
+        prefs.receive_approval(returning, approval(1, false));
+        for _ in 0..MAX_REQUESTS {
+            assert!(
+                prefs
+                    .receive_approval(Keys::generate().public_key(), approval(2, true))
+                    .is_some()
+            );
+        }
+        assert!(
+            prefs
+                .receive_approval(returning, approval(3, true))
+                .is_none()
+        );
+        assert!(!prefs.contacts[&returning].requested());
     }
 
     #[test]

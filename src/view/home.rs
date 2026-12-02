@@ -571,27 +571,75 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut seen_artists = HashSet::new();
-        let mut seen_albums = HashSet::new();
-        let mut seen_tracks = HashSet::new();
-        let mut covers = Vec::with_capacity(4);
-        let mut pending = 0;
-        let (tracks, cover_cache) = (&self.mixes[index].tracks, &mut self.covers);
+        let tracks = &self.mixes[index].tracks;
+        mix_mosaic(tracks, Some(index), size, radius, &mut self.covers, window, cx)
+    }
 
+    pub(super) fn transition_cover(
+        &mut self,
+        size: f32,
+        radius: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        mix_mosaic(&self.transition_mix, None, size, radius, &mut self.covers, window, cx)
+    }
+}
+
+fn mix_mosaic(
+    tracks: &[Track],
+    daily_index: Option<usize>,
+    size: f32,
+    radius: f32,
+    cover_cache: &mut art::Covers,
+    window: &mut Window,
+    cx: &mut Context<Desk>,
+) -> Div {
+    let mut seen_artists = HashSet::new();
+    let mut seen_albums = HashSet::new();
+    let mut seen_tracks = HashSet::new();
+    let mut covers = Vec::with_capacity(4);
+    let mut pending = 0;
+
+    for track in tracks {
+        let key = track
+            .credits_cow()
+            .first()
+            .map_or_else(|| track.id.clone(), |a| crate::mixes::identity(&a.name));
+        if !seen_artists.insert(key) {
+            continue;
+        }
+        match cover_cache.lookup(track, window, cx) {
+            Some(Some(image)) => {
+                seen_tracks.insert(track.id.clone());
+                if !track.album.is_empty() {
+                    seen_albums.insert(crate::mixes::identity(&track.album));
+                }
+                covers.push(Some(image));
+            }
+            Some(None) => {}
+            None => pending += 1,
+        }
+        if covers.len() + pending == 4 {
+            break;
+        }
+    }
+    if covers.len() < 4 && pending == 0 {
         for track in tracks {
-            let key = track
-                .credits_cow()
-                .first()
-                .map_or_else(|| track.id.clone(), |a| crate::mixes::identity(&a.name));
-            if !seen_artists.insert(key) {
+            if seen_tracks.contains(&track.id) {
+                continue;
+            }
+            let album_key = if track.album.is_empty() {
+                track.id.clone()
+            } else {
+                crate::mixes::identity(&track.album)
+            };
+            if !seen_albums.insert(album_key) {
                 continue;
             }
             match cover_cache.lookup(track, window, cx) {
                 Some(Some(image)) => {
                     seen_tracks.insert(track.id.clone());
-                    if !track.album.is_empty() {
-                        seen_albums.insert(crate::mixes::identity(&track.album));
-                    }
                     covers.push(Some(image));
                 }
                 Some(None) => {}
@@ -601,76 +649,52 @@ impl Desk {
                 break;
             }
         }
-        if covers.len() < 4 && pending == 0 {
-            for track in tracks {
-                if seen_tracks.contains(&track.id) {
-                    continue;
-                }
-                let album_key = if track.album.is_empty() {
-                    track.id.clone()
-                } else {
-                    crate::mixes::identity(&track.album)
-                };
-                if !seen_albums.insert(album_key) {
-                    continue;
-                }
-                match cover_cache.lookup(track, window, cx) {
-                    Some(Some(image)) => {
-                        seen_tracks.insert(track.id.clone());
-                        covers.push(Some(image));
-                    }
-                    Some(None) => {}
-                    None => pending += 1,
-                }
-                if covers.len() + pending == 4 {
-                    break;
-                }
+    }
+    if covers.len() < 4 && pending == 0 {
+        for track in tracks {
+            if seen_tracks.contains(&track.id) {
+                continue;
             }
-        }
-        if covers.len() < 4 && pending == 0 {
-            for track in tracks {
-                if seen_tracks.contains(&track.id) {
-                    continue;
+            match cover_cache.lookup(track, window, cx) {
+                Some(Some(image)) => {
+                    seen_tracks.insert(track.id.clone());
+                    covers.push(Some(image));
                 }
-                match cover_cache.lookup(track, window, cx) {
-                    Some(Some(image)) => {
-                        seen_tracks.insert(track.id.clone());
-                        covers.push(Some(image));
-                    }
-                    Some(None) => {}
-                    None => pending += 1,
-                }
-                if covers.len() + pending == 4 {
-                    break;
-                }
+                Some(None) => {}
+                None => pending += 1,
             }
-        }
-        let art = playlist_mosaic(covers, size, radius);
-        if size >= 90. {
-            art.relative().child(
-                div()
-                    .absolute()
-                    .top(px(7.))
-                    .left(px(7.))
-                    .h(px(22.))
-                    .px(px(7.))
-                    .rounded(px(6.))
-                    .bg(rgba((palette().shell << 8) | 0xcc))
-                    .border_1()
-                    .border_color(rgba(0xffffff1c))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(palette().accent))
-                    .child(format!("MIX {}", index + 1)),
-            )
-        } else {
-            art
+            if covers.len() + pending == 4 {
+                break;
+            }
         }
     }
+    let art = playlist_mosaic(covers, size, radius);
+    if let Some(index) = daily_index.filter(|_| size >= 90.) {
+        art.relative().child(
+            div()
+                .absolute()
+                .top(px(7.))
+                .left(px(7.))
+                .h(px(22.))
+                .px(px(7.))
+                .rounded(px(6.))
+                .bg(rgba((palette().shell << 8) | 0xcc))
+                .border_1()
+                .border_color(rgba(0xffffff1c))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(palette().accent))
+                .child(format!("MIX {}", index + 1)),
+        )
+    } else {
+        art
+    }
+}
 
+impl Desk {
     pub(super) fn mix_description(&self, index: usize) -> String {
         let mix = &self.mixes[index];
         let mut description = Vec::new();
@@ -1607,8 +1631,9 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut cards = Vec::with_capacity(3);
-        for index in 0..3 {
+        let mut cards = Vec::with_capacity(4);
+        let count = if stations { 3 } else { 4 };
+        for index in 0..count {
             let (page, title, subtitle, art) = if stations {
                 let subtitles = [
                     "Synthwave and electronic",
@@ -1621,6 +1646,17 @@ impl Desk {
                     subtitles[index].to_owned(),
                     self.station_cover(index, 58., 7., window, cx),
                 )
+            } else if index == 3 {
+                (
+                    Page::TransitionMix,
+                    self.page_title(Page::TransitionMix),
+                    if self.transition_mix.is_empty() {
+                        "Like or play two songs to start".into()
+                    } else {
+                        "Familiar songs in a fresh order".into()
+                    },
+                    self.transition_cover(58., 7., window, cx),
+                )
             } else {
                 (
                     Page::Mix(index),
@@ -1631,8 +1667,7 @@ impl Desk {
             };
             let playing = self.context == page && self.state.can_pause();
             cards.push(
-                surface()
-                    .id(("daily-mix", index))
+                keyboard_control(surface().id(("daily-mix", index)))
                     .relative()
                     .h(px(CARD_HEIGHT))
                     .px(px(12.))
@@ -1647,8 +1682,8 @@ impl Desk {
                     }))
                     .child(art)
                     .child(labeled_tile(title, subtitle))
-                    .child(
-                        div()
+                    .when(self.size_of(page) > 0, |card| {
+                        let play = div()
                             .id(("play-daily-mix", index))
                             .size(px(35.))
                             .flex_shrink_0()
@@ -1667,12 +1702,14 @@ impl Desk {
                                 cx.stop_propagation();
                                 s.play_collection(page);
                                 cx.notify();
-                            })),
-                    )
+                            }));
+                        card.child(keyboard_control(play))
+                    })
                     .into_any_element(),
             );
         }
-        shelf(cards, if compact { 1 } else { 3 }, CARD_GAP)
+        let columns = if compact { 1 } else if stations { 3 } else { 2 };
+        shelf(cards, columns, CARD_GAP)
     }
 
     fn home_listening_shelves(

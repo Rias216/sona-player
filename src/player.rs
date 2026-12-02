@@ -2,7 +2,7 @@ use crate::{
     audio::{Audio, AudioEvent, WarmPlayer},
     catalog::{AlbumDetails, ArtistProfile, SearchResults, Track},
     downloads::Downloads,
-    engine::{AudioEngine, EngineEvent, PreparedAudio, ensure_com_mta},
+    engine::{AudioEngine, EngineEvent, PreparedAudio, TrackDecoder, Waveform, ensure_com_mta},
     library::{Collection, EqualizerPreferences, PlaybackSpan, unix_time_ms},
     net::NetClient,
     stream::{ActiveStream, Request, Resolver, Stream},
@@ -15,7 +15,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread,
@@ -30,9 +30,12 @@ use windows::{
 pub enum Message {
     Play(Track),
     Resume(Track, f64),
-    Follow(Track, f64, bool),
+    SyncRoom(Option<RoomPlayback>),
+    SetRoomActive(bool),
+    SampleRoom,
     SetPlaying(bool),
     Download(Track),
+    ReadWaveform(String, Arc<AtomicBool>, async_channel::Sender<Result<Waveform>>),
     WarmTrack(Track),
     WarmSearch(Vec<String>),
     PrimeOutput,
@@ -56,6 +59,38 @@ pub enum Message {
     Quit,
 }
 
+pub struct RoomPlayback {
+    pub track: Track,
+    pub position: f64,
+    pub duration: f64,
+    pub playing: bool,
+    pub sampled_at: Instant,
+    pub valid_until: Instant,
+}
+
+impl RoomPlayback {
+    fn position_at(&self, now: Instant) -> f64 {
+        let advance = if self.playing {
+            now.min(self.valid_until)
+                .saturating_duration_since(self.sampled_at)
+                .as_secs_f64()
+        } else {
+            0.
+        };
+        (self.position + advance).min(if self.duration > 0. {
+            self.duration
+        } else {
+            f64::MAX
+        })
+    }
+
+    fn playing_at(&self, now: Instant) -> bool {
+        self.playing
+            && now < self.valid_until
+            && (self.duration == 0. || self.position_at(now) + 0.05 < self.duration)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct State {
     pub track: Option<Track>,
@@ -63,6 +98,7 @@ pub struct State {
     pub position: f64,
     pub duration: f64,
     pub playing: bool,
+    pub sampled_at: Instant,
     meter: Option<Arc<std::sync::atomic::AtomicU32>>,
 }
 
@@ -87,6 +123,7 @@ impl Default for State {
             position: 0.,
             duration: 0.,
             playing: false,
+            sampled_at: Instant::now(),
             meter: None,
         }
     }
@@ -121,6 +158,7 @@ pub enum Event {
 #[derive(Clone, Copy)]
 enum Timeout {
     Listening,
+    Room,
     Opening,
     Paused,
 }
@@ -395,6 +433,11 @@ struct Player {
     loudness_target_lufs: f64,
     loudness_boost: bool,
     blend_seconds: u8,
+    room_active: bool,
+    room_playback: Option<RoomPlayback>,
+    room_seek_at: Option<Instant>,
+    room_retry_at: Option<Instant>,
+    room_failures: u32,
     engine: Option<Arc<AudioEngine>>,
     backend: Backend,
     active_token: Option<u64>,
@@ -484,6 +527,7 @@ impl Player {
             );
         }
         let mut state = self.state.clone();
+        state.sampled_at = Instant::now();
         if matches!(self.backend, Backend::Engine) {
             state.meter = self.engine.as_ref().map(|engine| engine.meter());
         }
@@ -496,8 +540,10 @@ impl Player {
         self.deadline = timeout.map(|why| {
             let secs = match why {
                 Timeout::Listening => 1,
+                Timeout::Opening if self.room_playback.is_some() => 12,
                 Timeout::Opening => 35,
                 Timeout::Paused => 30,
+                Timeout::Room => unreachable!(),
             };
             (Instant::now() + Duration::from_secs(secs), why)
         });
@@ -513,6 +559,7 @@ impl Player {
         self.listening.last_sample = None;
         self.listening.engine_seconds = 0.;
         self.listening.seeking = false;
+        self.room_seek_at = None;
         // Ignore callbacks still in flight from the old source, including EOF.
         self.generation = self.next_gen();
         if let Some(tok) = self.active_token.take() {
@@ -784,7 +831,8 @@ impl Player {
         ) else {
             return 0.;
         };
-        if self.blend_seconds == 0
+        if self.room_active
+            || self.blend_seconds == 0
             || current.id == next.id
             || !matches!(self.backend, Backend::Engine)
         {
@@ -985,9 +1033,16 @@ impl Player {
             .track
             .as_ref()
             .map_or("track", |track| track.title.as_str());
-        let _ = self.ui.send_blocking(Event::PlaybackFailed(format!(
-            "Could not play {title}: {reason}"
-        )));
+        if self.room_playback.is_none() || self.room_failures == 0 {
+            let _ = self.ui.send_blocking(Event::PlaybackFailed(format!(
+                "Could not play {title}: {reason}"
+            )));
+        }
+        if self.room_playback.is_some() {
+            self.room_failures = self.room_failures.saturating_add(1);
+            self.room_retry_at =
+                Some(Instant::now() + Duration::from_secs(1 << self.room_failures.min(4)));
+        }
         self.idle(reason);
     }
 
@@ -1008,6 +1063,7 @@ impl Player {
                     self.status("Playing", None);
                 }
                 self.maybe_start_preload();
+                self.room_became_playable()?;
             }
             MediaPlaybackState::Paused if !self.want_playing || self.state.playing => {
                 self.read_clock();
@@ -1036,6 +1092,9 @@ impl Player {
                 self.opened = true;
                 if let Some(d) = audio.duration().ok().filter(|d| *d > 0.) {
                     self.state.duration = d;
+                }
+                if let Some(target) = self.room_playback.as_ref() {
+                    self.state.position = target.position_at(Instant::now());
                 }
                 if self.state.position > 0. {
                     audio.seek(self.state.position.min(self.state.duration))?;
@@ -1094,6 +1153,7 @@ impl Player {
                 if let Some(d) = duration.filter(|d| *d > 0.) {
                     self.state.duration = d;
                 }
+                self.align_room_start()?;
                 if let Some(engine) = &self.engine {
                     engine.replenish_warm_aac();
                 }
@@ -1108,6 +1168,7 @@ impl Player {
                     self.status("Playing", None);
                 }
                 self.maybe_start_preload();
+                self.room_became_playable()?;
             }
             EngineEvent::Buffering => {
                 self.read_clock();
@@ -1234,6 +1295,103 @@ impl Player {
         }
     }
 
+    fn sync_room(&mut self, desired: Option<RoomPlayback>) -> Result<()> {
+        let now = Instant::now();
+        let Some(desired) = desired.filter(|target| target.valid_until > now) else {
+            self.room_playback = None;
+            return self.handle(Message::SetPlaying(false));
+        };
+        let mut position = desired.position_at(now);
+        let mut playing = desired.playing_at(now);
+        let switching = self
+            .state
+            .track
+            .as_ref()
+            .is_none_or(|track| track.id != desired.track.id);
+        if switching {
+            self.room_failures = 0;
+            self.room_retry_at = None;
+            let mut track = desired.track.clone();
+            track.duration = track.duration.max(desired.duration.ceil() as u32);
+            if !desired.playing {
+                self.handle(Message::WarmTrack(track.clone()))?;
+            }
+            self.room_playback = Some(desired);
+            self.idle_track(track, position);
+            return self.handle(Message::SetPlaying(playing));
+        }
+        self.room_playback = Some(desired);
+        if self.state.duration > 0. {
+            position = position.min(self.state.duration);
+            if self.state.status == "Ended" && position + 0.15 >= self.state.duration {
+                playing = false;
+            }
+        }
+        if !playing {
+            self.handle(Message::SetPlaying(false))?;
+        }
+        if self.room_retry_at.is_some_and(|retry| now < retry) {
+            return Ok(());
+        }
+
+        if playing && self.want_playing && !self.state.playing {
+            return Ok(()); // The latest position is applied when the source becomes ready.
+        }
+        self.read_clock();
+        let tolerance = if playing && self.state.playing {
+            0.20
+        } else {
+            0.08
+        };
+        if (self.state.position - position).abs() > tolerance
+            && (!self.listening.seeking
+                || self.room_seek_at.is_none_or(|at| {
+                    now.saturating_duration_since(at) >= Duration::from_millis(750)
+                }))
+        {
+            self.room_seek_at = Some(now);
+            self.handle(Message::SeekTo(position))?;
+        }
+        if playing {
+            self.handle(Message::SetPlaying(true))?;
+        }
+        Ok(())
+    }
+
+    fn update_room_start_position(&mut self) {
+        if let Some(target) = &self.room_playback {
+            self.state.position = target.position_at(Instant::now());
+        }
+    }
+
+    fn align_room_start(&mut self) -> Result<()> {
+        let now = Instant::now();
+        let Some(target) = self
+            .room_playback
+            .as_ref()
+            .filter(|target| self.state.duration > 0. && target.playing_at(now))
+        else {
+            return Ok(());
+        };
+        let position = target.position_at(now).min(self.state.duration);
+        self.read_clock();
+        if (self.state.position - position).abs() > 0.20 {
+            self.room_seek_at = Some(now);
+            self.handle(Message::SeekTo(position))?;
+        }
+        Ok(())
+    }
+
+    fn room_became_playable(&mut self) -> Result<()> {
+        if self.room_playback.is_some() {
+            self.room_failures = 0;
+            self.room_retry_at = None;
+            let desired = self.room_playback.take();
+            self.sync_room(desired)?;
+        }
+        Ok(())
+    }
+
     fn handle(&mut self, msg: Message) -> Result<()> {
         profile_scope!("handle");
         match msg {
@@ -1327,10 +1485,38 @@ impl Player {
                     ));
                 }
             }
-            Message::Follow(track, position, false) => {
-                self.idle_track(track, position);
+            Message::ReadWaveform(id, aborted, reply) => {
+                if let Ok(net) = NetClient::shared() {
+                    let resolver = self.resolver.clone();
+                    let local = self.offline_path(&id);
+                    let fixture = if id == "fixture" {
+                        self.fixture.as_ref().and_then(|url| url.to_file_path().ok())
+                    } else {
+                        None
+                    };
+                    net.spawn_blocking(move || {
+                        let waveform = build_waveform(&resolver, &id, local, fixture, aborted);
+                        let _ = reply.try_send(waveform);
+                    });
+                }
             }
-            Message::Resume(track, position) | Message::Follow(track, position, true) => {
+            Message::SyncRoom(desired) => self.sync_room(desired)?,
+            Message::SetRoomActive(active) => {
+                self.room_active = active;
+                if !active {
+                    self.room_playback = None;
+                    self.room_retry_at = None;
+                    self.room_failures = 0;
+                }
+                self.sync_blend();
+            }
+            Message::SampleRoom => {
+                if self.state.playing && self.opened && !self.listening.seeking {
+                    self.read_clock();
+                    self.publish();
+                }
+            }
+            Message::Resume(track, position) => {
                 self.listening = ListeningProgress::default();
                 self.retried_uncached = false;
                 self.resume_prepared = None;
@@ -1383,6 +1569,7 @@ impl Player {
                     Ok(s) => s,
                     Err(e) => return Err(e),
                 };
+                self.update_room_start_position();
                 if self.engine.is_some()
                     && self.state.position == 0.0
                     && let Some(track) = self.state.track.clone()
@@ -1674,7 +1861,17 @@ impl Player {
                     Timeout::Listening,
                 )
             });
-            let msg = match self.deadline.or(listening_deadline) {
+            let room_deadline = self
+                .room_playback
+                .as_ref()
+                .map(|target| (target.valid_until, Timeout::Room));
+            let deadline = self
+                .deadline
+                .or(listening_deadline)
+                .into_iter()
+                .chain(room_deadline)
+                .min_by_key(|(at, _)| *at);
+            let msg = match deadline {
                 Some((at, why)) => {
                     match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
                         Ok(msg) => msg,
@@ -1683,6 +1880,11 @@ impl Player {
                             match why {
                                 Timeout::Listening => self.sample_listening(),
                                 Timeout::Opening => self.failure("Audio playback timed out"),
+                                Timeout::Room => {
+                                    if let Err(error) = self.sync_room(None) {
+                                        self.failure(&format!("{error:#}"));
+                                    }
+                                }
                                 Timeout::Paused => {
                                     self.read_clock();
                                     self.prepare_resume_slice();
@@ -1709,7 +1911,7 @@ impl Player {
                 msg,
                 Message::Play(_)
                     | Message::Resume(..)
-                    | Message::Follow(..)
+                    | Message::SyncRoom(..)
                     | Message::Toggle
                     | Message::SetPlaying(_)
                     | Message::Seek(_)
@@ -1723,12 +1925,20 @@ impl Player {
             if matches!(msg, Message::Quit) {
                 break;
             }
+            if !matches!(msg, Message::SyncRoom(_))
+                && self
+                    .room_playback
+                    .as_ref()
+                    .is_some_and(|target| target.valid_until <= Instant::now())
+                && let Err(error) = self.sync_room(None)
+            {
+                self.failure(&format!("{error:#}"));
+            }
             let was_playing = self.state.playing;
             let flush = matches!(
                 msg,
                 Message::Play(_)
                     | Message::Resume(..)
-                    | Message::Follow(..)
                     | Message::Seek(_)
                     | Message::SeekTo(_)
                     | Message::Engine(_, EngineEvent::BlendReady)
@@ -1750,6 +1960,34 @@ impl Player {
         self.release_active(false);
         self.flush_disposal();
     }
+}
+
+fn build_waveform(
+    resolver: &Resolver,
+    id: &str,
+    local: Option<PathBuf>,
+    fixture: Option<PathBuf>,
+    aborted: Arc<AtomicBool>,
+) -> Result<Waveform> {
+    if aborted.load(Ordering::Relaxed) {
+        bail!("Waveform cancelled");
+    }
+    if let Some(path) = fixture {
+        let decoder = TrackDecoder::open_wav(&path, Waveform::MIX)?;
+        return Waveform::decode(decoder, &aborted);
+    }
+    let active = if let Some(path) = local {
+        resolver.open_local_aac(&path)?
+    } else {
+        resolver.open_waveform_stream(id)?
+    };
+    active.acquire_session();
+    let result = TrackDecoder::open_mp4(active.clone(), None, Waveform::MIX, aborted.clone())
+        .and_then(|decoder| Waveform::decode(decoder, &aborted));
+    active.aborted.store(true, Ordering::Relaxed);
+    active.release_session();
+    active.wake_waiters();
+    result
 }
 
 pub fn start(
@@ -1980,6 +2218,11 @@ fn run_player(
         loudness_target_lufs: -14.0,
         loudness_boost: false,
         blend_seconds: 0,
+        room_active: false,
+        room_playback: None,
+        room_seek_at: None,
+        room_retry_at: None,
+        room_failures: 0,
         engine,
         backend: Backend::None,
         active_token: None,
@@ -2048,6 +2291,36 @@ mod tests {
     }
 
     #[test]
+    fn waveform_decodes_silence_and_a_louder_passage_at_the_right_time() {
+        let path = std::env::temp_dir().join(format!("sona-waveform-{}.wav", fastrand::u64(..)));
+        write_test_wav(&path, 2);
+        let mut bytes = std::fs::read(&path).unwrap();
+        for (index, sample) in bytes[44 + 32_000..].chunks_exact_mut(2).enumerate() {
+            let amplitude = (20_000. * (index as f32 * 0.13).sin()) as i16;
+            sample.copy_from_slice(&amplitude.to_le_bytes());
+        }
+        std::fs::write(&path, bytes).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let waveform = Waveform::decode(
+            TrackDecoder::open_wav(&path, Waveform::MIX).unwrap(),
+            &cancelled,
+        )
+        .unwrap();
+        assert_eq!(waveform.duration_ms, 2_000);
+        assert!(waveform.peaks[..40].iter().all(|&peak| peak == 0));
+        assert!(waveform.peaks[55..].iter().all(|&peak| peak > 240));
+        cancelled.store(true, Ordering::Relaxed);
+        assert!(
+            Waveform::decode(
+                TrackDecoder::open_wav(&path, Waveform::MIX).unwrap(),
+                &cancelled
+            )
+            .is_err()
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn player_fixture_play_seek_pause_and_resume() {
         let wav_path = std::env::temp_dir().join("sona_unit_fixture.wav");
         write_test_wav(&wav_path, 10);
@@ -2093,14 +2366,46 @@ mod tests {
         let st = wait_until(&|s| s.playing);
         assert!(st.playing);
 
-        tx.send(Message::Follow(st.track.unwrap(), 6., false)).unwrap();
-        let st = wait_until(&|s| s.status == "Paused" && s.position == 6.);
+        let now = Instant::now();
+        tx.send(Message::SyncRoom(Some(RoomPlayback {
+            track: st.track.unwrap(),
+            position: 6.,
+            duration: 10.,
+            playing: false,
+            sampled_at: now,
+            valid_until: now + Duration::from_secs(5),
+        })))
+        .unwrap();
+        let st = wait_until(&|s| s.status == "Paused" && (s.position - 6.).abs() < 0.1);
         assert!(!st.playing);
-        tx.send(Message::SetPlaying(true)).unwrap();
-        let st = wait_until(&|s| s.playing);
-        assert!(st.position >= 5.5);
-        tx.send(Message::SetPlaying(false)).unwrap();
+        let track = st.track.unwrap();
+        let now = Instant::now();
+        tx.send(Message::SyncRoom(Some(RoomPlayback {
+            track: track.clone(),
+            position: 2.,
+            duration: 10.,
+            playing: true,
+            sampled_at: now - Duration::from_secs(1),
+            valid_until: now + Duration::from_millis(900),
+        })))
+        .unwrap();
+        let st = wait_until(&|s| s.playing && (3.0..3.8).contains(&s.position));
+        assert!(st.position < 4.);
+        // The player stops on its own when the room stops supplying fresh snapshots.
         assert!(!wait_until(&|s| s.status == "Paused").playing);
+        let now = Instant::now();
+        tx.send(Message::SyncRoom(Some(RoomPlayback {
+            track,
+            position: 7.,
+            duration: 10.,
+            playing: true,
+            sampled_at: now,
+            valid_until: now + Duration::from_secs(5),
+        })))
+        .unwrap();
+        let st = wait_until(&|s| s.playing && s.position >= 6.8);
+        assert!((st.position - 7.).abs() < 0.5);
+        tx.send(Message::SetRoomActive(false)).unwrap();
 
         let _ = tx.send(Message::Quit);
         let _ = worker.join();
@@ -2149,6 +2454,11 @@ mod tests {
             loudness_target_lufs: -14.0,
             loudness_boost: false,
             blend_seconds: 0,
+            room_active: false,
+            room_playback: None,
+            room_seek_at: None,
+            room_retry_at: None,
+            room_failures: 0,
             engine: engine.clone(),
             backend: Backend::None,
             active_token: None,

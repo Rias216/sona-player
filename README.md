@@ -66,6 +66,11 @@ listening activity, top tracks, artists and genres, profile images, and
 collection summaries. Sona caches the last synced profile so it can still
 be viewed while a friend is offline. Turning Friends off stops syncing.
 
+Right-click a song and choose **Send to a friend**. Pick a friend and add an
+optional message, image or animated GIF. Your friend can open the share from
+**Notifications** and play the song in Sona. Queued shares send when Sona
+reconnects.
+
 Choose **Start session** to open a room, or **Invite to listen together** on
 a friend’s card or profile. Invite several friends to the same room. The
 person holding the baton controls the song, play/pause, and seeking for

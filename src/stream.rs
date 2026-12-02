@@ -1727,6 +1727,34 @@ impl Resolver {
         self.materialize(&entry, from_cache)
     }
 
+    pub(crate) fn open_waveform_stream(&self, id: &str) -> Result<Arc<ActiveStream>> {
+        let (entry, _) = self.resolve_track_entry(id, INITIAL_FETCH_SIZE)?;
+        let stream = entry
+            .stream
+            .context("No supported audio stream for this waveform")?;
+        // Keep the decoder's reads out of the live player's seek and cache state.
+        // The resolver already has a usable header and may have fetched the tail.
+        let prefix = stream
+            .state
+            .lock()
+            .unwrap()
+            .segments
+            .iter()
+            .find(|segment| segment.start == 0 && !segment.data.is_empty())
+            .map(|segment| segment.data.clone())
+            .context("The audio stream has no header")?;
+        let prefix_end = prefix.len() as u64 - 1;
+        Ok(ActiveStream::new(
+            stream.url.clone(),
+            stream.total,
+            stream.net.clone(),
+            prefix,
+            prefix_end,
+            true,
+            Arc::clone(&stream.tail),
+        ))
+    }
+
     pub fn download_aac(&self, id: &str, output: &mut impl Write) -> Result<()> {
         profile_scope!("download_aac");
         let (entry, _) = self.resolve_track_entry(id, INITIAL_FETCH_SIZE)?;

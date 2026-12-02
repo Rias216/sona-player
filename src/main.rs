@@ -43,7 +43,7 @@ use library::{
 use player::{Event, Message, State};
 use serde_json::json;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
     io::BufRead,
     path::{Path, PathBuf},
@@ -82,6 +82,7 @@ enum Page {
     Friend(nostr::prelude::PublicKey),
     Mixes,
     Mix(usize),
+    TransitionMix,
     Station(usize),
     Downloads,
     Settings,
@@ -135,10 +136,28 @@ struct AlbumPageState {
     details_arrived: Option<Instant>,
 }
 
+#[derive(Clone, Copy)]
+enum NotificationKind {
+    Activity,
+    Download,
+    Playback,
+    Friends,
+    ListenTogether,
+}
+
+#[derive(Clone)]
 struct Notification {
     id: u64,
+    at: u64,
+    kind: NotificationKind,
     message: String,
-    reveal: Option<view::MeasuredReveal>,
+}
+
+struct ActionNotice {
+    message: String,
+    expiry: Option<Task<()>>,
+    reveal: view::Reveal,
+    changed_at: Option<Instant>,
 }
 
 enum PreloadJob {
@@ -188,6 +207,8 @@ enum Dialog {
     Delete(u64),
     Notifications,
     ListeningSession,
+    SendSong(Track, Rc<RefCell<view::ShareDraft>>),
+    ReceivedSong(Arc<social::ReceivedShare>),
 }
 
 #[derive(Clone)]
@@ -240,6 +261,10 @@ impl Input {
     }
 
     fn key(&mut self, key: &Keystroke, cx: &App) {
+        self.edit_key(key, cx, false, usize::MAX);
+    }
+
+    fn edit_key(&mut self, key: &Keystroke, cx: &App, multiline: bool, max_chars: usize) {
         use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
         if key.modifiers.alt || key.modifiers.platform {
@@ -326,16 +351,21 @@ impl Input {
             (true, "v") => cx.read_from_clipboard().and_then(|item| item.text()),
             (true, _) => None,
             (false, "space") => Some(" ".into()),
+            (false, "enter") if multiline => Some("\n".into()),
             (false, _) => key.key_char.clone(),
         };
         if let Some(insert) = insert {
+            let range = selection.unwrap_or(self.cursor..self.cursor);
+            let remaining = max_chars.saturating_sub(
+                self.value[..range.start].chars().count() + self.value[range.end..].chars().count(),
+            );
             let text: String = insert
                 .chars()
-                .filter(|c| !c.is_control())
-                .take(2048)
+                .filter(|c| !c.is_control() || (multiline && *c == '\n'))
+                .take(remaining.min(2048))
                 .collect();
             if !text.is_empty() {
-                self.replace(selection.unwrap_or(self.cursor..self.cursor), &text);
+                self.replace(range, &text);
             }
         }
     }
@@ -362,6 +392,7 @@ struct Desk {
     featured: Vec<Track>,
     starters: Vec<Track>,
     mixes: [mixes::Mix; 3],
+    transition_mix: Vec<Track>,
     daily_day: u64,
     mix_discovery: mixes::MixDiscovery,
     mix_jobs: async_channel::Sender<mixes::MixJob>,
@@ -374,6 +405,8 @@ struct Desk {
     notifications: VecDeque<Notification>,
     next_notification_id: u64,
     notifications_unread: bool,
+    notification_motion: view::NotificationMotion,
+    share_media: Option<view::ShareMedia>,
     last_listened: Option<String>,
     found: Vec<Track>,
     found_artists: Vec<RelatedArtist>,
@@ -418,7 +451,7 @@ struct Desk {
     request: u64,
     notice: String,
     feedback: String,
-    action_notice: Option<(String, Task<()>)>,
+    action_notice: Option<ActionNotice>,
     player: Sender<Message>,
     state: State,
     updated: Instant,
@@ -486,7 +519,7 @@ impl Desk {
                 self.show_action_notice("Download started", cx);
             }
         } else {
-            self.add_notification("Could not start the download".into());
+            self.add_notification_as(NotificationKind::Download, "Could not start the download".into());
         }
     }
 
@@ -504,7 +537,7 @@ impl Desk {
                 format!("Couldn’t download {}", track.title)
             }
         };
-        self.add_notification(message);
+        self.add_notification_as(NotificationKind::Download, message);
     }
 
     fn remove_download(&mut self, track: &Track, cx: &mut Context<Self>) {
@@ -519,7 +552,7 @@ impl Desk {
             Err(error) => {
                 eprintln!("Could not remove download {}: {error:#}", track.id);
                 self.show_action_notice("Couldn’t remove download", cx);
-                self.add_notification(format!("Couldn’t remove {}", track.title));
+                self.add_notification_as(NotificationKind::Download, format!("Couldn’t remove {}", track.title));
             }
         }
         self.dialog = None;
@@ -534,6 +567,11 @@ impl Desk {
     }
 
     fn add_notification(&mut self, message: String) {
+        self.add_notification_as(NotificationKind::Activity, message);
+    }
+
+    fn add_notification_as(&mut self, kind: NotificationKind, message: String) {
+        let open = matches!(self.dialog, Some(Dialog::Notifications));
         if !self
             .notifications
             .front()
@@ -542,25 +580,41 @@ impl Desk {
             self.next_notification_id = self.next_notification_id.wrapping_add(1);
             self.notifications.push_front(Notification {
                 id: self.next_notification_id,
+                at: library::unix_time_ms(),
+                kind,
                 message,
-                reveal: (matches!(self.dialog, Some(Dialog::Notifications))
-                    && !self.library.data.lyrics.reduce_motion)
-                    .then(view::MeasuredReveal::default),
             });
             self.notifications.truncate(12);
         }
-        self.notifications_unread = true;
+        self.notifications_unread |= !open;
     }
 
     fn show_action_notice(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
-        let expiry = cx.spawn(async |desk, cx| {
-            cx.background_executor().timer(Duration::from_secs(3)).await;
+        let message = message.into();
+        let reading_time = (1.2 + message.chars().count() as f32 / 18.).clamp(3., 8.);
+        let expiry = cx.spawn(async move |desk, cx| {
+            cx.background_executor().timer(Duration::from_secs_f32(reading_time)).await;
             let _ = desk.update(cx, |desk, cx| {
-                desk.action_notice = None;
+                if let Some(notice) = desk.action_notice.as_mut() {
+                    notice.expiry.take();
+                }
                 cx.notify();
             });
         });
-        self.action_notice = Some((message.into(), expiry));
+        if let Some(notice) = &mut self.action_notice {
+            if notice.message != message {
+                notice.changed_at = Some(Instant::now());
+                notice.message = message;
+            }
+            notice.expiry = Some(expiry);
+        } else {
+            self.action_notice = Some(ActionNotice {
+                message,
+                expiry: Some(expiry),
+                reveal: Default::default(),
+                changed_at: None,
+            });
+        }
     }
 
     fn resume_home(&mut self) {
@@ -711,6 +765,12 @@ impl Desk {
         }
     }
     fn enter_page(&mut self, page: Page) {
+        if self.context != Page::TransitionMix
+            && (matches!(page, Page::Mixes | Page::Browse)
+                || (page == Page::TransitionMix && !matches!(self.page, Page::Mixes | Page::Browse)))
+        {
+            self.transition_mix = mixes::transition_mix(&self.library.data, mixes::current_day());
+        }
         self.theater_settings_motion = Default::default();
         self.theater_versions_motion = Default::default();
         self.theme_edit = None;
@@ -1209,6 +1269,7 @@ impl Desk {
                 .get(index)
                 .map(|mix| mix.tracks.as_slice())
                 .unwrap_or_default(),
+            Page::TransitionMix => &self.transition_mix,
             Page::Station(index) => self
                 .stations
                 .get(index)
@@ -1492,6 +1553,9 @@ impl Desk {
                 self.queue.clear();
             }
         } else {
+            if page == Page::TransitionMix {
+                self.set_shuffle(ShuffleMode::Off);
+            }
             self.context = page;
             self.playback_cycle = self.list(page).to_vec();
             match self.shuffle {
@@ -1647,7 +1711,7 @@ impl Desk {
             && !self.social.waiting_for_song()
         {
             let target = target.clamp(0., self.state.duration);
-            if self.player.send(Message::SeekTo(target)).is_ok() {
+            if self.player.send(Message::SeekTo(target)).is_ok() && self.social.room.is_none() {
                 self.state.position = target;
                 self.updated = Instant::now();
                 self.publish_social();
@@ -2372,6 +2436,9 @@ impl Desk {
     }
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
+        if self.handle_song_share_key(k, window, cx) {
+            return;
+        }
         if matches!(self.dialog, Some(Dialog::ProfileBannerCrop(_))) {
             match k.key.as_str() {
                 "escape" => self.cancel_listener_banner_crop(),
@@ -2520,9 +2587,7 @@ impl Desk {
                 }
                 _ => return,
             }
-        } else if self.dialog.is_some()
-            && !(matches!(self.dialog, Some(Dialog::Notifications)) && k.key == "tab")
-        {
+        } else if self.dialog.is_some() {
             if self.dialog_keys.handle(k, window) {
                 cx.notify();
             }
@@ -2761,6 +2826,7 @@ impl Desk {
                 #[cfg(feature = "profiling")]
                 "timing" => self.toggle_lyric_timing(),
                 "mix" => self.navigate(Page::Mix(0)),
+                "transition-mix" => self.navigate(Page::TransitionMix),
                 "sidebar" => self.toggle_sidebar(window),
                 "fullscreen" => window.toggle_fullscreen(),
                 "artist" => {
@@ -3224,7 +3290,7 @@ fn run() -> Result<()> {
                                             }
                                         }
                                         desk.state = state;
-                                        desk.updated = Instant::now();
+                                        desk.updated = desk.state.sampled_at;
                                         desk.update_dj_song();
                                         if paused {
                                             desk.remember_position();
@@ -3267,7 +3333,7 @@ fn run() -> Result<()> {
                                     }
                                     Event::Discord(status) => desk.discord_status = status,
                                     Event::Social(generation, event) => {
-                                        desk.receive_social(generation, event);
+                                        desk.receive_social(generation, event, cx);
                                     }
                                     Event::Tempo(id, bpm) if id != "fixture" => {
                                         if !desk.library.data.taste.tempos.contains_key(&id) {
@@ -3353,7 +3419,7 @@ fn run() -> Result<()> {
                                         desk.download_finished(track, result, cx)
                                     }
                                     Event::PlaybackFailed(message) => {
-                                        desk.add_notification(message);
+                                        desk.add_notification_as(NotificationKind::Playback, message);
                                         desk.social_playback_failed();
                                     }
                                     Event::Bench(line) => {
@@ -3399,6 +3465,7 @@ fn run() -> Result<()> {
                     featured,
                     starters,
                     mixes,
+                    transition_mix: Vec::new(),
                     daily_day,
                     mix_discovery,
                     audience_jobs: mixes::audience::worker(app_catalog.clone(), ui_events_tx.clone()),
@@ -3411,6 +3478,8 @@ fn run() -> Result<()> {
                     notifications: VecDeque::new(),
                     next_notification_id: 0,
                     notifications_unread: false,
+                    notification_motion: Default::default(),
+                    share_media: None,
                     last_listened: None,
                     found: vec![],
                     found_artists: vec![],

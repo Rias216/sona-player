@@ -112,10 +112,10 @@ enum ImageWork {
 }
 
 #[derive(Clone)]
-struct BannerSource {
+pub(super) struct BannerSource {
     bytes: Arc<[u8]>,
     picture: BannerPicture,
-    aspect: f32,
+    pub(super) aspect: f32,
 }
 
 #[derive(Clone)]
@@ -400,7 +400,7 @@ impl BannerSource {
         }
     }
 
-    fn saved(bytes: Arc<[u8]>) -> Option<Self> {
+    pub(super) fn saved(bytes: Arc<[u8]>) -> Option<Self> {
         let (format, render_format) = if bytes.starts_with(b"GIF8") {
             (image::ImageFormat::Gif, gpui::ImageFormat::Gif)
         } else {
@@ -412,7 +412,7 @@ impl BannerSource {
         Some(Self::new(bytes, render_format, dimensions))
     }
 
-    fn picture(&self, fit: ObjectFit, reduce_motion: bool) -> AnyElement {
+    pub(super) fn picture(&self, fit: ObjectFit, reduce_motion: bool) -> AnyElement {
         match &self.picture {
             BannerPicture::Still(image) => img(image.clone()).size_full().object_fit(fit).into_any_element(),
             BannerPicture::Gif(player) => {
@@ -425,6 +425,10 @@ impl BannerSource {
                 .into_any_element()
             }
         }
+    }
+
+    pub(super) fn release(self, window: &mut Window, cx: &mut App) {
+        self.picture.release(window, cx);
     }
 }
 

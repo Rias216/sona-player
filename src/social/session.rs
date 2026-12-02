@@ -3,7 +3,8 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use nostr::prelude::{Keys, PublicKey};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 use url::Url;
@@ -11,9 +12,80 @@ use url::Url;
 const URN: &str = "urn:sona:listen:v1:";
 const MAX_GUESTS: usize = 24;
 pub(crate) const MAX_SUGGESTIONS: usize = 20;
-pub(super) const HEARTBEAT_MS: u64 = 6_000;
+pub(super) const HEARTBEAT_MS: u64 = 1_500;
 pub(super) const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const PASS_TIMEOUT: Duration = Duration::from_secs(12);
 pub(super) const RECONNECT_TIMEOUT: Duration = Duration::from_secs(90);
+pub(super) const PLAYBACK_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const LEGACY_PLAYBACK_TIMEOUT: Duration = Duration::from_secs(16);
+pub(super) const MAX_CLOCK_SKEW_MS: u64 = 60_000;
+
+pub(crate) fn time_ms() -> u64 {
+    static START: OnceLock<(Instant, u64)> = OnceLock::new();
+    let (at, epoch) = START.get_or_init(|| (Instant::now(), super::unix_time_ms()));
+    epoch + at.elapsed().as_millis() as u64
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub(super) struct ClockEcho {
+    sent: u64,
+    received: u64,
+}
+
+#[derive(Default)]
+struct PeerClock {
+    reply: ClockEcho,
+    last_echo: u64,
+    // (local receipt time, network round trip, remote minus local clock)
+    samples: VecDeque<(u64, u64, i128)>,
+}
+
+impl PeerClock {
+    fn age(&self, stamp: u64, now: u64, timed: bool) -> u64 {
+        if !timed {
+            return now.saturating_sub(stamp);
+        }
+        let offset = self
+            .samples
+            .iter()
+            .rev()
+            .filter(|(at, _, _)| now.saturating_sub(*at) < ROOM_TTL)
+            .min_by_key(|(_, rtt, _)| *rtt)
+            .or_else(|| self.samples.back())
+            .map(|&(_, _, offset)| offset);
+        offset.map_or(0, |offset| {
+            (i128::from(now) - i128::from(stamp) + offset).max(0) as u64
+        })
+    }
+
+    fn receive(&mut self, stamp: u64, now: u64, echo: Option<ClockEcho>) -> u64 {
+        if let Some(echo) = echo
+            && echo.sent > self.last_echo
+            && now >= echo.sent
+            && now - echo.sent <= ROOM_TTL
+            && stamp >= echo.received
+            && let Some(rtt) = (now - echo.sent).checked_sub(stamp - echo.received)
+        {
+            let forward = i128::from(echo.received) - i128::from(echo.sent);
+            let reverse = i128::from(stamp) - i128::from(now);
+            // A delayed or asymmetric round trip alone is not evidence that the clocks disagree.
+            let aligned = (reverse..=forward).contains(&0);
+            if aligned || rtt <= 2_000 {
+                let offset = if aligned { 0 } else { (forward + reverse) / 2 };
+                self.samples.push_back((now, rtt, offset));
+                if self.samples.len() > 12 {
+                    self.samples.pop_front();
+                }
+                self.last_echo = echo.sent;
+            }
+        }
+        self.reply = ClockEcho {
+            sent: stamp,
+            received: now,
+        };
+        self.age(stamp, now, echo.is_some())
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Ticket([u8; 32]);
@@ -93,6 +165,7 @@ impl Magnet {
             name,
             playback,
             stage,
+            echo: None,
         }
     }
 
@@ -301,6 +374,8 @@ pub(super) enum Message {
         suggestions: Option<Suggestions>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dj: Option<DjUpdate>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        echo: Option<ClockEcho>,
     },
     Host {
         id: u64,
@@ -309,14 +384,39 @@ pub(super) enum Message {
         playback: Option<Live>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stage: Option<Stage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        echo: Option<ClockEcho>,
     },
 }
 
-fn is_false(value: &bool) -> bool {
+pub(super) fn is_false(value: &bool) -> bool {
     !value
 }
 
 impl Message {
+    pub(super) fn timed(mut self, reply: ClockEcho) -> Self {
+        match &mut self {
+            Self::Host { echo, .. } | Self::Guest { echo, .. } => *echo = Some(reply),
+        }
+        self
+    }
+
+    pub(super) fn timely(&self, at: u64, now: u64) -> bool {
+        match self {
+            Self::Host { echo: Some(_), .. } | Self::Guest { echo: Some(_), .. } => {
+                at.abs_diff(now) <= MAX_CLOCK_SKEW_MS
+            }
+            _ => at <= now.saturating_add(MAX_CLOCK_SKEW_MS) && now.saturating_sub(at) < ROOM_TTL,
+        }
+    }
+
+    pub(super) fn interval_ms(&self) -> u64 {
+        match self {
+            Self::Guest { dj: None, .. } => 4_000,
+            _ => HEARTBEAT_MS,
+        }
+    }
+
     pub fn valid(&self) -> bool {
         match self {
             Self::Guest {
@@ -380,6 +480,7 @@ impl Message {
                     playback: Some(live),
                     ticket,
                     stage,
+                    ..
                 },
                 Self::Host {
                     id: before,
@@ -387,6 +488,7 @@ impl Message {
                     playback: Some(old_live),
                     ticket: old_ticket,
                     stage: previous_stage,
+                    ..
                 },
             ) => {
                 id != before
@@ -405,6 +507,7 @@ impl Message {
                     suggestion,
                     suggestions,
                     dj,
+                    ..
                 },
                 Self::Guest {
                     id: before,
@@ -415,6 +518,7 @@ impl Message {
                     suggestion: old_suggestion,
                     suggestions: old_suggestions,
                     dj: previous_dj,
+                    ..
                 },
             ) => {
                 id != before
@@ -461,15 +565,21 @@ struct Guest {
     can_dj: bool,
     ticket: Ticket,
     at: u64,
-    seen: Instant,
+    seen: u64,
+    age_at_receive: u64,
+    clock: PeerClock,
     joined: bool,
 }
 
 impl Guest {
     fn active(&self, now: u64) -> bool {
-        self.joined
-            && now.saturating_sub(self.at) < ROOM_TTL
-            && self.seen.elapsed() < Duration::from_millis(ROOM_TTL)
+        self.joined && self.fresh(now)
+    }
+
+    fn fresh(&self, now: u64) -> bool {
+        self.age_at_receive
+            .saturating_add(now.saturating_sub(self.seen))
+            < ROOM_TTL
     }
 }
 
@@ -480,6 +590,7 @@ pub(crate) struct HostLink {
     guests: BTreeMap<PublicKey, Guest>,
     pub shared: bool,
     pub turn: Turn,
+    dj_update_at: u64,
     pub playback: Option<super::Presence>,
 }
 
@@ -502,6 +613,7 @@ impl HostLink {
                 dj: host,
                 number: 0,
             },
+            dj_update_at: 0,
             playback: None,
         }
     }
@@ -552,6 +664,10 @@ impl HostLink {
                 },
             ))
         })
+    }
+
+    pub(super) fn echo(&self, peer: PublicKey) -> ClockEcho {
+        self.guests[&peer].clock.reply
     }
 
     fn guest_keys(&self, now: u64) -> impl Iterator<Item = PublicKey> + '_ {
@@ -687,23 +803,28 @@ impl HostLink {
             dj: to,
             number: self.turn.number + 1,
         };
+        self.dj_update_at = now;
         self.playback = None;
         self.queue.order_revision = 0;
         true
     }
 
-    pub(super) fn recover_dj(&mut self, now: u64) {
+    pub(super) fn recover_dj(&mut self, now: u64) -> bool {
         if self.turn.dj != self.magnet.host
-            && !self
-                .guests
-                .get(&self.turn.dj)
-                .is_some_and(|guest| guest.can_dj && guest.active(now))
+            && (now.saturating_sub(self.dj_update_at) >= ROOM_TTL
+                || !self
+                    .guests
+                    .get(&self.turn.dj)
+                    .is_some_and(|guest| guest.can_dj && guest.active(now)))
         {
-            self.pass(self.magnet.host, now);
+            return self.pass(self.magnet.host, now);
         }
+        false
     }
 
-    pub(super) fn receive(&mut self, peer: PublicKey, at: u64, message: Message, now: u64) {
+    // Returns true only for an automatic return of DJ control to the host.
+    pub(super) fn receive(&mut self, peer: PublicKey, at: u64, message: Message, now: u64) -> bool {
+        let timely = message.timely(at, now);
         let Message::Guest {
             id,
             ticket,
@@ -713,9 +834,10 @@ impl HostLink {
             suggestions,
             can_dj,
             dj,
+            echo,
         } = message
         else {
-            return;
+            return false;
         };
         if id != self.magnet.id
             || !(ticket.matches(self.magnet.ticket)
@@ -723,18 +845,16 @@ impl HostLink {
                     .invite_ticket(peer)
                     .is_some_and(|invited| ticket.matches(invited)))
             || peer == self.magnet.host
-            || now.saturating_sub(at) >= ROOM_TTL
+            || !timely
+            || self.guests.get(&peer).is_some_and(|guest| {
+                guest.at >= at || guest.clock.age(at, now, echo.is_some()) >= ROOM_TTL
+            })
         {
-            return;
+            return false;
         }
-        self.guests.retain(|_, guest| {
-            now.saturating_sub(guest.at) < ROOM_TTL
-                && guest.seen.elapsed() < Duration::from_millis(ROOM_TTL)
-        });
-        if self.guests.get(&peer).is_some_and(|guest| guest.at >= at)
-            || (!self.guests.contains_key(&peer) && self.guests.len() >= MAX_GUESTS)
-        {
-            return;
+        self.guests.retain(|_, guest| guest.fresh(now));
+        if !self.guests.contains_key(&peer) && self.guests.len() >= MAX_GUESTS {
+            return false;
         }
         let previous = self.guests.get(&peer).map(|guest| &guest.suggestions);
         let suggestions = suggestions.unwrap_or_else(|| Suggestions {
@@ -763,6 +883,11 @@ impl HostLink {
                     song.added == item.song.added && suggestion_key(&song.track) == Some(item.key())
                 })
         });
+        let mut clock = self
+            .guests
+            .get_mut(&peer)
+            .map_or_else(PeerClock::default, |guest| std::mem::take(&mut guest.clock));
+        let age_at_receive = clock.receive(at, now, echo);
         self.guests.insert(
             peer,
             Guest {
@@ -771,7 +896,9 @@ impl HostLink {
                 can_dj,
                 ticket,
                 at,
-                seen: Instant::now(),
+                seen: now,
+                age_at_receive,
+                clock,
                 joined,
             },
         );
@@ -781,7 +908,7 @@ impl HostLink {
                 self.add_suggestion(peer, song);
             }
         }
-        self.recover_dj(now);
+        let recovered = self.recover_dj(now);
         if let Some(update) = dj
             && self.turn.dj == peer
             && self.turn.number == update.turn
@@ -790,14 +917,22 @@ impl HostLink {
                 self.queue.apply_order(order);
             }
             if update.pass_to.is_some_and(|to| self.pass(to, now)) {
-                return;
+                return recovered;
             }
+            // A guest can keep sending after it loses the host and locks its controls.
+            // Its echo identifies the last host snapshot it actually received.
+            let received_at = now.saturating_sub(age_at_receive);
+            let confirmed_at = echo.map_or(received_at, |reply| received_at.min(reply.sent));
+            self.dj_update_at = self.dj_update_at.max(confirmed_at);
             self.playback = Some(super::Presence {
                 at,
                 live: update.playback,
                 received: Instant::now(),
+                age_at_receive,
+                timed: echo.is_some(),
             });
         }
+        recovered
     }
 }
 
@@ -810,7 +945,8 @@ pub(crate) struct GuestLink {
     pub playback: Option<super::Presence>,
     pub waiting_since: Instant,
     pub stage: Option<Stage>,
-    pub(super) pass_to: Option<PublicKey>,
+    pub(super) pending_pass: Option<(PublicKey, u64)>,
+    clock: PeerClock,
 }
 
 impl GuestLink {
@@ -824,8 +960,23 @@ impl GuestLink {
             playback: None,
             waiting_since: Instant::now(),
             stage: None,
-            pass_to: None,
+            pending_pass: None,
+            clock: PeerClock::default(),
         }
+    }
+
+    pub(crate) fn passing_dj(&self) -> bool {
+        self.pending_pass.is_some()
+    }
+
+    pub(super) fn expire_pass(&mut self, now: u64) -> bool {
+        if self.pending_pass.is_some_and(|(_, at)| {
+            now.saturating_sub(at) >= PASS_TIMEOUT.as_millis() as u64
+        }) {
+            self.pending_pass = None;
+            return true;
+        }
+        false
     }
 
     pub(super) fn edit_suggestion(
@@ -955,12 +1106,14 @@ impl GuestLink {
     }
 
     pub(super) fn frame(&mut self, peer: PublicKey, at: u64, message: Message, now: u64) -> Frame {
+        let timely = message.timely(at, now);
         let Message::Host {
             id,
             ticket,
             name,
             playback,
             stage,
+            echo,
         } = message
         else {
             return Frame::Ignore;
@@ -968,7 +1121,8 @@ impl GuestLink {
         if peer != self.magnet.host
             || id != self.magnet.id
             || !ticket.matches(self.magnet.ticket)
-            || now.saturating_sub(at) >= ROOM_TTL
+            || !timely
+            || self.clock.age(at, now, echo.is_some()) >= ROOM_TTL
             || self.playback.as_ref().is_some_and(|old| old.at >= at)
             || (playback.is_some() && self.stage.is_some() && stage.is_none())
             || stage.as_ref().is_some_and(|stage| {
@@ -988,8 +1142,10 @@ impl GuestLink {
             return Frame::Closed;
         };
         self.name = super::listener_name(&name);
-        if self.stage.as_ref().map(|stage| stage.turn) != stage.as_ref().map(|stage| stage.turn)
-            || self.pass_to.is_some_and(|target| {
+        let turn_changed =
+            self.stage.as_ref().map(|stage| stage.turn) != stage.as_ref().map(|stage| stage.turn);
+        if turn_changed
+            || self.pending_pass.is_some_and(|(target, _)| {
                 !stage.as_ref().is_some_and(|stage| {
                     stage
                         .members
@@ -998,7 +1154,7 @@ impl GuestLink {
                 })
             })
         {
-            self.pass_to = None;
+            self.pending_pass = None;
         }
         if self
             .suggestion
@@ -1010,7 +1166,7 @@ impl GuestLink {
         {
             self.suggestion = None;
         }
-        if self.stage.as_ref().map(|stage| stage.turn) != stage.as_ref().map(|stage| stage.turn)
+        if turn_changed
             || self.pending_order.as_ref().is_some_and(|order| {
                 stage
                     .as_ref()
@@ -1025,6 +1181,8 @@ impl GuestLink {
             at,
             live,
             received: Instant::now(),
+            age_at_receive: self.clock.receive(at, now, echo),
+            timed: echo.is_some(),
         });
         Frame::Playback
     }
@@ -1047,7 +1205,12 @@ impl GuestLink {
                 None
             },
             dj: None,
+            echo: None,
         }
+    }
+
+    pub(super) fn echo(&self) -> ClockEcho {
+        self.clock.reply
     }
 
     pub(super) fn dj_message(&self, name: String, turn: Turn, playback: Live) -> Message {
@@ -1056,7 +1219,7 @@ impl GuestLink {
             *dj = Some(DjUpdate {
                 turn: turn.number,
                 playback,
-                pass_to: self.pass_to,
+                pass_to: self.pending_pass.map(|(target, _)| target),
                 suggestion_order: self.pending_order.clone(),
             });
         }
@@ -1067,7 +1230,12 @@ impl GuestLink {
         match &self.playback {
             None if now.duration_since(self.waiting_since) >= JOIN_TIMEOUT => Phase::JoinTimedOut,
             None => Phase::Waiting,
-            Some(frame) => Phase::since_frame(now.duration_since(frame.received)),
+            Some(frame) => Phase::since_frame(
+                now.duration_since(frame.received),
+                frame
+                    .playback_timeout()
+                    .saturating_sub(Duration::from_millis(frame.age_at_receive)),
+            ),
         }
     }
 }
@@ -1088,10 +1256,10 @@ pub(super) enum Phase {
 }
 
 impl Phase {
-    pub fn since_frame(age: Duration) -> Self {
+    pub fn since_frame(age: Duration, playback_timeout: Duration) -> Self {
         if age >= RECONNECT_TIMEOUT {
             Self::Disconnected
-        } else if age >= Duration::from_secs(16) {
+        } else if age >= playback_timeout {
             Self::Reconnecting
         } else {
             Self::Live
@@ -1102,6 +1270,206 @@ impl Phase {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slow_first_snapshot_still_accounts_for_time_spent_in_transit() {
+        let mut clock = PeerClock::default();
+        let echo = ClockEcho {
+            sent: 20_000,
+            received: 20_200,
+        };
+        assert_eq!(clock.receive(21_900, 24_700, Some(echo)), 2_800);
+        assert_eq!(clock.age(24_100, 24_700, true), 600);
+    }
+
+    #[test]
+    fn room_playback_survives_intercontinental_latency_loss_and_track_switches() {
+        let host_key = Keys::generate().public_key();
+        let dj_key = Keys::generate().public_key();
+        let listener_key = Keys::generate().public_key();
+        // One-way relay transit in milliseconds, including asymmetric last-mile delays.
+        // These are simulated paths, not observations from the named locations.
+        let routes = [
+            ("local", [9, 12, 14, 11]),
+            ("Poland / New Zealand / Japan", [165, 225, 195, 115]),
+            ("Argentina / Japan / Germany", [268, 192, 100, 177]),
+            ("South Africa / Canada / Australia", [160, 290, 156, 251]),
+            (
+                "Congested intercontinental uplink and downlink",
+                [630, 30, 25, 665],
+            ),
+        ];
+        let mut worst = 0;
+        for (name, [dj_to_host, host_to_dj, listener_to_host, host_to_listener]) in routes {
+            let mut host = HostLink::new(host_key, 7);
+            let magnet = host.magnet;
+            let mut dj = GuestLink::new(magnet);
+            let mut listener = GuestLink::new(magnet);
+            let start = 100_000;
+            let dj_offset = 12_500;
+            let listener_offset = 8_000;
+            host.receive(
+                dj_key,
+                start + dj_offset,
+                dj.guest_message(true, "DJ".into()).timed(dj.echo()),
+                start + dj_to_host,
+            );
+            host.receive(
+                listener_key,
+                start - listener_offset,
+                listener
+                    .guest_message(true, "Listener".into())
+                    .timed(listener.echo()),
+                start + listener_to_host,
+            );
+            let mut time = start + 500;
+            assert!(host.pass(dj_key, time));
+            let stage = host.stage("Host".into(), time);
+            for (peer, guest, local_time) in [
+                (dj_key, &mut dj, time + host_to_dj + dj_offset),
+                (
+                    listener_key,
+                    &mut listener,
+                    time + host_to_listener - listener_offset,
+                ),
+            ] {
+                let frame = magnet
+                    .host_message("Host".into(), Some(Live::default()), Some(stage.clone()))
+                    .timed(host.echo(peer));
+                assert!(matches!(
+                    guest.frame(host_key, time, frame, local_time),
+                    Frame::Playback
+                ));
+            }
+
+            let mut random = fastrand::Rng::with_seed(81);
+            let mut last_packet: Option<(u64, Message)> = None;
+            let mut checked = 0;
+            let mut queue_delay = 0;
+            for transition in 0..1_200 {
+                time += queue_delay
+                    + if transition < 30 {
+                        1_500
+                    } else {
+                        random.u64(60..=360)
+                    };
+                queue_delay = 0;
+                let track = SharedTrack {
+                    video: Some(format!("song{:07}", transition / 5)),
+                    duration: 180,
+                    ..Default::default()
+                };
+                let live = Live {
+                    track: Some(track),
+                    position_ms: if transition % 5 == 0 {
+                        0
+                    } else {
+                        random.u64(0..150_000)
+                    },
+                    duration_ms: 180_000,
+                    playing: transition % 7 != 0,
+                    ..Default::default()
+                };
+                // Regular guest heartbeats, plus a long outage and isolated packet loss.
+                if transition % 5 == 0 {
+                    host.receive(
+                        listener_key,
+                        time - listener_offset,
+                        listener
+                            .guest_message(true, "Listener".into())
+                            .timed(listener.echo()),
+                        time + listener_to_host,
+                    );
+                }
+                if transition == 600 {
+                    let frame = listener.playback.as_ref().unwrap();
+                    assert_eq!(
+                        listener.phase(frame.received + PLAYBACK_TIMEOUT),
+                        Phase::Reconnecting
+                    );
+                    time += 12_000;
+                }
+                if transition > 30 && random.u8(0..100) < 38 {
+                    continue;
+                }
+                let extra_up = if transition > 30 && transition % 9 == 0 {
+                    700
+                } else {
+                    0
+                };
+                let extra_down = if transition > 30 && transition % 11 == 0 {
+                    650
+                } else {
+                    0
+                };
+                queue_delay = extra_up + extra_down;
+                let host_arrival = time + dj_to_host + extra_up;
+                let update = dj
+                    .dj_message("DJ".into(), host.turn, live.clone())
+                    .timed(dj.echo());
+                host.receive(dj_key, time + dj_offset, update, host_arrival);
+                let host_frame = host.playback.as_ref().unwrap();
+                let host_stamp = host_arrival + 15;
+                let relayed =
+                    host_frame.relayed_at(host_frame.received + Duration::from_millis(15));
+                let stage = host.stage("Host".into(), host_stamp);
+                let snapshot = |peer| {
+                    magnet
+                        .host_message("Host".into(), Some(relayed.clone()), Some(stage.clone()))
+                        .timed(host.echo(peer))
+                };
+                dj.frame(
+                    host_key,
+                    host_stamp,
+                    snapshot(dj_key),
+                    host_stamp + host_to_dj + dj_offset,
+                );
+                if transition > 30 && random.u8(0..100) < 38 {
+                    continue;
+                }
+                let received_at = host_stamp + host_to_listener + extra_down;
+                let received = snapshot(listener_key);
+                assert!(matches!(
+                    listener.frame(
+                        host_key,
+                        host_stamp,
+                        received.clone(),
+                        received_at - listener_offset
+                    ),
+                    Frame::Playback
+                ));
+                if let Some((old_stamp, old)) = last_packet.replace((host_stamp, received)) {
+                    assert!(matches!(
+                        listener.frame(host_key, old_stamp, old, received_at - listener_offset + 1),
+                        Frame::Ignore
+                    ));
+                }
+                let actual = listener.playback.as_ref().unwrap();
+                assert_eq!(actual.live.track, live.track, "{name}");
+                assert_eq!(actual.live.playing, live.playing, "{name}");
+                let expected_position = live.position(received_at - time);
+                let actual_position = actual.position_at(actual.received);
+                let host_position = host_frame.position_at(
+                    host_frame.received + Duration::from_millis(received_at - host_arrival),
+                );
+                let gap = [expected_position, actual_position, host_position]
+                    .into_iter()
+                    .max()
+                    .unwrap()
+                    - [expected_position, actual_position, host_position]
+                        .into_iter()
+                        .min()
+                        .unwrap();
+                if transition >= 30 {
+                    worst = worst.max(gap);
+                    checked += 1;
+                    assert!(gap < 1_000, "{name}, transition {transition}: {gap} ms");
+                }
+            }
+            assert!(checked > 350, "{name}: {checked} playback samples");
+        }
+        eprintln!("Worst synchronized position gap across all simulated routes: {worst} ms");
+    }
 
     #[test]
     fn ten_listeners_share_twenty_suggestions_and_only_the_dj_reorders() {
@@ -1400,6 +1768,60 @@ mod tests {
     }
 
     #[test]
+    fn one_way_disconnect_returns_dj_to_host_despite_continuing_guest_heartbeats() {
+        let host = Keys::generate().public_key();
+        let peer = Keys::generate().public_key();
+        let start = 100_000;
+        let mut room = HostLink::new(host, 7);
+        let mut guest = GuestLink::new(room.magnet);
+        room.receive(
+            peer,
+            start,
+            guest.guest_message(true, "Guest".into()),
+            start,
+        );
+        assert!(room.pass(peer, start));
+        let turn = room.turn;
+        let snapshot = room
+            .magnet
+            .host_message(
+                "Host".into(),
+                Some(Live::default()),
+                Some(room.stage("Host".into(), start)),
+            )
+            .timed(room.echo(peer));
+        assert!(matches!(
+            guest.frame(host, start, snapshot, start),
+            Frame::Playback
+        ));
+
+        // Only guest-to-host delivery works from here on.
+        for elapsed in (1_000..=ROOM_TTL + 1_000).step_by(1_000) {
+            let now = start + elapsed;
+            let update = guest
+                .dj_message("Guest".into(), turn, Live::default())
+                .timed(guest.echo());
+            room.receive(peer, now, update, now);
+            assert!(room.has_guest(peer, now));
+        }
+        assert_eq!(room.turn.dj, host);
+        let now = start + ROOM_TTL + 2_000;
+        let recovered = room
+            .magnet
+            .host_message(
+                "Host".into(),
+                Some(Live::default()),
+                Some(room.stage("Host".into(), now)),
+            )
+            .timed(room.echo(peer));
+        assert!(matches!(
+            guest.frame(host, now, recovered, now),
+            Frame::Playback
+        ));
+        assert!(guest.stage.unwrap().turn == room.turn);
+    }
+
+    #[test]
     fn only_the_current_dj_can_publish_or_pass_and_departure_returns_the_baton() {
         let host = Keys::generate().public_key();
         let alice = Keys::generate().public_key();
@@ -1437,7 +1859,7 @@ mod tests {
             Frame::Playback
         ));
 
-        bob_link.pass_to = Some(host);
+        bob_link.pending_pass = Some((host, now + 1));
         assert_eq!(
             alice_link
                 .stage
@@ -1468,7 +1890,7 @@ mod tests {
                 .is_none()
         );
 
-        alice_link.pass_to = Some(bob);
+        alice_link.pending_pass = Some((bob, now + 2));
         room.receive(
             alice,
             now + 2,
@@ -1485,7 +1907,7 @@ mod tests {
         );
         assert!(room.turn == bob_turn && room.playback.is_none());
 
-        bob_link.pass_to = None;
+        bob_link.pending_pass = None;
         room.receive(
             bob,
             now + 4,
@@ -1500,5 +1922,50 @@ mod tests {
             now + 5,
         );
         assert!(room.turn.dj == host && room.playback.is_none());
+
+        assert!(room.pass(alice, now + 6));
+        let reassigned = room.turn;
+        let deadline = now + 6 + ROOM_TTL;
+        room.receive(
+            alice,
+            deadline - 1,
+            alice_link.dj_message("Alice".into(), alice_turn, Live::default()),
+            deadline - 1,
+        );
+        assert!(room.turn == reassigned && room.has_guest(alice, deadline));
+        room.recover_dj(deadline);
+        assert_eq!(room.turn.dj, host);
+
+        assert!(room.pass(alice, deadline + 1));
+        let alice_turn = room.turn;
+        let host_frame = room.magnet.host_message(
+            "Host".into(),
+            Some(Live::default()),
+            Some(room.stage("Host".into(), deadline + 1)),
+        );
+        assert!(matches!(
+            alice_link.frame(host, deadline + 1, host_frame.clone(), deadline + 1),
+            Frame::Playback
+        ));
+        alice_link.pending_pass = Some((host, deadline + 2));
+        let timeout = deadline + 2 + PASS_TIMEOUT.as_millis() as u64;
+        assert!(!alice_link.expire_pass(timeout - 1));
+        assert!(alice_link.expire_pass(timeout));
+        assert!(!alice_link.expire_pass(timeout + 1));
+        let after_pass = deadline + 2 + ROOM_TTL;
+        assert!(matches!(
+            alice_link.frame(host, after_pass, host_frame, after_pass),
+            Frame::Playback
+        ));
+        assert!(!alice_link.passing_dj());
+
+        room.receive(
+            alice,
+            deadline + 3,
+            alice_link.dj_message("Alice".into(), alice_turn, Live::default()),
+            deadline + 3,
+        );
+        room.recover_dj(after_pass);
+        assert!(room.turn == alice_turn && room.playback.is_some());
     }
 }

@@ -1,7 +1,11 @@
-use super::{NetworkEvent, Packet, Topic, unix_time_ms};
+use super::{Body, NetworkEvent, Packet, Topic, unix_time_ms};
 use crate::player::Event as UiEvent;
 use anyhow::{Result, ensure};
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use futures_util::{
+    StreamExt,
+    future::{AbortHandle, Abortable},
+    stream::FuturesUnordered,
+};
 use nostr::{
     nips::{
         nip44,
@@ -36,7 +40,7 @@ pub(super) struct Service {
 mod tests {
     use super::*;
     use crate::social::session::{Frame, GuestLink, HostLink, Message};
-    use crate::social::{Approval, Body, Live, Profile, RoomSignal, SharedTrack};
+    use crate::social::{Approval, Body, Live, Profile, ProfileUpdate, RoomSignal, SharedTrack};
 
     async fn connected(ui: &async_channel::Receiver<UiEvent>) {
         while let Ok(event) = ui.recv().await {
@@ -149,7 +153,10 @@ mod tests {
                         approved: true,
                         name: profile.name.clone(),
                     }),
-                    Body::Profile(Arc::new(profile)),
+                    Body::Profile(ProfileUpdate {
+                        profile: Arc::new(profile),
+                        consent: None,
+                    }),
                 ] {
                     let event = wrap(&host, guest_key, &Packet { at: now, body }).unwrap();
                     let ack = writer.send_event(&event).to(RELAYS).await.unwrap();
@@ -205,7 +212,9 @@ mod tests {
                     send_session(
                         &guest_service,
                         host.public_key(),
-                        guest_room.guest_message(true, "Test listener".into()),
+                        guest_room
+                            .guest_message(true, "Test listener".into())
+                            .timed(guest_room.echo()),
                     );
                     let (peer, at, message) = receive_session(&host_ui).await;
                     host_room.receive(peer, at, message, unix_time_ms());
@@ -220,8 +229,12 @@ mod tests {
                         ..Default::default()
                     };
                     let magnet = host_room.magnet;
-                    let host_frame =
-                        |playback| magnet.host_message("Test host".into(), playback, None);
+                    let echo = host_room.echo(guest_key);
+                    let host_frame = |playback| {
+                        magnet
+                            .host_message("Test host".into(), playback, None)
+                            .timed(echo)
+                    };
                     send_session(&host_service, guest_key, host_frame(Some(playback.clone())));
                     let (peer, at, message) = receive_session(&guest_ui).await;
                     assert!(matches!(
@@ -236,7 +249,9 @@ mod tests {
                     send_session(
                         &returned,
                         host.public_key(),
-                        guest_room.guest_message(true, "Test listener".into()),
+                        guest_room
+                            .guest_message(true, "Test listener".into())
+                            .timed(guest_room.echo()),
                     );
                     let (peer, at, message) = receive_session(&host_ui).await;
                     host_room.receive(peer, at, message, unix_time_ms());
@@ -253,6 +268,48 @@ mod tests {
                     let resumed = &guest_room.playback.as_ref().unwrap().live;
                     assert!(resumed.playing);
                     assert_eq!(resumed.position_ms, 25_000);
+
+                    let switch_latency = timeout(Duration::from_secs(5), async {
+                        let mut started = Instant::now();
+                        for index in 0..10 {
+                            playback.track.as_mut().unwrap().title = format!("Burst track {index}");
+                            playback.position_ms = index * 1_000;
+                            started = Instant::now();
+                            send_session(
+                                &host_service,
+                                guest_key,
+                                host_frame(Some(playback.clone())),
+                            );
+                            if index < 9 {
+                                tokio::time::sleep(Duration::from_millis(45)).await;
+                            }
+                        }
+                        let final_title = playback.track.as_ref().unwrap().title.as_str();
+                        loop {
+                            let (peer, at, message) = receive_session(&guest_ui).await;
+                            if matches!(
+                                guest_room.frame(peer, at, message, unix_time_ms()),
+                                Frame::Playback
+                            ) && guest_room
+                                .playback
+                                .as_ref()
+                                .unwrap()
+                                .live
+                                .track
+                                .as_ref()
+                                .is_some_and(|track| track.title == final_title)
+                            {
+                                assert_eq!(
+                                    guest_room.playback.as_ref().unwrap().live.position_ms,
+                                    9_000
+                                );
+                                break started.elapsed();
+                            }
+                        }
+                    })
+                    .await
+                    .expect("latest track should arrive after a rapid switch burst");
+                    eprintln!("Latest switch received through public relay in {switch_latency:?}");
 
                     playback.playing = false;
                     playback.track.as_mut().unwrap().title = "Next track".into();
@@ -340,21 +397,39 @@ impl Service {
         generation: u64,
         relays: &'static [&'static str],
     ) -> Result<Self> {
-        let proxy =
-            if cfg!(feature = "profiling") && std::env::args_os().any(|arg| arg == "--benchmark") {
-                std::env::var_os("SONA_BENCH_RELAY_PROXY")
-                    .map(|value| {
-                        let address: std::net::SocketAddr = value.to_string_lossy().parse()?;
-                        ensure!(
-                            address.ip().is_loopback(),
-                            "Benchmark relay proxy must be local"
-                        );
-                        Ok(address)
-                    })
-                    .transpose()?
-            } else {
-                None
-            };
+        let benchmark =
+            cfg!(feature = "profiling") && std::env::args_os().any(|arg| arg == "--benchmark");
+        let proxy = if benchmark {
+            std::env::var_os("SONA_BENCH_RELAY_PROXY")
+                .map(|value| {
+                    let address: std::net::SocketAddr = value.to_string_lossy().parse()?;
+                    ensure!(
+                        address.ip().is_loopback(),
+                        "Benchmark relay proxy must be local"
+                    );
+                    Ok(address)
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        // Isolate a common relay when comparing different test routes.
+        let relays = if benchmark
+            && let Some(value) = std::env::var_os("SONA_BENCH_RELAY")
+        {
+            let relay = RelayUrl::parse(&value.to_string_lossy())?;
+            ensure!(
+                relay.as_str().starts_with("wss://"),
+                "Benchmark relay must use TLS"
+            );
+            vec![relay]
+        } else {
+            relays
+                .iter()
+                .copied()
+                .map(RelayUrl::parse)
+                .collect::<Result<Vec<_>, _>>()?
+        };
         let (outbox, rx) = watch::channel(Vec::new());
         let task = crate::net::NetClient::shared()?
             .runtime()
@@ -373,7 +448,7 @@ impl Drop for Service {
     }
 }
 
-fn wrap(keys: &Keys, peer: PublicKey, packet: &Packet) -> Result<Event> {
+pub(super) fn wrap(keys: &Keys, peer: PublicKey, packet: &Packet) -> Result<Event> {
     let topic = packet.topic();
     let body = serde_json::to_string(packet)?;
     ensure!(body.len() <= MAX_PAYLOAD, "Sona message is too large");
@@ -407,7 +482,7 @@ fn wrap(keys: &Keys, peer: PublicKey, packet: &Packet) -> Result<Event> {
         .finalize(&temporary)?)
 }
 
-fn unwrap(keys: &Keys, event: &Event) -> Option<(PublicKey, Packet)> {
+pub(super) fn unwrap(keys: &Keys, event: &Event) -> Option<(PublicKey, Packet)> {
     if event.content.len() > 59_000
         || event.is_expired()
         || !event.tags.public_keys().any(|key| key == keys.public_key())
@@ -437,14 +512,46 @@ struct Delivery {
     stamp: u64,
     attempted: Instant,
     accepted: HashSet<RelayUrl>,
+    share_event: Option<Arc<Event>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct DeliveryKey {
+    peer: PublicKey,
+    topic: Topic,
+    part: Option<ShareDelivery>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ShareDelivery {
+    id: u64,
+    index: u8,
+    count: u8,
+}
+
+impl DeliveryKey {
+    fn new(peer: PublicKey, packet: &Packet) -> Self {
+        Self {
+            peer,
+            topic: packet.topic(),
+            part: match &packet.body {
+                Body::Share(part) => Some(ShareDelivery {
+                    id: part.id,
+                    index: part.index,
+                    count: part.count,
+                }),
+                _ => None,
+            },
+        }
+    }
 }
 
 async fn run(
     keys: Keys,
     ui: async_channel::Sender<UiEvent>,
     generation: u64,
-    outbox: watch::Receiver<Outbox>,
-    relays: &'static [&'static str],
+    mut outbox: watch::Receiver<Outbox>,
+    relays: Vec<RelayUrl>,
     proxy: Option<std::net::SocketAddr>,
 ) {
     let builder = Client::builder().verify_subscriptions(true);
@@ -456,17 +563,21 @@ async fn run(
     let client = builder.build();
     let mut notifications = client.notifications();
     let subscription = SubscriptionId::new("sona-inbox-v1");
-    let filters: Vec<_> = [Topic::Contact, Topic::Profile, Topic::Live]
+    let filters: Vec<_> = [Topic::Contact, Topic::Profile, Topic::Live, Topic::Share]
         .into_iter()
         .map(|topic| {
             Filter::new()
                 .kind(Kind::GiftWrap)
                 .pubkey(keys.public_key())
                 .hashtag(topic.tag())
-                .limit(if topic == Topic::Live { 0 } else { 350 })
+                .limit(match topic {
+                    Topic::Live => 0,
+                    Topic::Share => 500,
+                    _ => 350,
+                })
         })
         .collect();
-    for &relay in relays {
+    for relay in &relays {
         let _ = client.add_relay(relay).await;
     }
     client.connect().await;
@@ -475,15 +586,21 @@ async fn run(
     let mut subscribe_attempts = HashMap::new();
     let mut clock = interval(Duration::from_secs(1));
     let mut last_status = None;
-    let mut deliveries: HashMap<(PublicKey, Topic), Delivery> = HashMap::new();
+    let mut deliveries: HashMap<DeliveryKey, Delivery> = HashMap::new();
+    let mut completed_shares = HashSet::new();
     let mut sends = FuturesUnordered::new();
+    let mut pending: HashMap<DeliveryKey, (u64, AbortHandle)> = HashMap::new();
     loop {
         tokio::select! {
+            changed = outbox.changed() => {
+                if changed.is_err() { break; }
+            }
             notification = notifications.next() => match notification {
                 Some(ClientNotification::Event { event, .. }) => {
                     if let Some((peer, packet)) = unwrap(&keys, &event) {
                         let _ = ui.try_send(UiEvent::Social(generation, NetworkEvent::Incoming(peer, packet)));
                     }
+                    continue;
                 }
                 Some(ClientNotification::Message { relay_url, message }) => {
                     match *message {
@@ -491,8 +608,10 @@ async fn run(
                             if let Some(relay) = pool.get(&relay_url) {
                                 let connection = relay.stats().success();
                                 if ready.insert(relay_url.clone(), connection) != Some(connection) {
-                                    for delivery in deliveries.values_mut() {
-                                        delivery.accepted.remove(&relay_url);
+                                    for (key, delivery) in &mut deliveries {
+                                        if key.part.is_none() {
+                                            delivery.accepted.remove(&relay_url);
+                                        }
                                     }
                                 }
                             }
@@ -503,19 +622,18 @@ async fn run(
                         _ => {}
                     }
                 }
-                Some(_) => (),
+                Some(_) => continue,
                 None => break,
             },
             Some((key, stamp, accepted)) = sends.next() => {
-                let delivery = deliveries.entry(key).or_insert_with(|| Delivery {
-                    stamp, attempted: Instant::now(), accepted: HashSet::new(),
-                });
-                if delivery.stamp != stamp {
-                    delivery.stamp = stamp;
-                    delivery.accepted.clear();
+                if pending.get(&key).is_some_and(|(active, _)| *active == stamp) {
+                    pending.remove(&key);
+                    if let Some(delivery) = deliveries.get_mut(&key)
+                        && delivery.stamp == stamp
+                    {
+                        delivery.accepted.extend(accepted);
+                    }
                 }
-                delivery.attempted = Instant::now();
-                delivery.accepted.extend(accepted);
             }
             _ = clock.tick() => {
                 if outbox.has_changed().is_err() || ui.is_closed() {
@@ -546,57 +664,174 @@ async fn run(
                 {
                     last_status = Some(status);
                 }
-                if !status || !sends.is_empty() {
-                    continue;
-                }
-
-                let now = Instant::now();
-                let mut snapshot = outbox.borrow().clone();
-                deliveries.retain(|&(peer, topic), delivery| {
-                    delivery.accepted.retain(|url| ready.contains_key(url));
-                    snapshot.iter().any(|(key, packet)| *key == peer && packet.topic() == topic)
+            }
+        }
+        if ready.is_empty() {
+            continue;
+        }
+        let now = Instant::now();
+        let mut snapshot = outbox.borrow_and_update().clone();
+        let active = snapshot
+            .iter()
+            .map(|(peer, packet)| DeliveryKey::new(*peer, packet))
+            .collect::<HashSet<_>>();
+        completed_shares.retain(|key| active.contains(key));
+        pending.retain(|key, (_, task)| {
+            let keep = active.contains(key);
+            if !keep {
+                task.abort();
+            }
+            keep
+        });
+        deliveries.retain(|key, delivery| {
+            if key.part.is_none() {
+                delivery.accepted.retain(|url| ready.contains_key(url));
+            }
+            active.contains(key)
+        });
+        for &key in &active {
+            let Some(part) = key.part.filter(|part| part.index == 0) else {
+                continue;
+            };
+            if completed_shares.contains(&key) {
+                continue;
+            }
+            let accepted = deliveries.get(&key).is_some_and(|first| {
+                first.accepted.iter().any(|url| {
+                    (1..part.count).all(|index| {
+                        deliveries
+                            .get(&DeliveryKey {
+                                part: Some(ShareDelivery { index, ..part }),
+                                ..key
+                            })
+                            .is_some_and(|part| part.accepted.contains(url))
+                    })
+                })
+            });
+            if accepted
+                && ui
+                    .try_send(UiEvent::Social(
+                        generation,
+                        NetworkEvent::ShareAccepted(key.peer, part.id),
+                    ))
+                    .is_ok()
+            {
+                completed_shares.insert(key);
+            }
+        }
+        snapshot.sort_by_key(|(peer, packet)| {
+            (
+                packet.topic() != Topic::Session,
+                deliveries
+                    .get(&DeliveryKey::new(*peer, packet))
+                    .map(|delivery| delivery.attempted),
+            )
+        });
+        let mut ordinary = pending
+            .keys()
+            .filter(|key| key.topic != Topic::Session && key.part.is_none())
+            .count();
+        let mut shares = pending.keys().filter(|key| key.part.is_some()).count();
+        let mut room = pending.len() - ordinary - shares;
+        let keys = &keys;
+        let client = &client;
+        for (peer, packet) in snapshot {
+            let key = DeliveryKey::new(peer, &packet);
+            if let Some(part) = key.part
+                && completed_shares.contains(&DeliveryKey {
+                    part: Some(ShareDelivery { index: 0, ..part }),
+                    ..key
+                })
+            {
+                continue;
+            }
+            let stamp = packet.at();
+            let is_room = key.topic == Topic::Session;
+            // Room snapshots must be able to overtake a slow ACK for an older snapshot.
+            let (in_flight, limit, retry) = if is_room {
+                (&mut room, 96, Duration::from_millis(750))
+            } else if key.part.is_some() {
+                (&mut shares, 4, Duration::from_secs(5))
+            } else {
+                (&mut ordinary, 12, Duration::from_secs(5))
+            };
+            let previous = deliveries
+                .get(&key)
+                .filter(|delivery| delivery.stamp == stamp);
+            let sending = pending.get(&key);
+            if (*in_flight >= limit && sending.is_none())
+                || sending.is_some_and(|(active, _)| !is_room || *active == stamp)
+                || previous.is_some_and(|delivery| now.duration_since(delivery.attempted) < retry)
+                || !packet.valid()
+            {
+                continue;
+            }
+            let targets: Vec<_> = ready
+                .keys()
+                .filter(|url| previous.is_none_or(|delivery| !delivery.accepted.contains(*url)))
+                .cloned()
+                .collect();
+            if targets.is_empty() {
+                continue;
+            }
+            let delivery = deliveries
+                .entry(key)
+                .and_modify(|previous| {
+                    if previous.stamp != stamp {
+                        previous.stamp = stamp;
+                        previous.accepted.clear();
+                        previous.share_event = None;
+                    }
+                    previous.attempted = now;
+                })
+                .or_insert_with(|| Delivery {
+                    stamp,
+                    attempted: now,
+                    accepted: HashSet::new(),
+                    share_event: None,
                 });
-                snapshot.sort_by_key(|(peer, packet)| (
-                    packet.topic() != Topic::Session,
-                    deliveries.get(&(*peer, packet.topic())).map(|delivery| delivery.attempted),
-                ));
-                let keys = &keys;
-                let client = &client;
-                for (peer, packet) in snapshot {
-                    let key = (peer, packet.topic());
-                    let stamp = packet.at();
-                    let previous = deliveries.get(&key).filter(|delivery| delivery.stamp == stamp);
-                    if !packet.valid()
-                        || previous.is_some_and(|delivery| now.duration_since(delivery.attempted).as_secs() < 5)
-                    {
-                        continue;
-                    }
-                    let targets: Vec<_> = ready.keys()
-                        .filter(|url| previous.is_none_or(|delivery| !delivery.accepted.contains(*url)))
-                        .cloned()
-                        .collect();
-                    if targets.is_empty() {
-                        continue;
-                    }
-                    sends.push(async move {
-                        let accepted: Vec<RelayUrl> = match wrap(keys, peer, &packet) {
+            let share_event = if key.part.is_some() {
+                if delivery.share_event.is_none() {
+                    delivery.share_event = wrap(keys, peer, &packet).ok().map(Arc::new);
+                }
+                delivery.share_event.clone()
+            } else {
+                None
+            };
+            let (abort, registration) = AbortHandle::new_pair();
+            if let Some((_, older)) = pending.insert(key, (stamp, abort)) {
+                older.abort();
+            } else {
+                *in_flight += 1;
+            }
+            sends.push(async move {
+                let accepted: Vec<RelayUrl> = Abortable::new(
+                    async {
+                        let event =
+                            share_event.map_or_else(|| wrap(keys, peer, &packet).map(Arc::new), Ok);
+                        match event {
                             Ok(event) => timeout(
                                 Duration::from_secs(6),
-                                client.send_event(&event).to(targets)
+                                client
+                                    .send_event(&event)
+                                    .to(targets)
                                     .ok_timeout(Duration::from_secs(3))
                                     .authentication_timeout(Duration::from_secs(2)),
-                            ).await.ok().and_then(Result::ok)
-                                .map(|output| output.success.into_keys().collect())
-                                .unwrap_or_default(),
+                            )
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .map(|output| output.success.into_keys().collect())
+                            .unwrap_or_default(),
                             Err(_) => Vec::new(),
-                        };
-                        (key, stamp, accepted)
-                    });
-                    if sends.len() == 12 {
-                        break;
-                    }
-                }
-            }
+                        }
+                    },
+                    registration,
+                )
+                .await
+                .unwrap_or_default();
+                (key, stamp, accepted)
+            });
         }
     }
 }

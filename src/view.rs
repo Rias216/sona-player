@@ -1,9 +1,10 @@
 use crate::{
-    Desk, Dialog, Drag, Input, Page, PlaylistEditor, PlaylistImport, SEARCH_HISTORY_LIMIT,
-    SettingsSection, UI_SCALE, art,
+    Desk, Dialog, Drag, Input, Notification, NotificationKind, Page, PlaylistEditor, PlaylistImport,
+    SEARCH_HISTORY_LIMIT, SettingsSection, UI_SCALE, art,
     catalog::{ArtistCredit, RelatedArtist, Track},
     library::{SearchHistoryEntry, ShuffleMode},
     player::Message,
+    social::ReceivedShare,
     timestamp,
 };
 use gpui::{
@@ -31,7 +32,9 @@ mod listener;
 mod lyrics;
 mod motion;
 mod settings;
+mod share;
 mod theme;
+pub(crate) use share::{ShareDraft, ShareMedia};
 pub(crate) use color_picker::{ThemePicker, ThemePickerMotion};
 pub(crate) use home::{HomeMotion, LibraryIndex};
 pub(crate) use listener::{BannerCrop, ListenerView, shared_listener_profile};
@@ -50,6 +53,40 @@ use windows::Win32::{
 };
 
 const PROGRESS_PIXEL_STEP: f32 = 0.5;
+const NOTIFICATION_ROW_HEIGHT: f32 = 76.;
+const NOTIFICATION_ROW_GAP: f32 = 7.;
+
+#[derive(Clone)]
+enum NotificationRow {
+    Activity(Notification),
+    Song(Arc<ReceivedShare>),
+    Empty,
+}
+
+impl NotificationRow {
+    fn time(&self) -> u64 {
+        match self {
+            Self::Activity(notice) => notice.at,
+            Self::Song(share) => share.at,
+            Self::Empty => 0,
+        }
+    }
+
+    fn key(&self) -> u64 {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        let hash = BuildHasherDefault::<DefaultHasher>::default();
+        match self {
+            Self::Activity(notice) => hash.hash_one((0, notice.id)),
+            Self::Song(share) => hash.hash_one((1, share.peer, share.id)),
+            Self::Empty => hash.hash_one(2),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct NotificationMotion {
+    rows: motion::RowReflow<NotificationRow>,
+}
 
 #[derive(Default)]
 pub(crate) struct QueueMotion {
@@ -116,7 +153,12 @@ pub(crate) struct DialogKeys {
 struct DialogKey {
     id: ElementId,
     focus: FocusHandle,
-    scroll: Option<(ScrollHandle, usize)>,
+    scroll: Option<DialogScroll>,
+}
+
+enum DialogScroll {
+    Item(ScrollHandle, usize),
+    Row(ScrollHandle, Pixels, Pixels),
 }
 
 impl DialogKeys {
@@ -154,13 +196,61 @@ impl DialogKeys {
             _ => return false,
         };
         let item = &self.items[next];
-        if let Some((scroll, index)) = &item.scroll {
-            scroll.scroll_to_item(*index);
+        match &item.scroll {
+            Some(DialogScroll::Item(scroll, index)) => scroll.scroll_to_item(*index),
+            Some(DialogScroll::Row(scroll, top, height)) => {
+                let viewport = scroll.bounds().size.height;
+                let mut offset = scroll.offset();
+                offset.y = offset
+                    .y
+                    .clamp((viewport - *top - *height).min(-*top), -*top);
+                scroll.set_offset(offset);
+            }
+            None => (),
         }
         item.focus.focus(window);
         window.prevent_default();
         true
     }
+
+    fn focus_after_dismiss(&self, id: &ElementId, window: &mut Window) {
+        if let Some(index) = self
+            .items
+            .iter()
+            .position(|item| &item.id == id && item.focus.is_focused(window))
+            && let Some(next) = self.items.get(index + 1).or_else(|| self.items.first())
+        {
+            next.focus.focus(window);
+        }
+    }
+}
+
+fn register_dialog_key(
+    items: &RefCell<Vec<DialogKey>>,
+    previous: &HashMap<ElementId, FocusHandle>,
+    id: ElementId,
+    button: Stateful<Div>,
+    scroll: Option<DialogScroll>,
+    cx: &Context<Desk>,
+) -> Stateful<Div> {
+    let focus = previous
+        .get(&id)
+        .cloned()
+        .unwrap_or_else(|| cx.focus_handle());
+    items.borrow_mut().push(DialogKey {
+        id,
+        focus: focus.clone(),
+        scroll,
+    });
+    button
+        .track_focus(&focus)
+        .border_1()
+        .border_color(rgba(0x00000000))
+        .focus_visible(|style| {
+            style
+                .border_color(rgb(mix_color(palette().outline, palette().text, 0.45)))
+                .bg(rgb(palette().hover))
+        })
 }
 
 fn dialog_anchor(dialog: &Dialog) -> Option<gpui::Point<Pixels>> {
@@ -210,6 +300,59 @@ fn context_menu_surface() -> Div {
         })
 }
 
+fn notification_card() -> Div {
+    div()
+        .h(px(NOTIFICATION_ROW_HEIGHT))
+        .rounded(px(9.))
+        .border_1()
+        .border_color(rgb(palette().border))
+        .bg(rgb(mix_color(palette().elevated, palette().modal, 0.30)))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .pr(px(6.))
+}
+
+fn notification_icon(icon: Icon, size: f32, accent: bool) -> Div {
+    let color = if accent {
+        palette().accent
+    } else {
+        palette().muted
+    };
+    div()
+        .size(px(size))
+        .flex_shrink_0()
+        .rounded(px(10.))
+        .bg(if accent {
+            rgba(accent_rgba(0x24))
+        } else {
+            rgb(palette().pill)
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(draw_icon(icon, size * 0.48, rgb(color).into()))
+}
+
+fn notification_time(at: u64) -> Div {
+    let label = i64::try_from(at)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|date| {
+            let local = date.with_timezone(&chrono::Local);
+            if local.date_naive() == chrono::Local::now().date_naive() {
+                local.format("%H:%M").to_string()
+            } else {
+                local.format("%b %-d").to_string()
+            }
+        });
+    div()
+        .flex_shrink_0()
+        .text_size(text_px(11.))
+        .text_color(rgb(palette().muted))
+        .children(label)
+}
+
 fn context_menu_header() -> Div {
     div()
         .flex()
@@ -224,7 +367,10 @@ fn context_menu_header() -> Div {
         .border_color(rgb(palette().border))
         .bg(linear_gradient(
             132.,
-            linear_color_stop(rgb(mix_color(palette().card[0], palette().active, 0.28)), 0.),
+            linear_color_stop(
+                rgb(mix_color(palette().card[0], palette().active, 0.28)),
+                0.,
+            ),
             linear_color_stop(rgb(palette().card[0]), 1.),
         ))
 }
@@ -1060,7 +1206,8 @@ fn visible_track_rows(
 
 impl Desk {
     fn finish_drag(&mut self, position: Point<Pixels>, window: &Window) -> bool {
-        if self.finish_suggestion_drag(position, window)
+        if self.update_highlight_drag(position.x, true)
+            || self.finish_suggestion_drag(position, window)
             || self.finish_queue_drag(position)
             || self.finish_reorder_drag(position, window)
         {
@@ -1344,6 +1491,7 @@ impl Desk {
             Page::Lyrics => "Lyrics".into(),
             Page::Mixes => "Your Mixes".into(),
             Page::Mix(index) => format!("Daily Mix {}", index + 1),
+            Page::TransitionMix => "Shuffle Transitions".into(),
             Page::Station(index) => home::STATION_NAMES[index].into(),
             Page::Playlist(id) => self
                 .library
@@ -1747,6 +1895,11 @@ impl Desk {
                 .then_some(motion.amount)
                 .flatten()
         });
+        if notifications_amount.is_none() {
+            self.notification_motion = Default::default();
+        }
+        let unread = self.notifications_unread
+            || self.library.data.social.shares.inbox.iter().any(|share| share.unread);
         let notifications_button = keyboard_control(div().id("notifications"))
             .relative()
             .size(px(34.))
@@ -1756,26 +1909,28 @@ impl Desk {
             .justify_center()
             .cursor_pointer()
             .occlude()
-            .when(notifications_open, |el| el.bg(rgb(palette().active)))
+            .when(notifications_open, |el| el.bg(rgba(accent_rgba(0x20))))
             .hover(|s| s.bg(rgb(palette().hover)))
             .tooltip(control_tooltip("Notifications"))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(draw_icon(
                 Icon::Bell,
                 18.,
-                rgb(if notifications_open { palette().text } else { palette().muted }).into(),
+                rgb(if notifications_open || unread { palette().accent } else { palette().muted }).into(),
             ))
             .child(motion::animate_value(
                 "unread-notifications",
-                f32::from(self.notifications_unread),
-                false,
+                f32::from(unread),
+                self.library.data.lyrics.reduce_motion,
                 |amount| {
                     div()
                         .absolute()
-                        .top(px(7.))
-                        .right(px(7.))
-                        .size(px(6.))
+                        .top(px(5.))
+                        .right(px(5.))
+                        .size(px(7. + amount))
                         .rounded_full()
+                        .border_1()
+                        .border_color(rgb(palette().shell))
                         .bg(rgb(palette().accent))
                         .opacity(amount)
                         .into_any_element()
@@ -1787,6 +1942,7 @@ impl Desk {
                 } else {
                     s.close_search();
                     s.notifications_unread = false;
+                    s.read_song_notifications();
                     s.dialog = Some(Dialog::Notifications);
                 }
                 cx.notify();
@@ -1803,7 +1959,7 @@ impl Desk {
                 })
                 .child(deferred(motion::pointer_events(
                     motion::panel_fade(
-                        self.render_notifications_dropdown(window, cx)
+                        self.render_notifications_dropdown(notifications_open, amount, window, cx)
                         .on_mouse_down_out(cx.listener(
                             move |s, e: &gpui::MouseDownEvent, _, cx| {
                                 if matches!(s.dialog, Some(Dialog::Notifications))
@@ -2020,6 +2176,15 @@ impl Desk {
                 format!("{} · {}", self.mix_description(index), song_count(count)),
                 self.mix_cover(index, art_sz, 10., window, cx)
                     .into_any_element(),
+                false,
+                false,
+                None,
+            ),
+            Page::TransitionMix => (
+                "MADE FOR YOU",
+                self.page_title(self.page),
+                format!("Familiar songs you rarely hear together · {}", song_count(count)),
+                self.transition_cover(art_sz, 10., window, cx).into_any_element(),
                 false,
                 false,
                 None,
@@ -4005,6 +4170,7 @@ impl Desk {
                         Page::Recent => {
                             "Your listening history will appear here after you play a song."
                         }
+                        Page::TransitionMix => "Like or play at least two different songs to build this mix.",
                         Page::Downloads => {
                             "Open the ⋯ menu beside a song and choose Download to listen offline."
                         }
@@ -5193,104 +5359,230 @@ impl Desk {
 
     fn render_notifications_dropdown(
         &mut self,
-        window: &Window,
+        interactive: bool,
+        amount: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let reduced = self.library.data.lyrics.reduce_motion;
-        let count = self.notifications.len();
-        let mut empty_opacity = f32::from(count == 0);
-        let rows: Vec<_> = self
+        let mut rows: Vec<_> = self
             .notifications
-            .iter_mut()
-            .enumerate()
-            .map(|(index, notice)| {
-                let row = div()
-                    .flex_shrink_0()
-                    .when(index + 1 < count, |el| el.pb_2())
+            .iter()
+            .cloned()
+            .map(NotificationRow::Activity)
+            .chain(
+                self.library
+                    .data
+                    .social
+                    .shares
+                    .inbox
+                    .iter()
+                    .filter(|share| share.song.track.playable().is_some())
+                    .cloned()
+                    .map(NotificationRow::Song),
+            )
+            .collect();
+        rows.sort_by_key(|row| std::cmp::Reverse(row.time()));
+        if rows.is_empty() {
+            rows.push(NotificationRow::Empty);
+        }
+        let active: HashSet<_> = rows.iter().map(NotificationRow::key).collect();
+        let geometry = motion::RowGeometry {
+            height: px(NOTIFICATION_ROW_HEIGHT),
+            gap: px(NOTIFICATION_ROW_GAP),
+            duration: motion::REORDER_DURATION,
+        };
+        let reflow = self.notification_motion.rows.update(
+            rows.into_iter().map(|row| (row.key(), row)),
+            &geometry,
+            None,
+            reduced,
+            window,
+        );
+
+        let items = RefCell::new(Vec::new());
+        let previous = if interactive {
+            std::mem::take(&mut self.dialog_keys.items)
+                .into_iter()
+                .map(|item| (item.id, item.focus))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let scroll = self.dialog_keys.scroll.clone();
+        let close = icon_btn(
+            "close-notifications",
+            Icon::Close,
+            16.,
+            palette().muted,
+            cx.listener(|s, _, _, cx| {
+                s.dialog = None;
+                cx.notify();
+            }),
+        )
+        .rounded(px(7.))
+        .tooltip(control_tooltip("Close notifications"));
+        let close = if interactive {
+            register_dialog_key(
+                &items,
+                &previous,
+                "close-notifications".into(),
+                close,
+                None,
+                cx,
+            )
+        } else {
+            close
+        };
+        let list = reflow.render(|key, index, row| {
+            let register = |id, button, cx: &Context<Self>| {
+                if interactive && active.contains(&key) {
+                    let top = (geometry.height + geometry.gap) * index;
+                    register_dialog_key(
+                        &items,
+                        &previous,
+                        id,
+                        button,
+                        Some(DialogScroll::Row(scroll.clone(), top, geometry.height)),
+                        cx,
+                    )
+                } else {
+                    button
+                }
+            };
+            match row {
+                NotificationRow::Empty => div()
+                    .h(geometry.height)
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .px(px(10.))
+                    .child(notification_icon(Icon::Check, 36., true))
                     .child(
                         div()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgb(palette().elevated))
                             .text_sm()
-                            .child(notice.message.clone()),
-                    );
-                if let Some(reveal) = notice.reveal.as_mut() {
-                    let amount = reveal.update(true, reduced, window).unwrap_or(1.);
-                    if amount < 1. {
-                        if count == 1 {
-                            empty_opacity = 1. - amount;
-                        }
-                        return reveal.render(("notification", notice.id), row, amount, false, reduced);
-                    }
-                    notice.reveal = None;
+                            .text_color(rgb(palette().muted))
+                            .child("You’re all caught up"),
+                    )
+                    .into_any_element(),
+                NotificationRow::Activity(notice) => {
+                    let (label, icon) = match notice.kind {
+                        NotificationKind::Activity => ("Sona", Icon::Bell),
+                        NotificationKind::Download => ("Downloads", Icon::Download),
+                        NotificationKind::Playback => ("Playback", Icon::Note),
+                        NotificationKind::Friends => ("Friends", Icon::Person),
+                        NotificationKind::ListenTogether => ("Listen Together", Icon::Radio),
+                    };
+                    let dismiss_id = ElementId::from(("dismiss-notification", notice.id));
+                    let focus_id = dismiss_id.clone();
+                    let dismiss = icon_btn(
+                        dismiss_id.clone(),
+                        Icon::Close,
+                        13.,
+                        palette().muted,
+                        cx.listener(move |s, _, window, cx| {
+                            s.dialog_keys.focus_after_dismiss(&focus_id, window);
+                            s.notifications.retain(|entry| entry.id != notice.id);
+                            cx.notify();
+                        }),
+                    )
+                    .rounded(px(7.))
+                    .flex_shrink_0()
+                    .tooltip(control_tooltip("Dismiss notification"));
+                    let message = notice.message;
+                    let tooltip_text = message.clone();
+                    notification_card()
+                        .pl(px(10.))
+                        .child(notification_icon(icon, 36., false))
+                        .child(
+                            div()
+                                .id(("notification-body", notice.id))
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .tooltip(move |_, cx| {
+                                    cx.new(|_| settings::SidebarTooltip(tooltip_text.clone()))
+                                        .into()
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .text_size(text_px(11.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(palette().muted))
+                                                .truncate()
+                                                .child(label),
+                                        )
+                                        .child(notification_time(notice.at)),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .line_height(px(17.))
+                                        .line_clamp(2)
+                                        .text_color(rgb(palette().text))
+                                        .child(message),
+                                ),
+                        )
+                        .child(register(dismiss_id, dismiss, cx))
+                        .into_any_element()
                 }
-                row.into_any_element()
-            })
-            .collect();
+                NotificationRow::Song(share) => {
+                    self.song_notification_row(share, window, cx, &register)
+                }
+            }
+        });
+        if interactive {
+            self.dialog_keys.items = items.into_inner();
+        }
 
-        div()
+        context_menu_surface()
             .id("notifications-dropdown")
             .absolute()
-            .top(px(42.))
+            .top(px(42.) - px(5.) * (1. - amount))
             .right_0()
-            .w(px(355.))
-            .p_4()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(rgb(palette().border))
-            .bg(rgb(palette().modal))
-            .shadow_2xl()
+            .w(px(380.))
+            .p(px(12.))
             .flex()
             .flex_col()
-            .gap_3()
+            .gap(px(10.))
             .occlude()
+            .when(interactive, |el| el.track_focus(&self.dialog_keys.scope))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap(px(10.))
+                    .child(notification_icon(Icon::Bell, 32., true))
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .flex_1()
+                            .text_size(text_px(17.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette().heading))
                             .child("Notifications"),
                     )
-                    .child(icon_btn(
-                        "close-notifications",
-                        Icon::Close,
-                        17.,
-                        palette().text,
-                        cx.listener(|s, _, _, cx| {
-                            s.dialog = None;
-                            cx.notify();
-                        }),
-                    )),
+                    .child(close),
             )
             .child(
                 div()
                     .id("notification-list")
-                    .relative()
-                    .min_h(px(32.))
-                    .max_h(px(300.).min(window.viewport_size().height - px(138.)).max(px(32.)))
+                    .track_scroll(&scroll)
+                    .max_h(
+                        px(325.)
+                            .min(window.viewport_size().height - px(136.))
+                            .max(geometry.height),
+                    )
                     .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .children(rows)
-                    .when(empty_opacity > 0., |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .opacity(empty_opacity)
-                                .text_sm()
-                                .text_color(rgb(palette().muted))
-                                .child("No new notifications"),
-                        )
-                    }),
+                    .child(list),
             )
     }
 
@@ -5687,7 +5979,7 @@ impl Desk {
     fn sync_dialog_focus(&mut self, window: &mut Window, cx: &App) {
         let keys = &mut self.dialog_keys;
         if self.dialog.as_ref().is_some_and(|dialog| {
-            !matches!(dialog, Dialog::Notifications | Dialog::ProfileBannerCrop(_))
+            !matches!(dialog, Dialog::ProfileBannerCrop(_))
         }) {
             if keys.origin.is_none() {
                 keys.origin = Some((self.page, window.focused(cx)));
@@ -5767,10 +6059,17 @@ impl Desk {
         let presentation = self.dialog_motion.as_ref()?;
         let amount = presentation.amount?;
         let dialog = presentation.dialog.clone();
+        if matches!(dialog, Dialog::Notifications) {
+            return None;
+        }
         let interactive = self.dialog.is_some();
-        let dialog_cover = match &dialog {
-            Dialog::Track(t, _, _) => self.covers.get(t, window, cx),
+        let received_track = match &dialog {
+            Dialog::ReceivedSong(share) => share.song.track.playable(),
             _ => None,
+        };
+        let dialog_cover = match &dialog {
+            Dialog::Track(t, _, _) | Dialog::SendSong(t, _) => self.covers.get(t, window, cx),
+            _ => received_track.as_ref().and_then(|track| self.covers.get(track, window, cx)),
         };
         let session_dialog = matches!(dialog, Dialog::ListeningSession);
         let listening_room = session_dialog
@@ -5801,28 +6100,18 @@ impl Desk {
                 .h(px(1.))
                 .bg(rgb(palette().border))
         };
-        let register_control = |id: ElementId, button: Stateful<Div>, scroll| {
+        let register_control = |id: ElementId, button: Stateful<Div>, scroll: Option<(ScrollHandle, usize)>| {
             if !interactive {
                 return button;
             }
-            let focus = previous_focus
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| cx.focus_handle());
-            items.borrow_mut().push(DialogKey {
+            register_dialog_key(
+                &items,
+                &previous_focus,
                 id,
-                focus: focus.clone(),
-                scroll,
-            });
-            button
-                .track_focus(&focus)
-                .border_1()
-                .border_color(rgba(0x00000000))
-                .focus_visible(|style| {
-                    style
-                        .border_color(rgb(mix_color(palette().outline, palette().text, 0.45)))
-                        .bg(rgb(palette().hover))
-                })
+                button,
+                scroll.map(|(handle, index)| DialogScroll::Item(handle, index)),
+                cx,
+            )
         };
         let register = |id, button, index: Option<usize>| {
             register_control(id, button, index.map(|index| (scroll.clone(), index)))
@@ -6193,6 +6482,16 @@ impl Desk {
                     .into_any_element()
             }
             Dialog::ProfileBannerCrop(crop) => self.render_banner_crop(crop, window, cx),
+            Dialog::SendSong(track, draft) => {
+                self.render_song_composer(
+                    &track, dialog_cover, &draft.borrow(),
+                    |id| previous_focus.get(&ElementId::from(id)).is_some_and(|focus| focus.is_focused(window)),
+                    window, cx, &register_control,
+                ).into_any_element()
+            }
+            Dialog::ReceivedSong(share) => {
+                self.render_received_song(&share, received_track?, dialog_cover, window, cx, &register).into_any_element()
+            }
             Dialog::Track(t, source, position) => {
                 let cover = dialog_cover;
                 let liked = self.is_liked(&t.id);
@@ -6209,6 +6508,7 @@ impl Desk {
                 let downloaded = self.downloads.path(&t.id).is_some();
                 let downloading = self.pending_downloads.iter().any(|track| track.id == t.id);
                 let suggestion = crate::social::SharedTrack::new(&t);
+                let share_track = t.clone();
                 let download_track = t.clone();
                 let header_artists =
                     Self::artist_links("track-menu-artists", &t.credits_cow(), cx);
@@ -6357,6 +6657,15 @@ impl Desk {
                         ))
                     })
                     .child(menu_divider())
+                    .child(menu_item(
+                        "dlg-send-song",
+                        "Send to a friend…".into(),
+                        Icon::Person,
+                        palette().accent,
+                        Box::new(move |s, _| {
+                            s.dialog = Some(Dialog::SendSong(share_track.clone(), Rc::default()));
+                        }),
+                    ))
                     .child(menu_item(
                         "dlg-copy-link",
                         "Copy song link".into(),
@@ -6892,6 +7201,7 @@ impl Render for Desk {
         }
         self.sync_dialog_focus(window, cx);
         self.update_dialog_motion(window);
+        self.sync_share_media(window, cx);
         let show_lyrics = self.page == Page::Lyrics || self.library.data.lyrics.mini;
         if show_lyrics {
             self.ensure_lyrics(false);
@@ -6955,27 +7265,48 @@ impl Render for Desk {
             window,
             cx,
         );
-        let action_notice = self.action_notice.as_ref().map(|(message, _)| {
+        let action_notice = self.action_notice.as_mut().and_then(|notice| {
+            let reduced = self.library.data.lyrics.reduce_motion;
+            let amount = notice
+                .reveal
+                .update(notice.expiry.is_some(), reduced, window)?;
+            let changed =
+                motion::active_reveal(&mut notice.changed_at, motion::SECTION_DURATION, reduced);
             let inset = px(86.) + (px(54.) + gpui::px(1.)) * mini_amount.unwrap_or(0.);
-            div()
-                .absolute()
-                .left(px(20.))
-                .bottom(inset)
-                .child(motion::reveal(
-                    ("action-notice", crate::key_hash(message)),
+            let message = div()
+                .min_w_0()
+                .text_size(text_px(14.))
+                .line_height(px(19.))
+                .text_color(rgb(palette().heading))
+                .child(notice.message.clone());
+            let card = context_menu_surface()
+                .rounded(px(10.))
+                .max_w(px(460.).min(window.viewport_size().width - px(40.)))
+                .px(px(12.))
+                .py(px(9.))
+                .flex()
+                .items_center()
+                .gap(px(9.))
+                .child(
                     div()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(rgb(palette().outline))
-                        .bg(rgb(palette().modal))
-                        .shadow_md()
-                        .text_sm()
-                        .child(message.clone()),
-                    self.library.data.lyrics.reduce_motion,
-                ))
+                        .w(px(2.))
+                        .h(px(15.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(rgb(palette().accent)),
+                )
+                .child(motion::reveal_at(changed, message));
+            Some(
+                div()
+                    .absolute()
+                    .left(px(20.))
+                    .bottom(inset - px(6.) * (1. - amount))
+                    .child(motion::panel_fade(card, amount)),
+            )
         });
+        if action_notice.is_none() {
+            self.action_notice = None;
+        }
 
         if show_lyrics && self.state.playing && !window.is_minimized()
             && let Some(delay) = self.next_lyric_delay()
@@ -7006,6 +7337,10 @@ impl Render for Desk {
             .on_key_down(cx.listener(Self::key))
             .on_mouse_move(
                 cx.listener(|s, e: &gpui::MouseMoveEvent, window, cx| {
+                    if s.update_highlight_drag(e.position.x, !e.dragging()) {
+                        cx.notify();
+                        return;
+                    }
                     if let Some(drag) = s.queue_motion.drag.as_mut() {
                         if !e.dragging() {
                             s.cancel_queue_drag();
