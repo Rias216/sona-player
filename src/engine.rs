@@ -1299,13 +1299,16 @@ impl Waveform {
     };
 
     pub(crate) fn decode(mut decoder: TrackDecoder, aborted: &AtomicBool) -> Result<Self> {
-        // Keep mean-square energy per 20 ms of PCM. Use decoded frame counts so the
-        // waveform stays aligned even when a decoder returns uneven batches.
+        // Measure 20 ms windows of centered, vocal-band energy with a little
+        // full-band stereo energy to keep instrumental passages visible.
         let rate = Self::MIX.sample_rate as usize;
         let channels = Self::MIX.channels as usize;
-        let bucket_samples = rate * channels / 50;
-        let mut samples = 0_usize;
-        let mut energy = 0_f32;
+        let bucket_frames = rate / 50;
+        let pole = |hz: f32| 1. - (-std::f32::consts::TAU * hz / rate as f32).exp();
+        let bass_pole = pole(240.);
+        let vocal_pole = pole(2_800.);
+        let (mut bass, mut vocal, mut energy) = (0_f32, 0_f32, 0_f32);
+        let (mut frames, mut buffered) = (0_usize, 0_usize);
         let mut buckets = Vec::new();
         let mut pcm = Vec::new();
         loop {
@@ -1314,35 +1317,76 @@ impl Waveform {
             if !decoder.decode_next(&mut pcm)? {
                 break;
             }
-            for value in &pcm {
-                energy += value * value;
-                samples += 1;
-                if samples.is_multiple_of(bucket_samples) {
-                    buckets.push(energy / bucket_samples as f32);
+            let mut remaining = pcm.as_slice();
+            while remaining.len() >= channels {
+                let count = (remaining.len() / channels).min(bucket_frames - buffered);
+                let (window, rest) = remaining.split_at(count * channels);
+                for frame in window.chunks_exact(channels) {
+                    let (left, right) = (frame[0], frame[1]);
+                    let mid = (left + right) * 0.5;
+                    bass += bass_pole * (mid - bass);
+                    vocal += vocal_pole * (mid - bass - vocal);
+                    energy += vocal * vocal + 0.04 * (left * left + right * right);
+                }
+                remaining = rest;
+                frames += count;
+                buffered += count;
+                if buffered == bucket_frames {
+                    buckets.push(energy / bucket_frames as f32);
                     energy = 0.;
+                    buffered = 0;
                 }
             }
         }
-        ensure!(samples >= channels, "The song contained no decoded audio");
-        if !samples.is_multiple_of(bucket_samples) {
-            buckets.push(energy / (samples % bucket_samples) as f32);
+        ensure!(frames > 0, "The song contained no decoded audio");
+        if buffered > 0 {
+            buckets.push(energy / buffered as f32);
         }
-        let duration_ms = ((samples / channels) as u64 * 1_000 / rate as u64).max(1);
+        let duration_ms = (frames as u64 * 1_000 / rate as u64).max(1);
         ensure!(
             duration_ms <= crate::social::MAX_DURATION_MS,
             "Audio is too long"
         );
-        // A single transient can reach full scale in nearly every interval of
-        // a mastered song. RMS keeps quieter verses and fades legible.
         let levels: Vec<_> = (0..WAVEFORM_BARS)
             .map(|index| {
                 let first = index * buckets.len() / WAVEFORM_BARS;
                 let last = ((index + 1) * buckets.len() / WAVEFORM_BARS).max(first + 1);
-                (buckets[first..last].iter().sum::<f32>() / (last - first) as f32).sqrt()
+                let windows = &buckets[first..last];
+                let (sum, strongest) = windows
+                    .iter()
+                    .fold((0., 0_f32), |(sum, strongest), &energy| {
+                        (sum + energy, strongest.max(energy))
+                    });
+                (0.82 * sum / windows.len() as f32 + 0.18 * strongest).sqrt()
             })
             .collect();
-        let loudest = levels.iter().copied().fold(0.08_f32, f32::max);
-        let peaks = levels.into_iter().map(|level| (level / loudest * 255.).round() as u8).collect();
+        // Use the song's typical quiet and loud passages as references so
+        // heavily mastered tracks still show changes in the arrangement.
+        let mut active: Vec<_> = levels
+            .iter()
+            .copied()
+            .filter(|&level| level > 0.004)
+            .collect();
+        active.sort_unstable_by(f32::total_cmp);
+        let loud = active
+            .get(active.len() * 94 / 100)
+            .copied()
+            .unwrap_or(0.)
+            .max(0.08);
+        let soft = active.get(active.len() / 5).copied().unwrap_or(0.);
+        let contrast = ((loud - soft) / (loud * 0.20)).clamp(0., 1.);
+        let floor = (0.78 * soft * contrast).min(0.74 * loud);
+        let headroom = active.last().copied().unwrap_or(loud) - loud;
+        let reserve = (headroom / loud).clamp(0., 0.05);
+        let peaks = levels
+            .into_iter()
+            .map(|level| {
+                let quiet = 0.10 * (level / floor.max(0.004)).min(1.);
+                let body = ((level - floor) / (loud - floor)).clamp(0., 1.).powf(0.88);
+                let peak = ((level - loud) / headroom.max(0.01)).clamp(0., 1.);
+                ((quiet + (1. - reserve - quiet) * body + reserve * peak) * 255.).round() as u8
+            })
+            .collect();
         Ok(Self {
             duration_ms: duration_ms as u32,
             peaks,

@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     engine::Waveform,
     library::ProfileImageBytes,
+    lyrics::{SectionKind, Version},
     social::{
         NOTE_LIMIT, ReceivedShare, SharedTrack, SongHighlight, SongNote, read_share_attachment,
     },
@@ -18,10 +19,94 @@ pub(crate) struct ShareDraft {
     highlight: Option<[Input; 2]>,
     waveform: WaveformState,
     highlight_axis: Rc<Cell<Option<Bounds<Pixels>>>>,
-    highlight_drag: Option<usize>,
+    highlight_motion: Rc<RefCell<HighlightMotion>>,
+    highlight_drag: Option<HighlightDrag>,
+    highlight_preview: Option<SongHighlight>,
     media: ProfileImageBytes,
     picking: bool,
     error: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum HighlightDrag {
+    Create { anchor: Pixels },
+    Edge { index: usize, offset_ms: i64 },
+}
+
+#[derive(Default)]
+struct HighlightMotion {
+    waveform: motion::Tween,
+    handles: motion::Tween,
+    bars: Vec<BarMotion>,
+    bar_frame: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct BarMotion {
+    lift: f32,
+    velocity: f32,
+}
+
+impl HighlightMotion {
+    fn advance_bars(
+        &mut self,
+        count: usize,
+        pitch: Pixels,
+        left: Pixels,
+        pointer: Option<Pixels>,
+        reduced: bool,
+        window: &Window,
+    ) -> &[BarMotion] {
+        if reduced || count == 0 || (pointer.is_none() && self.bars.is_empty()) {
+            self.bars.clear();
+            self.bar_frame = None;
+            return &self.bars;
+        }
+        if self.bars.len() != count {
+            self.bars.clear();
+            self.bars.resize(count, BarMotion::default());
+        }
+        let now = Instant::now();
+        let dt = self
+            .bar_frame
+            .replace(now)
+            .map_or(1. / 60., |last| (now - last).as_secs_f32().min(0.034));
+        let damping = 14.;
+        let frequency = std::f32::consts::TAU / motion::REORDER_DURATION;
+        let (sin, cos) = (frequency * dt).sin_cos();
+        let fade = (-damping * dt).exp();
+        let wave = sin / frequency;
+        let stiffness = frequency * frequency + damping * damping;
+        // Keep each bar's velocity when the pointer moves on or reverses.
+        let mut moving = false;
+        for (index, bar) in self.bars.iter_mut().enumerate() {
+            let center = left + pitch * (index as f32 + 0.5);
+            let target = pointer.map_or(0., |pointer| {
+                let distance = (center - pointer).abs() / (pitch * 3.2);
+                9. * (1. - distance).max(0.).powi(2)
+            });
+            let displacement = bar.lift - target;
+            bar.lift =
+                target + fade * (displacement * (cos + damping * wave) + bar.velocity * wave);
+            bar.velocity =
+                fade * (bar.velocity * (cos - damping * wave) - displacement * stiffness * wave);
+            if (bar.lift - target).abs() > 0.04 || bar.velocity.abs() > 0.4 {
+                moving = true;
+            } else {
+                bar.lift = target;
+                bar.velocity = 0.;
+            }
+        }
+        if moving {
+            window.request_animation_frame();
+        } else {
+            self.bar_frame = None;
+            if pointer.is_none() {
+                self.bars.clear();
+            }
+        }
+        &self.bars
+    }
 }
 
 #[derive(Default)]
@@ -51,6 +136,7 @@ impl Drop for WaveformLoad {
 }
 
 const HIGHLIGHT_FIELDS: [&str; 2] = ["share-highlight-start", "share-highlight-end"];
+const HIGHLIGHT_EDGE_RADIUS: f32 = 6.;
 
 fn highlight_time(value: &str) -> Option<u32> {
     let value = value.trim();
@@ -109,171 +195,371 @@ fn selected_highlight(
     Ok(range)
 }
 
-fn timeline_selection(fields: &[Input; 2], duration: u32) -> SongHighlight {
-    let start_ms = highlight_time(&fields[0].value)
-        .unwrap_or(0)
-        .min(duration - 1);
-    let end_ms = highlight_time(&fields[1].value)
-        .unwrap_or(duration)
-        .clamp(start_ms + 1, duration);
-    SongHighlight { start_ms, end_ms }
+fn highlight_edge(
+    axis: Bounds<Pixels>,
+    edges: [Pixels; 2],
+    pointer: Point<Pixels>,
+) -> Option<usize> {
+    let distances = edges.map(|edge| (edge - pointer.x).abs());
+    let hit = distances.map(|distance| distance <= px(HIGHLIGHT_EDGE_RADIUS));
+    if hit[0] && hit[1] {
+        return Some(usize::from(pointer.y > axis.center().y));
+    }
+    hit.into_iter().position(|hit| hit)
+}
+
+fn paint_lyric_markers(
+    marks: &[([f32; 2], SectionKind)],
+    bounds: Bounds<Pixels>,
+    baseline: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let muted = palette().muted;
+    let gray = (((muted >> 16) & 0xff) * 3 + ((muted >> 8) & 0xff) * 6 + (muted & 0xff)) / 10;
+    let gray = gray * 0x010101;
+    let guide_color = mix_color(gray, palette().accent, 0.32);
+    let style = gpui::TextStyle {
+        color: rgba((gray << 8) | 0xac).into(),
+        font_weight: FontWeight::MEDIUM,
+        ..window.text_style()
+    };
+    let shape = |label: &'static str| {
+        window.text_system().shape_line(
+            label.into(),
+            text_px(10.5),
+            &[style.to_run(label.len())],
+            None,
+        )
+    };
+    let verse = shape("Verse");
+    let chorus = shape("Chorus");
+    let x = |ratio| bounds.left() + bounds.size.width * ratio;
+    let scale = window.scale_factor();
+    let snap = |value: Pixels| gpui::px((f32::from(value) * scale).floor() / scale);
+    let dot_size = gpui::px(1. / scale);
+    let rail_y = snap(baseline + px(11.));
+    let mut last_guide: Option<Pixels> = None;
+    for &(times, kind) in marks {
+        let [left, right] = times.map(x);
+        for guide in [left, right] {
+            if last_guide.is_some_and(|last| (guide - last).abs() < px(1.5)) {
+                continue;
+            }
+            last_guide = Some(guide);
+            for (step, alpha) in [0x82, 0x68, 0x50, 0x38, 0x20].into_iter().enumerate() {
+                let y = snap(rail_y - px(step as f32 * 3.5));
+                let dot = Bounds::new(point(snap(guide), y), Size::new(dot_size, dot_size));
+                window.paint_quad(gpui::fill(dot, rgba((guide_color << 8) | alpha)));
+            }
+        }
+        let label = match kind {
+            SectionKind::Verse => &verse,
+            SectionKind::Chorus => &chorus,
+        };
+        let label_x = snap(left + (right - left - label.width) * 0.5);
+        let fits = right - left >= label.width + px(8.);
+        let gap = px(4.);
+        let rails = if fits {
+            [(left, label_x - gap), (label_x + label.width + gap, right)]
+        } else {
+            [(left, right), (right, right)]
+        };
+        for (start, end) in rails {
+            let width = snap(end) - snap(start);
+            if width > dot_size {
+                let rail = Bounds::new(point(snap(start), rail_y), Size::new(width, dot_size));
+                window.paint_quad(gpui::fill(rail, rgba((guide_color << 8) | 0x34)));
+            }
+        }
+        if fits {
+            let _ = label.paint(point(label_x, rail_y - px(5.5)), px(11.), window, cx);
+        }
+    }
 }
 
 fn highlight_timeline(
     range: Option<SongHighlight>,
     duration_ms: u32,
     waveform: Option<Arc<Waveform>>,
-    axis: Option<Rc<Cell<Option<Bounds<Pixels>>>>>,
+    editor: Option<(&ShareDraft, WeakEntity<Desk>)>,
+    lyrics: Option<(Arc<Version>, i32)>,
+    reduce_motion: bool,
 ) -> Stateful<Div> {
-    let editable = axis.is_some();
+    let dragging = editor
+        .as_ref()
+        .is_some_and(|(draft, _)| draft.highlight_drag.is_some());
+    let show_handles = editor
+        .as_ref()
+        .is_some_and(|(draft, _)| draft.highlight_preview.is_none());
+    let (axis, animation, desk) = match editor {
+        Some((draft, desk)) => (
+            Some(draft.highlight_axis.clone()),
+            Some(draft.highlight_motion.clone()),
+            Some(desk),
+        ),
+        None => (None, None, None),
+    };
+    let editable = desk.is_some();
     let scale = duration_ms.max(1) as f32;
-    let selected = range.map(|range| range.start_ms as f32 / scale..range.end_ms as f32 / scale);
+    let selected =
+        range.map(|range| [range.start_ms, range.end_ms].map(|time| (time as f32 / scale).min(1.)));
+    let marks = lyrics.map_or_else(Vec::new, |(version, offset)| {
+        version
+            .sections()
+            .iter()
+            .filter_map(|section| {
+                let ratio = |seconds: f64| {
+                    (((seconds * 1_000. + f64::from(offset)) as f32) / scale).clamp(0., 1.)
+                };
+                let start = ratio(section.start);
+                let end = section.end.map_or(1., ratio);
+                (start < end).then_some(([start, end], section.kind))
+            })
+            .collect()
+    });
+    let theme = palette();
+    let surface = mix_color(theme.card[1], theme.shell, 0.35);
+    let base_tint = mix_color(surface, theme.muted, 0.035);
+    let marker_space = if marks.is_empty() { 0. } else { 9. };
     div()
         .id("share-highlight-timeline")
-        .h(px(if editable { 72. } else { 42. }))
+        .h(px(if editable { 86. } else { 48. }) + px(marker_space))
+        .rounded(px(10.))
+        .bg(linear_gradient(
+            180.,
+            linear_color_stop(rgb(surface), 0.),
+            linear_color_stop(rgb(base_tint), 1.),
+        ))
         .flex_shrink_0()
+        .when(editable, |timeline| timeline.cursor(gpui::CursorStyle::Crosshair))
         .child(
             canvas(
-                move |bounds, _, _| {
+                move |bounds, window, _| {
                     let inset = px(9.);
                     let inner = Bounds::new(
                         bounds.origin + point(inset, px(0.)),
-                        Size::new(
-                            (bounds.size.width - inset * 2.).max(px(0.)),
-                            bounds.size.height,
-                        ),
+                        Size::new((bounds.size.width - inset * 2.).max(px(0.)), bounds.size.height),
                     );
                     if let Some(axis) = &axis {
                         axis.set(Some(inner));
                     }
-                    inner
+                    let hitbox =
+                        editable.then(|| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal));
+                    let grips = selected.filter(|_| show_handles).map(|edges| {
+                        edges.map(|edge| {
+                            let left =
+                                inner.left() + inner.size.width * edge - px(HIGHLIGHT_EDGE_RADIUS);
+                            window.insert_hitbox(
+                                Bounds::new(
+                                    point(left, inner.top()),
+                                    Size::new(px(2. * HIGHLIGHT_EDGE_RADIUS), inner.size.height),
+                                ),
+                                gpui::HitboxBehavior::Normal,
+                            )
+                        })
+                    });
+                    (inner, hitbox, grips)
                 },
-                move |_, bounds, window, _| {
-                    let paint = |window: &mut Window, x, y, width, height, radius, color| {
-                        window.paint_quad(
-                            gpui::fill(Bounds::new(point(x, y), Size::new(width, height)), color)
-                                .corner_radii(radius),
+                move |_, (bounds, hitbox, grips), window, cx| {
+                    if let (Some(desk), Some(hitbox)) = (&desk, &hitbox) {
+                        let desk = desk.clone();
+                        let on_press = desk.clone();
+                        let press_hitbox = hitbox.clone();
+                        let on_move = desk.clone();
+                        window.on_mouse_event(
+                            move |event: &gpui::MouseDownEvent, phase, window, cx| {
+                                if phase == gpui::DispatchPhase::Capture
+                                    && event.button == MouseButton::Left
+                                    && press_hitbox.is_hovered(window)
+                                    && on_press
+                                        .update(cx, |s, cx| {
+                                            let handled = s.begin_highlight_drag(event.position);
+                                            if handled {
+                                                cx.notify();
+                                            }
+                                            handled
+                                        })
+                                        .unwrap_or(false)
+                                {
+                                    cx.stop_propagation();
+                                }
+                            },
                         );
-                    };
-                    let x = |ratio| bounds.origin.x + bounds.size.width * ratio;
-                    let height = bounds.size.height;
-                    let baseline = bounds.bottom() - px(if editable { 8. } else { 3. });
-                    let muted = palette().muted;
-                    let accent = palette().accent;
-                    let wash = |color: u32, top, bottom| {
-                        linear_gradient(
-                            180.,
-                            linear_color_stop(rgba((color << 8) | top), 0.),
-                            linear_color_stop(rgba((color << 8) | bottom), 1.),
-                        )
-                    };
-                    if let Some(range) = &selected {
-                        let selection = Bounds::new(
-                            point(x(range.start), bounds.top()),
-                            Size::new(x(range.end) - x(range.start), height),
-                        );
-                        window.paint_quad(gpui::fill(selection, wash(accent, 0x18, 0x03)));
+                        window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+                            if phase == gpui::DispatchPhase::Capture
+                                && on_move
+                                    .update(cx, |s, cx| {
+                                        let handled = if event.dragging() {
+                                            s.update_highlight_drag(event.position.x, false)
+                                        } else {
+                                            s.cancel_highlight_drag()
+                                        };
+                                        if handled {
+                                            cx.notify();
+                                        }
+                                        handled
+                                    })
+                                    .unwrap_or(false)
+                            {
+                                cx.stop_propagation();
+                            }
+                        });
+                        window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _, cx| {
+                            if phase == gpui::DispatchPhase::Capture
+                                && event.button == MouseButton::Left
+                                && desk
+                                    .update(cx, |s, cx| {
+                                        if s.update_highlight_drag(event.position.x, true) {
+                                            cx.notify();
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    })
+                                    .unwrap_or(false)
+                            {
+                                cx.stop_propagation();
+                            }
+                        });
                     }
-                    paint(
-                        window,
-                        x(0.),
-                        baseline,
-                        bounds.size.width,
-                        px(1.),
-                        px(0.),
-                        rgba((muted << 8) | 0x42),
-                    );
+
+                    let x = |ratio| bounds.left() + bounds.size.width * ratio;
+                    let edges = selected.map(|ratios| ratios.map(x));
+                    if let Some(grips) = grips {
+                        for grip in &grips {
+                            window.set_cursor_style(gpui::CursorStyle::ResizeLeftRight, grip);
+                        }
+                    }
+                    let mut reveal = 1.;
+                    let mut handles = 0.;
+                    let mut animation = animation.as_ref().map(|state| state.borrow_mut());
+                    let reduced = reduce_motion || !window.interactive_style_animations_enabled();
+                    if let Some(animation) = &mut animation {
+                        let waveform_target = f32::from(waveform.is_some());
+                        let handle_target = f32::from(show_handles && edges.is_some());
+                        reveal = animation.waveform.update(waveform_target, 0.22, reduced);
+                        handles = animation.handles.update(handle_target, 0.14, reduced);
+                        if [reveal, handles] != [waveform_target, handle_target] {
+                            window.request_animation_frame();
+                        }
+                    }
+
+                    let baseline = bounds.bottom() - px(if editable { 13. } else { 8. }) - px(marker_space);
+                    let top = bounds.top() + px(if editable { 9. } else { 5. });
+                    let headroom = baseline - top - px(5.);
+                    if let Some([left, right]) = edges {
+                        let band = Bounds::new(
+                            point(left, top),
+                            Size::new(right - left, baseline - top + px(5.)),
+                        );
+                        window.paint_quad(
+                            gpui::fill(
+                                band,
+                                linear_gradient(
+                                    180.,
+                                    linear_color_stop(rgba(accent_rgba(0x12)), 0.),
+                                    linear_color_stop(rgba(accent_rgba(0x08)), 1.),
+                                ),
+                            )
+                            .corner_radii(px(8.))
+                            .border_widths(px(0.75))
+                            .border_color(rgba(accent_rgba(0x42))),
+                        );
+                    }
+                    if !marks.is_empty() {
+                        paint_lyric_markers(&marks, bounds, baseline, window, cx);
+                    }
+
                     if let Some(waveform) = &waveform {
-                        let step = bounds.size.width / waveform.peaks.len().max(1) as f32;
-                        let width = step * 0.67;
-                        let headroom = baseline - bounds.top() - px(4.);
-                        let selected_x = selected.as_ref().map(|r| x(r.start)..x(r.end));
-                        for (i, &peak) in waveform.peaks.iter().enumerate() {
-                            if peak == 0 {
+                        let peaks = &waveform.peaks;
+                        let count = peaks
+                            .len()
+                            .min((f32::from(bounds.size.width) / 9.4).round() as usize);
+                        let pitch = bounds.size.width / count.max(1) as f32;
+                        let width = (pitch * 0.74).min(px(7.5));
+                        let samples_per_bar = peaks.len() as f32 / count.max(1) as f32;
+                        let pointer = dragging.then(|| {
+                            window
+                                .mouse_position()
+                                .x
+                                .clamp(bounds.left(), bounds.right())
+                        });
+                        let motion = animation.as_mut().map_or(&[][..], |animation| {
+                            animation.advance_bars(
+                                count,
+                                pitch,
+                                bounds.left(),
+                                pointer,
+                                reduced,
+                                window,
+                            )
+                        });
+                        let ink =
+                            |color: u32, alpha: f32| rgba((color << 8) | (alpha * reveal) as u32);
+                        let glaze = |color, top, bottom| {
+                            linear_gradient(
+                                180.,
+                                linear_color_stop(ink(color, top), 0.),
+                                linear_color_stop(ink(color, bottom), 1.),
+                            )
+                        };
+                        let quiet = (glaze(theme.muted, 25., 4.), ink(theme.muted, 90.));
+                        let accent = mix_color(theme.accent, theme.heading, 0.26);
+                        let vivid = (glaze(accent, 65., 9.), ink(accent, 182.));
+                        for i in 0..count {
+                            let start = i as f32 * samples_per_bar;
+                            let end = (i + 1) as f32 * samples_per_bar;
+                            let first = start as usize;
+                            let last = (end.ceil() as usize).min(peaks.len());
+                            let amplitude = peaks[first..last].iter().enumerate().fold(
+                                0.,
+                                |sum, (offset, &sample)| {
+                                    let sample_start = (first + offset) as f32;
+                                    let weight =
+                                        end.min(sample_start + 1.) - start.max(sample_start);
+                                    sum + f32::from(sample) * weight
+                                },
+                            );
+                            let level = (amplitude / (255. * samples_per_bar)).min(1.);
+                            if level < 1. / 255. {
                                 continue;
                             }
-                            let left = bounds.left() + step * (i as f32 + 0.165);
-                            let amplitude = headroom * (f32::from(peak) / 255.);
+                            let lift = motion.get(i).map_or(0., |bar| bar.lift);
+                            let height = (headroom * level + px(lift * (0.25 + 0.75 * level)))
+                                .clamp(px(3.), baseline - bounds.top() - px(3.));
+                            let width = width + px((lift * 0.09).clamp(-0.4, 0.9));
+                            let center = bounds.left() + pitch * (i as f32 + 0.5);
+                            let selected = edges
+                                .is_some_and(|[left, right]| left <= center && center <= right);
+                            let (fill, stroke) = if selected { vivid } else { quiet };
                             let bar = Bounds::new(
-                                point(left, baseline - amplitude),
-                                Size::new(width, amplitude),
+                                point(center - width * 0.5, baseline - height),
+                                Size::new(width, height),
                             );
-                            let radius = (width * 0.5).min(amplitude);
-                            let shape = |color| {
-                                gpui::fill(bar, color).corner_radii(gpui::Corners {
-                                    top_left: radius,
-                                    top_right: radius,
-                                    bottom_left: gpui::px(0.),
-                                    bottom_right: gpui::px(0.),
-                                })
-                            };
-                            window.paint_quad(shape(wash(muted, 0xbc, 0x68)));
-                            if let Some(range) = &selected_x {
-                                let left = bar.left().max(range.start);
-                                let right = bar.right().min(range.end);
-                                if right > left {
-                                    let mask = Bounds::new(
-                                        point(left, bounds.top()),
-                                        Size::new(right - left, height),
-                                    );
-                                    window.with_content_mask(
-                                        Some(gpui::ContentMask { bounds: mask }),
-                                        |window| {
-                                            window.paint_quad(shape(wash(accent, 0xff, 0xc8)));
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    if editable {
-                        for i in 0..=8 {
-                            let tick = px(if i % 4 == 0 { 4. } else { 2. });
-                            paint(
-                                window,
-                                x(i as f32 / 8.) - px(0.5),
-                                bounds.bottom() - tick,
-                                px(1.),
-                                tick,
-                                px(0.5),
-                                rgba((muted << 8) | 0x71),
+                            window.paint_quad(
+                                gpui::fill(bar, fill)
+                                    .corner_radii(width.min(height) * 0.5)
+                                    .border_widths(px(1.05))
+                                    .border_color(stroke),
                             );
                         }
                     }
-                    if let Some(range) = &selected {
-                        for (ratio, start) in [(range.start, true), (range.end, false)] {
-                            let top = bounds.top() + px(3.);
-                            let bottom = bounds.bottom() - px(5.);
-                            paint(
-                                window,
-                                x(ratio) - px(0.75),
-                                top,
-                                px(1.5),
-                                bottom - top,
-                                px(0.75),
-                                rgba(accent_rgba(0xc0)),
+                    if show_handles && let Some([left, right]) = edges {
+                        let end_grip = if right - left <= px(2. * HIGHLIGHT_EDGE_RADIUS) {
+                            baseline - px(11.)
+                        } else {
+                            top - px(1.)
+                        };
+                        for (edge, grip_top) in [(left, top - px(1.)), (right, end_grip)] {
+                            let grip = Bounds::new(
+                                point(edge - px(2.25), grip_top),
+                                Size::new(px(4.5), px(12.)),
                             );
-                            if editable {
-                                let y = if start { top } else { bottom - px(12.) };
-                                paint(
-                                    window,
-                                    x(ratio) - px(4.),
-                                    y,
-                                    px(8.),
-                                    px(12.),
-                                    px(4.),
-                                    rgb(accent),
-                                );
-                                paint(
-                                    window,
-                                    x(ratio) - px(0.75),
-                                    y + px(3.),
-                                    px(1.5),
-                                    px(6.),
-                                    px(0.75),
-                                    rgb(palette().on_accent),
-                                );
-                            }
+                            window.paint_quad(
+                                gpui::fill(grip, rgba(accent_rgba((202. * handles) as u8)))
+                                    .corner_radii(px(2.25)),
+                            );
                         }
                     }
                 },
@@ -298,7 +584,10 @@ fn share_title(title: &'static str) -> Div {
 }
 
 fn share_track(track: &Track, cover: Option<art::CoverArt>) -> Div {
-    context_menu_header()
+    div()
+        .flex()
+        .min_w_0()
+        .items_center()
         .gap_3()
         .child(cover_tile(cover, 58., 8.))
         .child(
@@ -331,7 +620,7 @@ fn share_track(track: &Track, cover: Option<art::CoverArt>) -> Div {
 fn share_surface(id: &'static str, window: &Window) -> Stateful<Div> {
     context_menu_surface()
         .id(id)
-        .w(px(490.))
+        .w(px(510.))
         .max_w(window.viewport_size().width - px(24.))
         .max_h(window.viewport_size().height - px(28.))
         .occlude()
@@ -385,6 +674,19 @@ fn share_button(
 }
 
 impl Desk {
+    pub(super) fn open_song_composer(&mut self, track: Track, cx: &mut Context<Self>) {
+        let draft = Rc::default();
+        let prefs = &self.library.data.social;
+        if prefs.enabled
+            && self.social.key.is_some()
+            && prefs.contacts.values().any(|contact| contact.mutual())
+            && SharedTrack::new(&track).video.is_some()
+        {
+            self.load_share_waveform(&track, &draft, cx);
+        }
+        self.dialog = Some(Dialog::SendSong(track, draft));
+    }
+
     fn share_duration_ms(&self, track: &Track, draft: &ShareDraft) -> u32 {
         if let Some(waveform) = draft.waveform.data() {
             return waveform.duration_ms;
@@ -404,6 +706,7 @@ impl Desk {
         cx: &mut Context<Self>,
     ) {
         use futures_util::future::{Either, select};
+        let estimated_duration = self.share_duration_ms(track, &draft.borrow());
         let (reply, result) = async_channel::bounded(1);
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if self
@@ -423,12 +726,23 @@ impl Desk {
         cx.spawn(async move |desk, cx| {
             let timeout = cx.background_executor().timer(Duration::from_secs(25));
             let waveform = match select(Box::pin(result.recv()), Box::pin(timeout)).await {
-                Either::Left((Ok(Ok(waveform)), _)) => WaveformState::Ready(Arc::new(waveform)),
+                Either::Left((Ok(Ok(waveform)), _)) => WaveformState::Ready(waveform),
                 _ => WaveformState::Unavailable,
             };
             if let Some(draft) = draft.upgrade() {
                 let mut draft = draft.borrow_mut();
                 if matches!(&draft.waveform, WaveformState::Loading(load) if Arc::ptr_eq(&load.0, &cancel)) {
+                    if let WaveformState::Ready(data) = &waveform
+                        && estimated_duration > 0
+                        && let Some(fields) = &mut draft.highlight
+                        && let Ok(range) = selected_highlight(fields, estimated_duration)
+                        && range.end_ms > data.duration_ms
+                    {
+                        fields[1].set(highlight_label(data.duration_ms), false);
+                        if range.start_ms >= data.duration_ms {
+                            fields[0].set(highlight_label(data.duration_ms - 1), false);
+                        }
+                    }
                     draft.waveform = waveform;
                     let _ = desk.update(cx, |_, cx| cx.notify());
                 }
@@ -436,67 +750,106 @@ impl Desk {
         }).detach();
     }
 
-    fn begin_highlight_drag(&mut self, x: Pixels, window: &mut Window) {
-        let Some(Dialog::SendSong(track, draft)) = &self.dialog else {
-            return;
-        };
-        let mut draft = draft.borrow_mut();
-        let duration = self.share_duration_ms(track, &draft);
-        let Some(axis) = draft.highlight_axis.get().filter(|_| duration > 0) else {
-            return;
-        };
-        let Some(fields) = &draft.highlight else {
-            return;
-        };
-        let time = (ratio_for_x(axis, x) * f64::from(duration)).round() as u32;
-        let SongHighlight {
-            start_ms: start,
-            end_ms: end,
-        } = timeline_selection(fields, duration);
-        let index = usize::from(time.abs_diff(end) < time.abs_diff(start));
-        draft.highlight_drag = Some(index);
-        if let Some(input) = self
-            .dialog_keys
-            .items
-            .iter()
-            .find(|item| item.id == ElementId::from(HIGHLIGHT_FIELDS[index]))
-        {
-            input.focus.focus(window);
-        }
-        drop(draft);
-        self.update_highlight_drag(x, false);
-    }
-
-    pub(super) fn update_highlight_drag(&mut self, x: Pixels, finish: bool) -> bool {
+    fn begin_highlight_drag(&mut self, pointer: Point<Pixels>) -> bool {
         let Some(Dialog::SendSong(track, draft)) = &self.dialog else {
             return false;
         };
         let mut draft = draft.borrow_mut();
-        let Some(index) = draft.highlight_drag else {
+        let duration = self.share_duration_ms(track, &draft);
+        let Some(axis) = draft
+            .highlight_axis
+            .get()
+            .filter(|axis| duration > 0 && axis.size.width > px(0.))
+        else {
+            return false;
+        };
+        let Some(fields) = &draft.highlight else {
+            return false;
+        };
+        let time = (ratio_for_x(axis, pointer.x) * f64::from(duration)).round() as u32;
+        let edge_drag = selected_highlight(fields, duration).ok().and_then(|range| {
+            let times = [range.start_ms, range.end_ms];
+            let edges =
+                times.map(|ms| axis.left() + axis.size.width * (ms as f32 / duration as f32));
+            let index = highlight_edge(axis, edges, pointer)?;
+            Some(HighlightDrag::Edge {
+                index,
+                offset_ms: i64::from(times[index]) - i64::from(time),
+            })
+        });
+        draft.highlight_drag =
+            Some(edge_drag.unwrap_or(HighlightDrag::Create { anchor: pointer.x }));
+        true
+    }
+
+    fn cancel_highlight_drag(&mut self) -> bool {
+        let Some(Dialog::SendSong(_, draft)) = &self.dialog else {
+            return false;
+        };
+        let mut draft = draft.borrow_mut();
+        draft.highlight_preview = None;
+        draft.highlight_drag.take().is_some()
+    }
+
+    fn update_highlight_drag(&mut self, x: Pixels, finish: bool) -> bool {
+        let Some(Dialog::SendSong(track, draft)) = &self.dialog else {
+            return false;
+        };
+        let mut draft = draft.borrow_mut();
+        let Some(drag) = draft.highlight_drag else {
             return false;
         };
         if finish {
             draft.highlight_drag = None;
+            draft.highlight_preview = None;
         }
         let duration = self.share_duration_ms(track, &draft);
         let Some(axis) = draft.highlight_axis.get().filter(|_| duration > 0) else {
             return true;
         };
+        let Some(fields) = &draft.highlight else {
+            return true;
+        };
+        let time_at = |x| (ratio_for_x(axis, x) * f64::from(duration)).round() as u32;
+        let time = time_at(x);
+        let range = match drag {
+            HighlightDrag::Create { anchor } => {
+                let anchor_time = time_at(anchor);
+                let range =
+                    ((x - anchor).abs() >= px(3.) && anchor_time != time).then(|| SongHighlight {
+                        start_ms: time.min(anchor_time),
+                        end_ms: time.max(anchor_time),
+                    });
+                if !finish {
+                    draft.highlight_preview = range;
+                    return true;
+                }
+                let Some(range) = range else {
+                    return true;
+                };
+                range
+            }
+            HighlightDrag::Edge { index, offset_ms } => {
+                let Ok(mut range) = selected_highlight(fields, duration) else {
+                    return true;
+                };
+                let edge = (i64::from(time) + offset_ms).clamp(0, i64::from(duration)) as u32;
+                if index == 0 {
+                    range.start_ms = edge.min(range.end_ms - 1);
+                } else {
+                    range.end_ms = edge.max(range.start_ms + 1);
+                }
+                range
+            }
+        };
         let Some(fields) = &mut draft.highlight else {
             return true;
         };
-        let time = (ratio_for_x(axis, x) * f64::from(duration)).round() as u32;
-        let SongHighlight {
-            start_ms: start,
-            end_ms: end,
-        } = timeline_selection(fields, duration);
-        let (start, end) = if index == 0 {
-            (time.min(end - 1), end)
-        } else {
-            (start, time.max(start + 1))
-        };
-        fields[0].set(highlight_label(start), false);
-        fields[1].set(highlight_label(end), false);
+        for (field, value) in fields.iter_mut().zip([range.start_ms, range.end_ms]) {
+            if highlight_time(&field.value) != Some(value) {
+                field.set(highlight_label(value), false);
+            }
+        }
         draft.error = None;
         true
     }
@@ -580,6 +933,7 @@ impl Desk {
         let highlight = match draft
             .highlight
             .as_ref()
+            .filter(|fields| fields.iter().any(|field| !field.value.trim().is_empty()))
             .map(|fields| selected_highlight(fields, duration))
             .transpose()
         {
@@ -752,17 +1106,15 @@ impl Desk {
             ),
             None,
         );
-        let surface = share_surface("send-song", window)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(share_title("Send to a friend"))
-                    .child(close),
-            )
-            .child(share_track(track, cover));
+        let surface = share_surface("send-song", window).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(share_title("Send to a friend"))
+                .child(close),
+        );
 
         if !shareable || !prefs.enabled || self.social.key.is_none() || friends.is_empty() {
             let explanation = if !shareable {
@@ -775,6 +1127,7 @@ impl Desk {
                 "Add a friend and wait for them to accept before sending a song."
             };
             return surface
+                .child(context_menu_header().child(share_track(track, cover).flex_1()))
                 .child(
                     div()
                         .text_sm()
@@ -801,6 +1154,188 @@ impl Desk {
                 });
         }
 
+        let duration = self.share_duration_ms(track, draft);
+        let editing_highlight = draft.highlight.is_some();
+        let toggle_highlight = share_button(
+            "share-highlight-toggle",
+            if editing_highlight {
+                Icon::Close
+            } else {
+                Icon::Plus
+            },
+            if editing_highlight {
+                "Remove"
+            } else {
+                "Add highlight"
+            },
+            false,
+            cx.listener(|s, _, _, cx| {
+                if let Some(Dialog::SendSong(track, active)) = s.dialog.clone() {
+                    let mut draft = active.borrow_mut();
+                    if draft.highlight.is_some() {
+                        draft.highlight = None;
+                        draft.highlight_drag = None;
+                        draft.highlight_preview = None;
+                    } else {
+                        draft.highlight = Some([Input::default(), Input::default()]);
+                    }
+                    draft.error = None;
+                    let load = draft.highlight.is_some()
+                        && matches!(
+                            draft.waveform,
+                            WaveformState::Idle | WaveformState::Unavailable
+                        );
+                    drop(draft);
+                    if load {
+                        s.load_share_waveform(&track, &active, cx);
+                    }
+                    if active.borrow().highlight.is_some() {
+                        s.lyrics.load(
+                            &track,
+                            f64::from(s.share_duration_ms(&track, &active.borrow())) / 1_000.,
+                            false,
+                        );
+                    }
+                    cx.notify();
+                }
+            }),
+        );
+        let toggle_highlight = register("share-highlight-toggle".into(), toggle_highlight, None);
+        let highlight_controls = draft.highlight.as_ref().map(|fields| {
+            let use_playhead = self.is_current_track(&track.id) && self.state.duration > 0.;
+            let times = [
+                (HIGHLIGHT_FIELDS[0], "share-use-start", "Start"),
+                (HIGHLIGHT_FIELDS[1], "share-use-end", "End"),
+            ];
+            let range = draft
+                .highlight_preview
+                .or_else(|| selected_highlight(fields, duration).ok());
+            let has_sections =
+                |version: &Arc<Version>| version.synced() && !version.sections().is_empty();
+            let lyrics = self
+                .lyrics_version(track)
+                .filter(has_sections)
+                .or_else(|| {
+                    self.lyrics
+                        .entry(&track.id)?
+                        .versions()
+                        .find(|version| has_sections(version))
+                        .cloned()
+                })
+                .map(|version| (version, self.library.data.lyrics.offset(&track.id)));
+            let hint = if duration == 0 {
+                "Enter the start and end times."
+            } else if range.is_some() && draft.highlight_preview.is_none() {
+                "Drag either edge to trim, or drag across the waveform to reselect."
+            } else {
+                "Drag across the waveform to select a highlight."
+            };
+            let status = match draft.waveform {
+                WaveformState::Loading(_) => Some("Loading waveform…"),
+                WaveformState::Unavailable => Some("Waveform unavailable"),
+                _ => None,
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .when(duration > 0, |section| {
+                    section
+                        .child(highlight_timeline(
+                            range,
+                            duration,
+                            draft.waveform.data().cloned(),
+                            Some((draft, cx.entity().downgrade())),
+                            lyrics,
+                            self.library.data.lyrics.reduce_motion,
+                        ))
+                        .child(
+                            div()
+                                .px(px(9.))
+                                .flex()
+                                .justify_between()
+                                .text_xs()
+                                .text_color(rgb(palette().muted))
+                                .child("0:00")
+                                .child(timestamp(f64::from(duration) / 2_000.))
+                                .child(timestamp(f64::from(duration) / 1_000.)),
+                        )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .justify_between()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(rgb(palette().muted))
+                        .child(hint)
+                        .children(status.map(|status| div().child(status))),
+                )
+                .child(div().flex().gap_2().children(
+                    times.into_iter().zip(fields).enumerate().map(
+                        |(index, ((id, pick_id, label), input))| {
+                            let field = div()
+                                .id(id)
+                                .cursor(gpui::CursorStyle::IBeam)
+                                .rounded(px(7.))
+                                .bg(rgb(palette().card[1]))
+                                .border_1()
+                                .border_color(rgb(if focused(id) {
+                                    palette().accent
+                                } else {
+                                    palette().outline
+                                }))
+                                .px_2()
+                                .py_1()
+                                .child(input_display(input, focused(id), "0:00"));
+                            let pick = icon_btn(
+                                pick_id,
+                                Icon::Clock,
+                                15.,
+                                palette().muted,
+                                cx.listener(move |s, _, _, cx| {
+                                    if let Some(Dialog::SendSong(track, draft)) = &s.dialog
+                                        && s.is_current_track(&track.id)
+                                    {
+                                        let value =
+                                            highlight_label((s.elapsed() * 1_000.).round() as u32);
+                                        let mut draft = draft.borrow_mut();
+                                        if let Some(fields) = &mut draft.highlight {
+                                            fields[index].set(value, false);
+                                            draft.error = None;
+                                        }
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .tooltip(control_tooltip("Use current playback time"));
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(palette().muted))
+                                        .child(label),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(register(id.into(), field.min_w_0().flex_1(), None))
+                                        .when(use_playhead, |el| {
+                                            el.child(register(pick_id.into(), pick, None))
+                                        }),
+                                )
+                        },
+                    ),
+                ))
+        });
         let recipients = div()
             .id("share-friend-list")
             .track_scroll(&draft.recipients)
@@ -859,169 +1394,6 @@ impl Desk {
                     }),
             );
 
-        let duration = self.share_duration_ms(track, draft);
-        let editing_highlight = draft.highlight.is_some();
-        let toggle_highlight = share_button(
-            "share-highlight-toggle",
-            if editing_highlight {
-                Icon::Close
-            } else {
-                Icon::Plus
-            },
-            if editing_highlight {
-                "Remove highlight"
-            } else {
-                "Highlight a part"
-            },
-            false,
-            cx.listener(|s, _, _, cx| {
-                if let Some(Dialog::SendSong(track, active)) = s.dialog.clone() {
-                    let mut draft = active.borrow_mut();
-                    if draft.highlight.is_some() {
-                        draft.highlight = None;
-                        draft.highlight_drag = None;
-                    } else {
-                        let start = if s.is_current_track(&track.id) {
-                            (s.elapsed() * 1_000.).round() as u32
-                        } else {
-                            0
-                        };
-                        let duration = s.share_duration_ms(&track, &draft);
-                        let end = if duration == 0 {
-                            start.saturating_add(10_000)
-                        } else {
-                            start.saturating_add(10_000).min(duration)
-                        };
-                        let start = start.min(end.saturating_sub(1_000));
-                        let mut fields = [Input::default(), Input::default()];
-                        fields[0].set(highlight_label(start), false);
-                        fields[1].set(highlight_label(end), false);
-                        draft.highlight = Some(fields);
-                    }
-                    draft.error = None;
-                    let load = draft.highlight.is_some()
-                        && matches!(
-                            draft.waveform,
-                            WaveformState::Idle | WaveformState::Unavailable
-                        );
-                    drop(draft);
-                    if load {
-                        s.load_share_waveform(&track, &active, cx);
-                    }
-                    cx.notify();
-                }
-            }),
-        );
-        let toggle_highlight = register("share-highlight-toggle".into(), toggle_highlight, None);
-        let highlight_controls = draft.highlight.as_ref().map(|fields| {
-            let use_playhead = self.is_current_track(&track.id) && self.state.duration > 0.;
-            let times = [
-                (HIGHLIGHT_FIELDS[0], "share-use-start", "Start"),
-                (HIGHLIGHT_FIELDS[1], "share-use-end", "End"),
-            ];
-            let range = (duration > 0).then(|| timeline_selection(fields, duration));
-            let status = match draft.waveform {
-                WaveformState::Loading(_) => Some("Preparing waveform…"),
-                WaveformState::Unavailable if duration > 0 => {
-                    Some("Waveform unavailable. You can still drag the handles.")
-                }
-                WaveformState::Unavailable => {
-                    Some("Waveform unavailable. Enter the start and end times below.")
-                }
-                _ => None,
-            };
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .when(duration > 0, |section| {
-                    section
-                        .child(
-                            highlight_timeline(
-                                range,
-                                duration,
-                                draft.waveform.data().cloned(),
-                                Some(draft.highlight_axis.clone()),
-                            )
-                            .cursor(gpui::CursorStyle::ResizeLeftRight)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|s, event: &gpui::MouseDownEvent, window, cx| {
-                                    s.begin_highlight_drag(event.position.x, window);
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .px(px(9.))
-                                .flex()
-                                .justify_between()
-                                .text_xs()
-                                .text_color(rgb(palette().muted))
-                                .child("0:00")
-                                .child(timestamp(f64::from(duration) / 2_000.))
-                                .child(timestamp(f64::from(duration) / 1_000.)),
-                        )
-                })
-                .children(status.map(|status| {
-                    div()
-                        .text_xs()
-                        .text_color(rgb(palette().muted))
-                        .child(status)
-                }))
-                .child(div().flex().gap_2().children(
-                    times.into_iter().zip(fields).enumerate().map(
-                        |(index, ((id, pick_id, label), input))| {
-                            let field = div()
-                                .id(id)
-                                .cursor(gpui::CursorStyle::IBeam)
-                                .rounded(px(7.))
-                                .bg(rgb(palette().card[0]))
-                                .px_2()
-                                .py_1()
-                                .child(input_display(input, focused(id), "0:00"));
-                            let pick = share_button(
-                                pick_id,
-                                Icon::Clock,
-                                "Use current time",
-                                false,
-                                cx.listener(move |s, _, _, cx| {
-                                    if let Some(Dialog::SendSong(track, draft)) = &s.dialog
-                                        && s.is_current_track(&track.id)
-                                    {
-                                        let value =
-                                            highlight_label((s.elapsed() * 1_000.).round() as u32);
-                                        let mut draft = draft.borrow_mut();
-                                        if let Some(fields) = &mut draft.highlight {
-                                            fields[index].set(value, false);
-                                            draft.error = None;
-                                        }
-                                        cx.notify();
-                                    }
-                                }),
-                            );
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(palette().muted))
-                                        .child(label),
-                                )
-                                .child(register(id.into(), field, None))
-                                .when(use_playhead, |el| {
-                                    el.child(register(pick_id.into(), pick, None))
-                                })
-                        },
-                    ),
-                ))
-        });
         let note = register(
             "share-note".into(),
             self.song_note_input(draft, focused("share-note"), cx),
@@ -1101,14 +1473,66 @@ impl Desk {
                     .flex_col()
                     .gap_2()
                     .child(
+                        context_menu_header()
+                            .flex_col()
+                            .items_start()
+                            .gap_2()
+                            .child(share_track(track, cover).w_full())
+                            .child(
+                                div()
+                                    .w_full()
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(rgb(palette().border))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(draw_icon(
+                                                Icon::Clock,
+                                                14.,
+                                                rgb(palette().muted).into(),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child("Highlight"),
+                                            )
+                                            .when_some(
+                                                draft.highlight_preview.or_else(|| {
+                                                    draft.highlight.as_ref().and_then(|f| {
+                                                        selected_highlight(f, duration).ok()
+                                                    })
+                                                }),
+                                                |row, range| {
+                                                    row.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(rgb(palette().muted))
+                                                            .child(highlight_label(
+                                                                range.end_ms - range.start_ms,
+                                                            )),
+                                                    )
+                                                },
+                                            ),
+                                    )
+                                    .child(toggle_highlight),
+                            )
+                            .children(highlight_controls.map(|editor| editor.w_full())),
+                    )
+                    .child(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("To"),
+                            .child("Send to"),
                     )
                     .child(recipients.flex_shrink_0())
-                    .child(div().flex().child(toggle_highlight))
-                    .children(highlight_controls)
                     .child(
                         div()
                             .flex()
@@ -1416,7 +1840,7 @@ impl Desk {
             ),
             None,
         );
-        let track_card = share_track(&track, cover);
+        let track_card = context_menu_header().child(share_track(&track, cover).flex_1());
         let highlight = share.song.highlight;
         let full_track = track.clone();
         let play = register(
@@ -1510,7 +1934,14 @@ impl Desk {
                             highlight_label(range.start_ms),
                             highlight_label(range.end_ms),
                         )))
-                        .child(highlight_timeline(Some(range), duration, waveform, None)),
+                        .child(highlight_timeline(
+                            Some(range),
+                            duration,
+                            waveform,
+                            None,
+                            None,
+                            true,
+                        )),
                 )
             })
             .when(

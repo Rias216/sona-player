@@ -245,6 +245,7 @@ pub struct ActiveStream {
     local_file: Option<Mutex<LocalReader>>,
     expires_at: Option<u64>,
     total: u64,
+    range_size: u64,
     net: NetClient,
     pub(crate) aborted: AtomicBool,
     abort_notify: tokio::sync::Notify,
@@ -279,6 +280,7 @@ impl ActiveStream {
             local_file: None,
             expires_at,
             total,
+            range_size: CHUNK_SIZE as u64,
             net,
             aborted: AtomicBool::new(false),
             abort_notify: tokio::sync::Notify::new(),
@@ -591,7 +593,7 @@ impl ActiveStream {
         {
             return false;
         }
-        let mut seg_end = (pos + CHUNK_SIZE as u64 - 1).min(self.total.saturating_sub(1));
+        let mut seg_end = (pos + self.range_size - 1).min(self.total.saturating_sub(1));
         for other in &guard.segments {
             if !other.failed && other.start > pos && other.start <= seg_end {
                 seg_end = other.start - 1;
@@ -698,7 +700,8 @@ impl ActiveStream {
                     out.extend_from_slice(&guard.segments[idx].data[off..off + take]);
                     if self.prefetch_enabled.load(Ordering::Relaxed)
                         && guard.in_flight_prefetches < 2
-                        && pos + LOOKAHEAD_THRESHOLD > seg_end
+                        && pos + (self.range_size - CHUNK_SIZE as u64 + LOOKAHEAD_THRESHOLD)
+                            > seg_end
                         && seg_end + 1 < self.total
                     {
                         self.maybe_spawn_segment(&mut guard, seg_end + 1, true);
@@ -1744,7 +1747,7 @@ impl Resolver {
             .map(|segment| segment.data.clone())
             .context("The audio stream has no header")?;
         let prefix_end = prefix.len() as u64 - 1;
-        Ok(ActiveStream::new(
+        let mut waveform = ActiveStream::new(
             stream.url.clone(),
             stream.total,
             stream.net.clone(),
@@ -1752,7 +1755,11 @@ impl Resolver {
             prefix_end,
             true,
             Arc::clone(&stream.tail),
-        ))
+        );
+        // Waveforms scan forward through the entire file. Larger sequential
+        // reads cut round trips while keeping playback's range size unchanged.
+        Arc::get_mut(&mut waveform).unwrap().range_size = 3 * CHUNK_SIZE as u64;
+        Ok(waveform)
     }
 
     pub fn download_aac(&self, id: &str, output: &mut impl Write) -> Result<()> {

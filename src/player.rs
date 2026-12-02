@@ -35,7 +35,11 @@ pub enum Message {
     SampleRoom,
     SetPlaying(bool),
     Download(Track),
-    ReadWaveform(String, Arc<AtomicBool>, async_channel::Sender<Result<Waveform>>),
+    ReadWaveform(
+        String,
+        Arc<AtomicBool>,
+        async_channel::Sender<Result<Arc<Waveform>>>,
+    ),
     WarmTrack(Track),
     WarmSearch(Vec<String>),
     PrimeOutput,
@@ -454,6 +458,7 @@ struct Player {
     standby: Option<Standby>,
     resume_prepared: Option<(String, f64, PreparedAudio)>,
     prepared_cache: Arc<PreparedCache>,
+    waveforms: Arc<Mutex<VecDeque<(String, Arc<Waveform>)>>>,
     preload_target: Option<Track>,
     preload_in_flight_id: Option<String>,
     preload_seq: u64,
@@ -1486,8 +1491,23 @@ impl Player {
                 }
             }
             Message::ReadWaveform(id, aborted, reply) => {
-                if let Ok(net) = NetClient::shared() {
+                let cached = {
+                    let mut waveforms = self.waveforms.lock().unwrap();
+                    waveforms
+                        .iter()
+                        .position(|(track, _)| *track == id)
+                        .and_then(|index| waveforms.remove(index))
+                        .map(|entry| {
+                            let waveform = entry.1.clone();
+                            waveforms.push_front(entry);
+                            waveform
+                        })
+                };
+                if let Some(waveform) = cached {
+                    let _ = reply.try_send(Ok(waveform));
+                } else if let Ok(net) = NetClient::shared() {
                     let resolver = self.resolver.clone();
+                    let waveforms = self.waveforms.clone();
                     let local = self.offline_path(&id);
                     let fixture = if id == "fixture" {
                         self.fixture.as_ref().and_then(|url| url.to_file_path().ok())
@@ -1495,7 +1515,14 @@ impl Player {
                         None
                     };
                     net.spawn_blocking(move || {
-                        let waveform = build_waveform(&resolver, &id, local, fixture, aborted);
+                        let waveform =
+                            build_waveform(&resolver, &id, local, fixture, aborted).map(Arc::new);
+                        if let Ok(waveform) = &waveform {
+                            let mut waveforms = waveforms.lock().unwrap();
+                            waveforms.retain(|(track, _)| *track != id);
+                            waveforms.push_front((id, waveform.clone()));
+                            waveforms.truncate(32);
+                        }
                         let _ = reply.try_send(waveform);
                     });
                 }
@@ -2239,6 +2266,7 @@ fn run_player(
         standby: None,
         resume_prepared: None,
         prepared_cache,
+        waveforms: Arc::default(),
         preload_target: None,
         preload_in_flight_id: None,
         preload_seq: 0,
@@ -2475,6 +2503,7 @@ mod tests {
             standby: None,
             resume_prepared: None,
             prepared_cache: Arc::clone(&prepared_cache),
+            waveforms: Arc::default(),
             preload_target: None,
             preload_in_flight_id: None,
             preload_seq: 0,

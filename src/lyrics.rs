@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -40,6 +40,20 @@ pub struct Version {
     pub name: String,
     pub lines: Vec<Line>,
     pub instrumental: bool,
+    sections: OnceLock<Vec<Section>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SectionKind {
+    Verse,
+    Chorus,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Section {
+    pub start: f64,
+    pub end: Option<f64>,
+    pub kind: SectionKind,
 }
 
 impl Version {
@@ -53,6 +67,110 @@ impl Version {
             .partition_point(|line| line.time.is_some_and(|start| time >= start))
             .checked_sub(1)
     }
+
+    pub(crate) fn sections(&self) -> &[Section] {
+        self.sections.get_or_init(|| lyric_sections(&self.lines))
+    }
+}
+
+fn lyric_sections(lines: &[Line]) -> Vec<Section> {
+    let tagged: Vec<_> = lines
+        .iter()
+        .filter_map(|line| {
+            let time = line.time?;
+            let text = line.text.trim();
+            let tag = text
+                .strip_prefix('[')
+                .and_then(|tag| tag.split_once(']'))
+                .or_else(|| text.strip_prefix('(').and_then(|tag| tag.split_once(')')))?;
+            let kind = match tag
+                .0
+                .trim()
+                .split(|ch: char| ch.is_ascii_whitespace() || ch == ':')
+                .next()?
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "verse" => Some(SectionKind::Verse),
+                "chorus" => Some(SectionKind::Chorus),
+                "intro" | "outro" | "bridge" | "pre-chorus" | "post-chorus" | "refrain"
+                | "hook" | "instrumental" | "interlude" | "solo" | "break" | "breakdown" => None,
+                _ => return None,
+            };
+            Some((time, kind))
+        })
+        .collect();
+    if tagged.iter().any(|(_, kind)| kind.is_some()) {
+        return tagged
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &(start, kind))| {
+                Some(Section {
+                    start,
+                    end: tagged.get(index + 1).map(|&(time, _)| time),
+                    kind: kind?,
+                })
+            })
+            .collect();
+    }
+
+    let timed: Vec<_> = lines
+        .iter()
+        .filter_map(|line| {
+            let time = line.time?;
+            let words = plain_identity(&line.text);
+            (words.chars().count() >= 8).then_some((time, words))
+        })
+        .collect();
+    let mut pairs: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    for (index, pair) in timed.windows(2).enumerate() {
+        let [(first_time, first), (second_time, second)] = pair else {
+            continue;
+        };
+        if first != second && second_time - first_time <= 12. {
+            pairs.entry((first, second)).or_default().push(index);
+        }
+    }
+    let mut repeated = vec![false; timed.len()];
+    for positions in pairs.values() {
+        if timed[*positions.last().unwrap()].0 - timed[positions[0]].0 >= 15. {
+            for &index in positions {
+                repeated[index] = true;
+            }
+        }
+    }
+
+    let mut sections = Vec::new();
+    let lyric_times: Vec<_> = lines.iter().filter_map(|line| line.time).collect();
+    let mut verse_start = 0;
+    let mut index = 0;
+    while index < repeated.len() {
+        if !repeated[index] {
+            index += 1;
+            continue;
+        }
+        let chorus_start = timed[index].0;
+        if index.saturating_sub(verse_start) >= 3 && chorus_start - timed[verse_start].0 >= 8. {
+            sections.push(Section {
+                start: timed[verse_start].0,
+                end: Some(chorus_start),
+                kind: SectionKind::Verse,
+            });
+        }
+        while repeated[index] {
+            index += 1;
+        }
+        let last_line = timed[index].0;
+        let next_line = lyric_times.partition_point(|&time| time <= last_line);
+        index += 1;
+        sections.push(Section {
+            start: chorus_start,
+            end: lyric_times.get(next_line).copied(),
+            kind: SectionKind::Chorus,
+        });
+        verse_start = index;
+    }
+    sections
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -400,6 +518,7 @@ impl Loader {
         }).collect();
         providers[0].versions.push(Arc::new(Version {
             id: "benchmark".into(), name: "Benchmark".into(), lines, instrumental: false,
+            sections: OnceLock::new(),
         }));
         self.entries.push_front(Lyrics { request: self.request, track, providers });
         self.entries.truncate(8);
@@ -719,6 +838,7 @@ fn native(catalog: &Catalog, track: &Track) -> Result<Vec<Version>> {
                 name: name.into(),
                 lines,
                 instrumental: false,
+                sections: OnceLock::new(),
             });
         }
     }
@@ -742,6 +862,7 @@ fn native(catalog: &Catalog, track: &Track) -> Result<Vec<Version>> {
                     name: "YouTube Music".into(),
                     lines,
                     instrumental: false,
+                    sections: OnceLock::new(),
                 });
             }
         }
@@ -879,6 +1000,7 @@ fn lrclib(track: &Track) -> Result<Vec<Version>> {
             name: release.into(),
             lines,
             instrumental,
+            sections: OnceLock::new(),
         };
         let other_release = !album.is_empty() && plain_identity(release) != album;
         matches.push((

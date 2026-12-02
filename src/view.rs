@@ -1206,8 +1206,7 @@ fn visible_track_rows(
 
 impl Desk {
     fn finish_drag(&mut self, position: Point<Pixels>, window: &Window) -> bool {
-        if self.update_highlight_drag(position.x, true)
-            || self.finish_suggestion_drag(position, window)
+        if self.finish_suggestion_drag(position, window)
             || self.finish_queue_drag(position)
             || self.finish_reorder_drag(position, window)
         {
@@ -6662,8 +6661,8 @@ impl Desk {
                         "Send to a friend…".into(),
                         Icon::Person,
                         palette().accent,
-                        Box::new(move |s, _| {
-                            s.dialog = Some(Dialog::SendSong(share_track.clone(), Rc::default()));
+                        Box::new(move |s, cx| {
+                            s.open_song_composer(share_track.clone(), cx);
                         }),
                     ))
                     .child(menu_item(
@@ -7337,10 +7336,6 @@ impl Render for Desk {
             .on_key_down(cx.listener(Self::key))
             .on_mouse_move(
                 cx.listener(|s, e: &gpui::MouseMoveEvent, window, cx| {
-                    if s.update_highlight_drag(e.position.x, !e.dragging()) {
-                        cx.notify();
-                        return;
-                    }
                     if let Some(drag) = s.queue_motion.drag.as_mut() {
                         if !e.dragging() {
                             s.cancel_queue_drag();
