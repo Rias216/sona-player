@@ -5,92 +5,94 @@
 <h1 align="center">Sona</h1>
 
 <p align="center">
-  <strong>A Windows music player for discovering, collecting, and sharing music.</strong><br>
-  Stream from YouTube Music, save songs for offline listening, and get to know your listening habits.
+  <strong>A native Windows music player with personal mixes, synced lyrics, and shared rooms.</strong><br>
+  Stream from YouTube Music, build a library you can take offline, and see how you listen.
 </p>
 
-![Sona Home with pinned playlists, three Daily Mixes, radio stations, and recent albums while a song plays](assets/screenshots/home.webp)
+<p align="center">
+  <a href="#lyrics-theater">Lyrics Theater</a> ·
+  <a href="#listening-profiles">Profiles</a> ·
+  <a href="#listen-together">Listen Together</a> ·
+  <a href="#send-a-song">Song sharing</a> ·
+  <a href="#settings-and-themes">Themes</a> ·
+  <a href="#quick-start">Quick start</a>
+</p>
+
+## Home and discovery
+
+![Sona Home with pinned playlists, personal mixes, radio stations, and recent albums.](assets/screenshots/home.webp)
+
+**Home** puts your playlists, recent albums, and radio stations within
+reach. **Daily Mixes** draw on your likes and listening history. Start
+**Endless Shuffle** to keep the queue going as you listen and skip, or
+open **Discovery Radio** to explore.
+
+Press **Ctrl+K** to find songs, artists, and albums. Use **Your Library → +**
+to create a playlist or import a public Spotify or YouTube Music playlist.
+The track menu lets you queue a song or save it in **Downloads** for offline
+playback.
 
 ## Lyrics Theater
 
-Open **Lyrics Theater** with **Ctrl+Shift+L** while a song is playing. When
-synced lyrics are available, Sona follows the current line against an
-animated, artwork-based backdrop. Pick a lyric version or adjust timing for
-a song. **Settings → Lyrics Theater** controls the player-bar lyric preview,
-presets, typography, blur, and motion.
+![Lyrics Theater midway through Hozier’s The Parting Glass with synced lyrics over the Aurora backdrop.](assets/screenshots/lyrics-theater.webp)
 
-![Lyrics Theater playing Amazing Grace with synced lyrics over the Aurora backdrop](assets/screenshots/lyrics-theater.webp)
+Press **Ctrl+Shift+L** during playback to open Theater. When synced lyrics
+are available, the current line follows the song against a backdrop drawn
+from the cover art. Choose another lyric version, adjust timing for the
+track, or go full screen.
 
-## Listening Overview
+## Listening profiles
 
-Open your profile from the top bar to see your listens, unique tracks and
-artists, and time spent listening. **Overview** puts your activity curve,
-hour-by-hour listening habits, genre breakdown, top tracks, top artists, and
-recent history on one screen. Switch between 7 days, 30 days, and all time.
-Reorder and resize the cards to put the most relevant ones first.
+![Profile Overview with weekly activity, an hourly listening heatmap, and a genre breakdown.](assets/screenshots/profiles.webp)
 
-![Profile Overview with listening activity, a habit heatmap, genre breakdown, and track and artist rankings](assets/screenshots/overview.webp)
-
-## Mixes, radio, and your library
-
-**Home** puts playlists, recent favorites, and stations within reach.
-**Daily Mixes** draw on your likes and listening history.
-**Shuffle Transitions** puts
-familiar tracks into sequences you hear less often, and **Endless Shuffle**
-keeps the queue going as you listen and skip. Open **Radio** for Night Drive,
-a station based on your listening, or Discovery Radio.
-
-![A Daily Mix in the Custom theme with a violet background tint and red accent](assets/screenshots/daily-mix-custom.webp)
-
-Search for a song, artist, or album, then like tracks, follow artists, or
-drag songs into order in the queue. Use **Your Library → +** to create a
-playlist or import a public Spotify or YouTube Music playlist. Review
-matched tracks and any skipped entries before saving. Choose **Download**
-from a track’s menu to keep it available in **Downloads** offline.
+Open your profile from the top bar to see what you listen to and when.
+**Overview** brings together listening time, a habit heatmap, genre
+breakdowns, rankings, and recent plays. Each card can be reordered or
+resized. Switch between 7 days, 30 days, and all time to see how your
+listening changes.
 
 ## Listen Together
 
-Start a room from **Profile → Friends**. Invite friends or send a session
-link so others can join while the room is open. Sona keeps playback in
-sync, listeners can suggest songs, and the host can pass the DJ baton so
-someone else can choose tracks, pause, or seek for the room.
+![A Listen Together session showing the current song, three listeners, and a queue of suggested tracks.](assets/screenshots/listen-together.webp)
 
-Right-click a track and choose **Send to a friend**. Select a highlight on
-the song’s waveform and add a message, image, or GIF. The recipient can
-open the share from **Notifications**.
+Start a room from **Profile → Friends** and invite friends or share the
+session link. Sona syncs playback across the room. Listeners can suggest
+songs, and the host can pass the DJ baton so someone else can choose what
+plays next.
 
-Enable **Friends and Listen Together** in **Settings → Integrations** on
-each device. Exchange a friend code and accept the request to share
-listening activity and profile summaries. Sona uses a local identity and
-end-to-end encrypted updates over Nostr relays.
+To add friends, enable **Friends and Listen Together** under **Settings → Integrations**
+on each device. Exchange a friend code and accept the
+request. Friends uses a local identity and encrypted updates over Nostr
+relays.
 
-## Sound and appearance
+## Send a song
 
-Use **Audio & EQ** to set a six-band parametric EQ, enable loudness
-normalization, and blend track transitions with **Song Blend**. Optional
-Discord Rich Presence lives in **Integrations**.
+![Send to a friend with a selected highlight from Kavinsky’s Nightcall, a recipient, and a message.](assets/screenshots/send-a-song.webp)
 
-Under **Appearance**, choose **Sona**, **Dark**, or **Custom**. Pick an
-accent for Dark or set both the accent and background tint in Custom.
-Choose an interface font, collapse the sidebar to icons, or reorder its
-shortcuts.
+Right-click a track and choose **Send to a friend**. Drag across the
+waveform to pick the part you want them to hear, then add a note, image,
+or GIF. The recipient can open the song and jump to the highlight from
+**Notifications**.
 
-| Dark theme · Audio & EQ | Custom theme · Appearance |
-| --- | --- |
-| [![Audio and Equalizer settings with a saved coral accent on the Dark theme](assets/screenshots/audio-dark.webp)](assets/screenshots/audio-dark.webp) | [![Appearance settings showing the saved accent and background tint on the Custom theme](assets/screenshots/appearance-custom.webp)](assets/screenshots/appearance-custom.webp) |
+## Settings and themes
 
-*Captured at 1404 × 690 with Figtree, the saved Dark and Custom colors,
-and the saved Aurora theater look. The library and listening history show
-sample data.*
+![Appearance settings showing the Sona, Dark, and Custom themes, with a saved red accent and violet tint selected.](assets/screenshots/settings-themes.webp)
+
+**Appearance** lets you choose Sona, Dark, or Custom, set your colors,
+change the interface font, and arrange the sidebar. **Lyrics Theater**
+settings cover typography, backdrop, and motion. In **Audio & EQ**, you
+can tune six parametric bands, normalize loudness, or add short transitions
+with **Song Blend**.
+
+*Captured at 1404 × 690 using saved appearance and theater settings.
+The gallery uses a sample library and demo listeners.*
 
 ## Quick start
 
 1. Run the Windows installer, or extract the portable ZIP and open
    `sona.exe`. To launch from a source checkout, use `build-and-run.bat`
    after installing the build tools below.
-2. Press **Ctrl+K** to find music. Play a track, then use **Like**,
-   **Add to playlist**, or **Download** to save it.
-
+2. Press **Ctrl+K** to find a song and start listening.
 <details>
 <summary>Windows requirements and troubleshooting</summary>
 
