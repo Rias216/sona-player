@@ -15,6 +15,7 @@
   <a href="#listen-together">Listen Together</a> ·
   <a href="#send-a-song">Song sharing</a> ·
   <a href="#settings-and-themes">Themes</a> ·
+  <a href="#feather-app-lab">Feather App Lab</a> ·
   <a href="#quick-start">Quick start</a>
 </p>
 
@@ -86,6 +87,13 @@ with **Song Blend**.
 
 *Captured at 1404 × 690 using saved appearance and theater settings.
 The gallery uses a sample library and demo listeners.*
+
+## Feather App Lab
+
+Run Sona alongside other Windows apps on a private desktop in
+[Feather App Lab](https://github.com/Rias216/feather#test-windows-apps-in-app-lab).
+
+![Feather App Lab desktop with Sona Home and a text editor open side by side.](assets/screenshots/feather-app-lab.webp)
 
 ## Quick start
 
