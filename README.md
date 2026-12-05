@@ -1,255 +1,158 @@
-# Sona
+<p align="center">
+  <img src="assets/logo.svg" alt="" width="90">
+</p>
 
-Sona is a desktop music player for Windows, built in Rust with GPUI. It plays
-streamed YouTube audio, downloaded/local files and a local library, with a
-GPU-rendered interface, lyrics, Discord presence and offline downloads.
+<h1 align="center">Sona</h1>
 
-This repository produces a **portable, self-contained `sona.exe`**, with an
-optional Windows installer. Windows system DLLs, media components and
-display/audio drivers remain required.
+<p align="center">
+  <strong>A Windows music player for discovering, collecting, and sharing music.</strong><br>
+  Stream from YouTube Music, save songs for offline listening, and get to know your listening habits.
+</p>
 
-## Requirements
+![Sona Home with pinned playlists, three Daily Mixes, radio stations, and recent albums while a song plays](assets/screenshots/home.webp)
 
-| Component | Minimum | Notes |
-| --- | --- | --- |
-| OS | Windows 10 version 1803 (build 17134), x64 | Windows 11 is supported. Older Windows versions are not. |
-| CPU | Any x86-64 CPU | The release targets the baseline x86-64 instruction set. Crypto code selects AES/AVX/AVX2 implementations at runtime. |
-| GPU | Direct3D 11 feature level 10.1 with compute/structured-buffer support | A usable DXGI-enumerated adapter and supported graphics driver are required. No custom software-rendering fallback is included. |
-| Audio | A default WASAPI render endpoint | Bluetooth/USB devices are fine. |
-| Codec | Windows Media Foundation AAC decoder | Included with normal Windows 10/11. Windows **N** editions need the [Media Feature Pack](https://support.microsoft.com/windows/media-feature-pack-for-windows-n-editions). |
-| Network | Internet access for streaming, search, artwork and lyrics | Downloaded/local playback works offline. |
-| Runtime | None | The Visual C++ runtime is linked statically. |
+## Lyrics Theater
 
-The API compatibility floor is Windows 10 1803; this is not a claim that every
-Windows release has been tested. Current local validation uses Windows 11 x64.
-Native ARM64, x86, Windows 7/8, Linux, macOS, Wine and Server Core are not
-validated distribution targets. The executable is unsigned; Windows
-SmartScreen may warn on first launch. Sign the binary with an Authenticode
-certificate before public distribution.
+Open **Lyrics Theater** with **Ctrl+Shift+L** while a song is playing. When
+synced lyrics are available, Sona follows the current line against an
+animated, artwork-based backdrop. Pick a lyric version or adjust timing for
+a song. **Settings → Lyrics Theater** controls the player-bar lyric preview,
+presets, typography, blur, and motion.
 
-## Run
+![Lyrics Theater playing Amazing Grace with synced lyrics over the Aurora backdrop](assets/screenshots/lyrics-theater.webp)
 
-Double-click `build-and-run.bat` to build and launch Sona. The batch window
-prints the full path to `target\x86_64-pc-windows-msvc\release\sona.exe` and
-stays open while Sona runs. You can run that executable directly or copy it
-to a folder of your choice.
+## Listening Overview
 
-The application stores its data in:
+Open your profile from the top bar to see your listens, unique tracks and
+artists, and time spent listening. **Overview** puts your activity curve,
+hour-by-hour listening habits, genre breakdown, top tracks, top artists, and
+recent history on one screen. Switch between 7 days, 30 days, and all time.
+Reorder and resize the cards to put the most relevant ones first.
 
-```
-%LOCALAPPDATA%\Sona
-```
+![Profile Overview with listening activity, a habit heatmap, genre breakdown, and track and artist rankings](assets/screenshots/overview.webp)
 
-`library.json` holds playlists, liked/recent tracks, search history and player/UI
-preferences. `downloads\` holds offline audio and track metadata, `visitor.json`
-and `startup-v1\` hold streaming caches, and `logs\sona.log` holds diagnostics.
-Temporary library/download writes and lock files stay beside their data files
-in this AppData tree. The executable directory is not used for mutable
-user files.
+## Mixes, radio, and your library
 
-Use **+** in **Your Library** to open the playlist pop-out. Choose **New playlist**
-or **Import**. To import, paste a public Spotify or YouTube Music playlist link
-and select **Import**. The progress bar shows when Sona is loading or matching
-tracks. If entries will be skipped, review the count before saving. Select
-**Open playlist** to view the saved playlist. Spotify imports match up to 100
-entries from Spotify’s public preview against YouTube Music.
+**Home** puts playlists, recent favorites, and stations within reach.
+**Daily Mixes** draw on your likes and listening history.
+**Shuffle Transitions** puts
+familiar tracks into sequences you hear less often, and **Endless Shuffle**
+keeps the queue going as you listen and skip. Open **Radio** for Night Drive,
+a station based on your listening, or Discovery Radio.
 
-## Friends and Listen Together
+![A Daily Mix in the Custom theme with a violet background tint and red accent](assets/screenshots/daily-mix-custom.webp)
 
-Turn on **Friends and Listen Together** in **Settings → Integrations**, then
-open **Profile → Friends**. Each person enables the feature on their own
-device. One person copies their friend code and sends it to the other, who
-pastes it in Sona. The first person accepts the request.
+Search for a song, artist, or album, then like tracks, follow artists, or
+drag songs into order in the queue. Use **Your Library → +** to create a
+playlist or import a public Spotify or YouTube Music playlist. Review
+matched tracks and any skipped entries before saving. Choose **Download**
+from a track’s menu to keep it available in **Downloads** offline.
 
-Friends can see each other’s current or last played track, recent listens,
-listening activity, top tracks, artists and genres, profile images, and
-collection summaries. Sona caches the last synced profile so it can still
-be viewed while a friend is offline. Turning Friends off stops syncing.
+## Listen Together
 
-Right-click a song and choose **Send to a friend**. Pick a friend and add an
-optional message, image or animated GIF. Your friend can open the share from
-**Notifications** and play the song in Sona. Queued shares send when Sona
-reconnects.
+Start a room from **Profile → Friends**. Invite friends or send a session
+link so others can join while the room is open. Sona keeps playback in
+sync, listeners can suggest songs, and the host can pass the DJ baton so
+someone else can choose tracks, pause, or seek for the room.
 
-Choose **Start session** to open a room, or **Invite to listen together** on
-a friend’s card or profile. Invite several friends to the same room. The
-person holding the baton controls the song, play/pause, and seeking for
-everyone. Choose **Open room** to view the listening circle, then select a
-listener’s avatar to give them the baton. Playback pauses while they pick
-a song. If the DJ leaves, the baton returns to the host. Each person’s
-player needs access to the song.
+Right-click a track and choose **Send to a friend**. Select a highlight on
+the song’s waveform and add a message, image, or GIF. The recipient can
+open the share from **Notifications**.
 
-Choose **Share session** to copy a link. Anyone with the link can join while
-the room is open. They choose **Join via link**, then **Join session**. Sona
-also accepts the link as a launch argument. The link expires when the host
-ends the room. Participants can see each other’s session display names and
-the room’s playback. Joining by link leaves friend lists and profiles private.
+Enable **Friends and Listen Together** in **Settings → Integrations** on
+each device. Exchange a friend code and accept the request to share
+listening activity and profile summaries. Sona uses a local identity and
+end-to-end encrypted updates over Nostr relays.
 
-The feature is off by default. Sona stores the Friends identity locally
-under the current Windows user and uses multiple public Nostr relays for
-end-to-end encrypted updates. You need Internet access and a reachable
-relay. Setup requires no account, hosting or port forwarding. Relays
-can see connection and recipient metadata. Audio files and the full local
-library stay on your device.
+## Sound and appearance
 
-## Data location
+Use **Audio & EQ** to set a six-band parametric EQ, enable loudness
+normalization, and blend track transitions with **Song Blend**. Optional
+Discord Rich Presence lives in **Integrations**.
 
-Set `SONA_DATA_DIR` to use a different directory. On first run, an existing
-`%LOCALAPPDATA%\MusicDesk\library.json` is migrated automatically. Remove a
-portable copy by deleting its application folder, or remove an installed copy
-from Windows Settings. Delete `%LOCALAPPDATA%\Sona` separately if you also want
-to remove your library and downloads.
+Under **Appearance**, choose **Sona**, **Dark**, or **Custom**. Pick an
+accent for Dark or set both the accent and background tint in Custom.
+Choose an interface font, collapse the sidebar to icons, or reorder its
+shortcuts.
 
-## Compatibility diagnostics
+| Dark theme · Audio & EQ | Custom theme · Appearance |
+| --- | --- |
+| [![Audio and Equalizer settings with a saved coral accent on the Dark theme](assets/screenshots/audio-dark.webp)](assets/screenshots/audio-dark.webp) | [![Appearance settings showing the saved accent and background tint on the Custom theme](assets/screenshots/appearance-custom.webp)](assets/screenshots/appearance-custom.webp) |
 
-Run the headless self-check before deploying to a new machine:
+*Captured at 1404 × 690 with Figtree, the saved Dark and Custom colors,
+and the saved Aurora theater look. The library and listening history show
+sample data.*
+
+## Quick start
+
+1. Run the Windows installer, or extract the portable ZIP and open
+   `sona.exe`. To launch from a source checkout, use `build-and-run.bat`
+   after installing the build tools below.
+2. Press **Ctrl+K** to find music. Play a track, then use **Like**,
+   **Add to playlist**, or **Download** to save it.
+
+<details>
+<summary>Windows requirements and troubleshooting</summary>
+
+Sona targets x64 Windows 10 version 1803 or later and Windows 11. It
+requires a Direct3D 11 adapter at feature level 10.1 or later with
+compute and structured-buffer support, a default WASAPI audio device,
+and the Windows Media Foundation AAC decoder. Windows N editions need
+the Media Feature Pack for audio decoding. Internet access is used for
+streaming, search, artwork, lyrics, and Friends.
+
+Run the compatibility check from PowerShell to verify the graphics,
+audio, media, and data-directory requirements.
 
 ```powershell
 .\sona.exe --compat-check
 ```
 
-It writes `%LOCALAPPDATA%\Sona\compat-report.json` and prints a JSON report.
-Set `SONA_COMPAT_REPORT` to choose another path. Exit code `0` means all
-required checks passed.
+The check prints a JSON report and writes it to
+`%LOCALAPPDATA%\Sona\compat-report.json`. Set `SONA_COMPAT_REPORT` to
+choose another path. A zero exit code means the required checks passed.
+Startup and crash diagnostics are in `%LOCALAPPDATA%\Sona\logs\sona.log`.
+For a missing graphics adapter or audio endpoint, check your display
+driver, Windows audio device, and media components first.
 
-Useful environment variables:
+</details>
 
-| Variable | Purpose |
-| --- | --- |
-| `SONA_DATA_DIR` | Override the application data directory. |
-| `SONA_COMPAT_REPORT` | Path for the `--compat-check` JSON report. |
-| `SONA_COMPAT_ALLOW_NO_GPU` | Downgrade a missing GPU to a warning (headless CI). |
-| `SONA_COMPAT_ALLOW_NO_AUDIO` | Downgrade a missing audio endpoint to a warning (headless CI). |
-| `SONA_COMPAT_ALLOW_NO_MEDIA` | Explicitly waive unavailable Media Foundation for N-edition UI tests. |
-| `SONA_NO_DIALOG` | Suppress error dialogs; use with automated tests. |
+<details>
+<summary>Library storage and network use</summary>
 
-The report covers the Windows build, CPU features, required system DLLs,
-loaded VC++ runtimes (the PE import test is authoritative for static CRT), Direct3D adapters, audio endpoint,
-Media Foundation availability, TLS initialization, writable data directory and
-embedded assets.
+Sona saves playlists, likes, listening history, and preferences in
+`%LOCALAPPDATA%\Sona\library.json`. Offline songs live in `downloads`
+under that directory. Set `SONA_DATA_DIR` to use a different location.
+On first run, Sona can migrate the library JSON from
+`%LOCALAPPDATA%\MusicDesk`.
 
-Crash and startup errors are written to
-`%LOCALAPPDATA%\Sona\logs\sona.log`.
+Sona contacts YouTube Music and YouTube media and artwork hosts for
+catalog and playback, LRCLIB for lyrics, and MusicBrainz and ListenBrainz
+for discovery metadata. Discord Rich Presence uses local Discord IPC.
+Friends is opt-in. The local library and audio files stay on your device.
+Public Nostr relays can see connection and recipient metadata.
 
-### Common issues
+</details>
 
-- **No window / graphics error** — install the current display driver from your PC or GPU manufacturer.
-  VMs and RDP sessions need a usable enumerated Direct3D adapter.
-- **No sound** — make sure Windows has a default playback device. Windows N
-  editions also need the Media Feature Pack.
-- **Playback fails for one track** — the stream may be region-restricted,
-  removed, or use a codec the OS decoder cannot handle.
-- **Network errors** — Sona contacts YouTube and its `*.googlevideo.com` media CDN, `i.ytimg.com`, LRCLIB and
-  MusicBrainz. A proxy or firewall must allow HTTPS to those hosts.
+<details>
+<summary>Building and packaging from source</summary>
 
-## Building
-
-Prerequisites:
-
-- Rust 1.97.1 (pinned by `rust-toolchain.toml`) (`x86_64-pc-windows-msvc`).
-- Visual Studio 2022 Build Tools with the MSVC C++ workload.
-- Windows 10/11 SDK, including `rc.exe` and `fxc.exe`.
+Install the pinned Rust toolchain from `rust-toolchain.toml`, Visual
+Studio Build Tools with the MSVC C++ workload, and the Windows SDK with
+`rc.exe` and `fxc.exe`. Then build for Windows x64.
 
 ```powershell
 cargo build --release --locked --target x86_64-pc-windows-msvc
 ```
 
-Build details:
+The executable is written to
+`target\x86_64-pc-windows-msvc\release\sona.exe`. Sona uses Rust and
+vendored GPUI, embeds its interface assets, and links the Visual C++
+runtime statically.
 
-- `.cargo/config.toml` enables the static CRT (`+crt-static`), removing
-  `VCRUNTIME140.dll` and the UCRT API-set imports.
-- `build.rs` embeds the icon, application manifest and version resource. It
-  finds `rc.exe` through `RC`, `WindowsSdkDir`, the standard SDK directories,
-  `PATH` or `llvm-rc.exe`. Debug builds can skip resources; release builds fail
-  unless `SONA_SKIP_RESOURCES=1` is set.
-- The manifest declares Windows 10 compatibility, Per-Monitor V2 DPI,
-  `asInvoker` execution and Common-Controls v6.
-- `mfplat.dll` (Media Foundation) is delay-loaded and checked before use.
-  The UI can open without it; audio playback needs the Media Feature Pack.
-- GPUI 0.2.2 is vendored under `vendor/gpui`. Sona's Windows renderer skips
-  clearing the swap chain when the first quad paints the entire target with
-  an opaque solid color. Supported Windows installations provide the ICU DLL
-  GPUI uses.
-- GPUI's shader compiler is a build-time dependency only. If `fxc.exe` is not on
-  PATH, set `GPUI_FXC_PATH` to the compiler from your installed Windows SDK.
-  The published crate also checks SDK 10.0.26100.0's default installation path.
+Install Inno Setup 6 and run `build-installer-and-zip.bat` to build the
+per-user installer and portable ZIP under `dist`. Set `ISCC_PATH` to
+point to a custom Inno Setup compiler. Bundled dependencies and artwork
+credits are documented separately. [Third-party notices](THIRD_PARTY_NOTICES.md)
 
-## Building the installer and ZIP
-
-Install Inno Setup 6 and double-click `build-installer-and-zip.bat`. For a
-custom compiler location, set `ISCC_PATH` to the full path to `ISCC.exe`.
-The batch file builds the release and writes both packages to `dist\`, using
-the version in `Cargo.toml`.
-
-- `Sona-<version>-win64-setup.exe` installs Sona for the current user.
-- `Sona-<version>-win64.zip` contains `sona.exe` and its accompanying notices
-  and license files. Extract the ZIP to use the portable copy.
-
-## Portability audit
-
-Sona vendors GPUI 0.2.2 for a Windows rendering optimization. The application
-links the CRT statically and embeds its assets. Windows, media components and
-drivers provide the required system APIs.
-
-| Dependency | Distribution behavior |
-| --- | --- |
-| Rust crates, ring C/assembly, compression, image codecs and SVG renderer | Linked into the EXE. No Python, FFmpeg, yt-dlp, Node, OpenSSL, Vulkan, CUDA or DirectX SDK installation required. |
-| `kernel32`, `ntdll`, `advapi32`, `ole32`, `oleaut32`, `shell32`, `user32`, `gdi32`, `comctl32`, `imm32` | Windows loader, threads, COM, shell, controls and windowing. Inbox components; never copy these DLLs beside the EXE. |
-| `d3d11`, `dxgi`, `dcomp`, `dwmapi`, `dwrite`, `icuuc` | Windows graphics, compositor and text. GPUI needs DXGI factory 6, Windows ICU, DirectWrite factory 5/in-memory font loading, feature level 10.1 with structured buffers, and multisampled rendering. Device creation alone does not prove UI rendering. |
-| `avrt`, audio COM/WinRT services | WASAPI shared-mode audio, default render endpoint, Windows Audio service and working device driver. Low-latency IAudioClient3 is attempted with a legacy fallback. WinRT MediaPlayer handles fallback/local media. |
-| `mfplat` plus AAC decoder COM component | Delay-loaded; initialization and AAC-LC configuration are checked by diagnostics. N editions need the Media Feature Pack for functional playback. Local format support follows installed Windows codecs. |
-| `bcrypt`, `bcryptprimitives`, `ws2_32`, Windows API-set contracts | Entropy and networking. HTTPS uses rustls/ring and embedded Mozilla roots. Enterprise roots installed only in the Windows trust store are not automatically trusted by Sona's client; that client does not implement proxy auto-discovery. |
-| `nvapi64.dll`, `amd_ags_x64.dll` | GPUI optionally probes vendor driver libraries for hardware information. Absence is tolerated; these are not bundled or required to render. |
-| Fonts and artwork | All 29 font faces, SVG icons/logo, demo JPEGs, seed JSON and release HLSL bytecode are compiled in. No runtime source-tree or SDK path is used. System fallback fonts remain relevant for CJK, emoji and unsupported glyphs. |
-
-Baseline x64 code uses SSE2, with no global AVX/AVX2/FMA requirement. Crypto and
-image dependencies may contain newer instruction variants selected at runtime.
-Repository flags select `target-cpu=x86-64`.
-Validate dispatch on an older physical CPU or a full-system VM with AVX/AVX2/FMA
-masked. Sandbox commonly exposes host CPU instructions and cannot establish this.
-
-State, downloads, caches and logs use the selected data directory. User-selected
-local media paths remain machine-specific. MusicDesk migration copies library
-JSON; it does not relocate old media. Compiler paths are build-time only.
-No missing literal icon references were found; missing `include_bytes!` assets
-fail compilation. Remote artwork and live services still require networking.
-
-The API floor follows upstream GPUI's use of [DXGI factory 6](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_6/nn-dxgi1_6-idxgifactory6),
-which requires Windows 10 1803. [Windows ICU](https://learn.microsoft.com/en-us/windows/win32/intl/international-components-for-unicode--icu-)
-is supplied by the OS. [Media Feature Pack](https://support.microsoft.com/windows/experience/platform-variants/media-feature-pack-for-windows-n)
-is an optional Windows component on N editions. An installer cannot add missing
-OS interfaces or make an unsupported GPU driver compatible through a generic
-DirectX redistributable.
-
-## Privacy and network use
-
-Sona has no telemetry. It stores library data, caches and logs locally. Network
-requests are made to:
-
-- `music.youtube.com` and `www.youtube.com/youtubei/*` for search, metadata and
-  streaming;
-- `*.googlevideo.com` and playlist-supplied CDN hosts for media delivery;
-- `i.ytimg.com` for artwork;
-- `lrclib.net` for lyrics;
-- `musicbrainz.org` for artist metadata;
-- a local loopback HTTP bridge (`127.0.0.1`, ephemeral port) used to hand
-  streamed audio to Windows Media Foundation.
-
-Discord Rich Presence is optional and uses the local Discord IPC named pipe.
-Sona is not affiliated with YouTube, Discord, LRCLIB or MusicBrainz. Respect
-the terms of service of the services you use.
-
-## Licenses
-
-Sona's own source code is not licensed by this document; add the project's
-chosen license before publishing source or binaries.
-
-Bundled fonts are licensed under the SIL Open Font License 1.1; license texts
-are in `assets/fonts`. GPUI is
-Apache-2.0. Third-party Rust crate licenses are collected by
-`scripts/collect-licenses.ps1` into `dist/licenses/`.
-
-The bundled demo artwork is included so the built-in demo content renders
-offline. Album artwork may be copyrighted; confirm you have redistribution
-rights, or replace `assets/covers` and `assets/home` with licensed artwork,
-before publishing a public release.
+</details>
