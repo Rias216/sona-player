@@ -456,9 +456,23 @@ impl LineLayoutCache {
     }
 
     pub fn finish_frame(&self) {
+        const MAX_RETAINED_LINES: usize = 1536;
+        const MAX_RETAINED_WRAPPED: usize = 512;
         let mut prev_frame = self.previous_frame.lock();
         let mut curr_frame = self.current_frame.write();
         std::mem::swap(&mut *prev_frame, &mut *curr_frame);
+        let room_lines = MAX_RETAINED_LINES.saturating_sub(prev_frame.lines.len());
+        if room_lines > 0 && !curr_frame.lines.is_empty() {
+            for (k, v) in curr_frame.lines.drain().take(room_lines) {
+                prev_frame.lines.entry(k).or_insert(v);
+            }
+        }
+        let room_wrapped = MAX_RETAINED_WRAPPED.saturating_sub(prev_frame.wrapped_lines.len());
+        if room_wrapped > 0 && !curr_frame.wrapped_lines.is_empty() {
+            for (k, v) in curr_frame.wrapped_lines.drain().take(room_wrapped) {
+                prev_frame.wrapped_lines.entry(k).or_insert(v);
+            }
+        }
         curr_frame.lines.clear();
         curr_frame.wrapped_lines.clear();
         curr_frame.used_lines.clear();

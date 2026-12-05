@@ -1,5 +1,5 @@
 use super::{Body, NetworkEvent, Packet, Topic, unix_time_ms};
-use crate::player::Event as UiEvent;
+use crate::playback::player::Event as UiEvent;
 use anyhow::{Result, ensure};
 use futures_util::{
     StreamExt,
@@ -123,7 +123,7 @@ mod tests {
         let (host_events, host_ui) = async_channel::unbounded();
         let (guest_events, guest_ui) = async_channel::unbounded();
         let first = Service::start(host.clone(), host_events, 0).unwrap();
-        let runtime = crate::net::NetClient::shared().unwrap();
+        let runtime = crate::core::network::NetClient::shared().unwrap();
         runtime.runtime().block_on(async {
             timeout(Duration::from_secs(30), async {
                 let writer = Client::default();
@@ -203,7 +203,7 @@ mod tests {
         let mut guest_room =
             GuestLink::new(crate::social::Magnet::parse(&host_room.magnet.uri()).unwrap());
 
-        crate::net::NetClient::shared()
+        crate::core::network::NetClient::shared()
             .unwrap()
             .runtime()
             .block_on(async {
@@ -326,11 +326,8 @@ mod tests {
 
                     assert!(host_room.pass(guest_key, unix_time_ms()));
                     let stage = host_room.stage("Test host".into(), unix_time_ms());
-                    let new_turn = magnet.host_message(
-                        "Test host".into(),
-                        Some(Live::default()),
-                        Some(stage),
-                    );
+                    let new_turn =
+                        magnet.host_message("Test host".into(), Some(Live::default()), Some(stage));
                     send_session(&host_service, guest_key, new_turn);
                     let (peer, at, message) = receive_session(&guest_ui).await;
                     assert!(matches!(
@@ -414,9 +411,7 @@ impl Service {
             None
         };
         // Isolate a common relay when comparing different test routes.
-        let relays = if benchmark
-            && let Some(value) = std::env::var_os("SONA_BENCH_RELAY")
-        {
+        let relays = if benchmark && let Some(value) = std::env::var_os("SONA_BENCH_RELAY") {
             let relay = RelayUrl::parse(&value.to_string_lossy())?;
             ensure!(
                 relay.as_str().starts_with("wss://"),
@@ -431,7 +426,7 @@ impl Service {
                 .collect::<Result<Vec<_>, _>>()?
         };
         let (outbox, rx) = watch::channel(Vec::new());
-        let task = crate::net::NetClient::shared()?
+        let task = crate::core::network::NetClient::shared()?
             .runtime()
             .spawn(run(keys, ui, generation, rx, relays, proxy));
         Ok(Self { outbox, task })

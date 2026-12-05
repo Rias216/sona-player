@@ -2,8 +2,7 @@ use std::{borrow::Cow, sync::Arc};
 
 use ::util::ResultExt;
 use anyhow::{Context, Result};
-use collections::HashMap;
-use itertools::Itertools;
+use collections::{FxHashMap, HashMap};
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use windows::{
     Win32::{
@@ -24,7 +23,7 @@ use crate::*;
 
 #[derive(Debug)]
 struct FontInfo {
-    font_family: String,
+    font_family_h: HSTRING,
     font_face: IDWriteFontFace3,
     features: IDWriteTypography,
     fallbacks: Option<IDWriteFontFallback>,
@@ -54,12 +53,15 @@ struct GPUState {
 
 struct DirectWriteState {
     components: DirectWriteComponent,
+    locale_h: HSTRING,
     system_ui_font_name: SharedString,
     system_font_collection: IDWriteFontCollection1,
     custom_font_collection: IDWriteFontCollection1,
     fonts: Vec<FontInfo>,
     font_selections: HashMap<Font, FontId>,
     font_id_by_identifier: HashMap<FontIdentifier, FontId>,
+    text_formats: FxHashMap<(FontId, u32), IDWriteTextFormat1>,
+    wide_scratch: Vec<u16>,
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -200,14 +202,19 @@ impl DirectWriteTextSystem {
         };
         let system_ui_font_name = get_system_ui_font_name();
 
+        let locale_h = HSTRING::from(&components.locale);
+
         Ok(Self(RwLock::new(DirectWriteState {
             components,
+            locale_h,
             system_ui_font_name,
             system_font_collection,
             custom_font_collection,
             fonts: Vec::new(),
             font_selections: HashMap::default(),
             font_id_by_identifier: HashMap::default(),
+            text_formats: FxHashMap::default(),
+            wide_scratch: Vec::with_capacity(256),
         })))
     }
 
@@ -269,6 +276,7 @@ impl PlatformTextSystem for DirectWriteTextSystem {
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+        let _perf_dwl = crate::perf::DWRITE_LAYOUT.enter();
         self.0
             .write()
             .layout_line(text, font_size, runs)
@@ -430,7 +438,7 @@ impl DirectWriteState {
             let fallbacks = font_fallbacks
                 .and_then(|fallbacks| self.generate_font_fallbacks(fallbacks).log_err().flatten());
             let font_info = FontInfo {
-                font_family: family_name.to_owned(),
+                font_family_h: HSTRING::from(family_name),
                 font_face,
                 features: direct_write_features,
                 fallbacks,
@@ -557,44 +565,59 @@ impl DirectWriteState {
         }
         unsafe {
             let text_renderer = self.components.text_renderer.clone();
-            let text_wide = text.encode_utf16().collect_vec();
+            self.wide_scratch.clear();
+            self.wide_scratch.extend(text.encode_utf16());
+            let ascii = text.is_ascii();
 
             let mut utf8_offset = 0usize;
             let mut utf16_offset = 0u32;
             let text_layout = {
                 let first_run = &font_runs[0];
-                let font_info = &self.fonts[first_run.font_id.0];
-                let collection = if font_info.is_system_font {
-                    &self.system_font_collection
+                let format_key = (first_run.font_id, font_size.0.to_bits());
+                let format = if let Some(cached) = self.text_formats.get(&format_key) {
+                    cached.clone()
                 } else {
-                    &self.custom_font_collection
+                    let font_info = &self.fonts[first_run.font_id.0];
+                    let collection = if font_info.is_system_font {
+                        &self.system_font_collection
+                    } else {
+                        &self.custom_font_collection
+                    };
+                    let created: IDWriteTextFormat1 = self
+                        .components
+                        .factory
+                        .CreateTextFormat(
+                            &font_info.font_family_h,
+                            collection,
+                            font_info.font_face.GetWeight(),
+                            font_info.font_face.GetStyle(),
+                            DWRITE_FONT_STRETCH_NORMAL,
+                            font_size.0,
+                            &self.locale_h,
+                        )?
+                        .cast()?;
+                    if let Some(ref fallbacks) = font_info.fallbacks {
+                        created.SetFontFallback(fallbacks)?;
+                    }
+                    self.text_formats.insert(format_key, created.clone());
+                    created
                 };
-                let format: IDWriteTextFormat1 = self
-                    .components
-                    .factory
-                    .CreateTextFormat(
-                        &HSTRING::from(&font_info.font_family),
-                        collection,
-                        font_info.font_face.GetWeight(),
-                        font_info.font_face.GetStyle(),
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        font_size.0,
-                        &HSTRING::from(&self.components.locale),
-                    )?
-                    .cast()?;
-                if let Some(ref fallbacks) = font_info.fallbacks {
-                    format.SetFontFallback(fallbacks)?;
-                }
 
+                let font_info = &self.fonts[first_run.font_id.0];
                 let layout = self.components.factory.CreateTextLayout(
-                    &text_wide,
+                    &self.wide_scratch,
                     &format,
                     f32::INFINITY,
                     f32::INFINITY,
                 )?;
-                let current_text = &text[utf8_offset..(utf8_offset + first_run.len)];
+                let current_text_utf16_length = if ascii {
+                    first_run.len as u32
+                } else {
+                    text[utf8_offset..(utf8_offset + first_run.len)]
+                        .encode_utf16()
+                        .count() as u32
+                };
                 utf8_offset += first_run.len;
-                let current_text_utf16_length = current_text.encode_utf16().count() as u32;
                 let text_range = DWRITE_TEXT_RANGE {
                     startPosition: utf16_offset,
                     length: current_text_utf16_length,
@@ -611,7 +634,7 @@ impl DirectWriteState {
             for run in font_runs {
                 if first_run {
                     first_run = false;
-                    let mut metrics = vec![DWRITE_LINE_METRICS::default(); 4];
+                    let mut metrics = [DWRITE_LINE_METRICS::default(); 4];
                     let mut line_count = 0u32;
                     text_layout.GetLineMetrics(Some(&mut metrics), &mut line_count as _)?;
                     ascent = px(metrics[0].baseline);
@@ -619,9 +642,14 @@ impl DirectWriteState {
                     continue;
                 }
                 let font_info = &self.fonts[run.font_id.0];
-                let current_text = &text[utf8_offset..(utf8_offset + run.len)];
+                let current_text_utf16_length = if ascii {
+                    run.len as u32
+                } else {
+                    text[utf8_offset..(utf8_offset + run.len)]
+                        .encode_utf16()
+                        .count() as u32
+                };
                 utf8_offset += run.len;
-                let current_text_utf16_length = current_text.encode_utf16().count() as u32;
 
                 let collection = if font_info.is_system_font {
                     &self.system_font_collection
@@ -634,8 +662,7 @@ impl DirectWriteState {
                 };
                 utf16_offset += current_text_utf16_length;
                 text_layout.SetFontCollection(collection, text_range)?;
-                text_layout
-                    .SetFontFamilyName(&HSTRING::from(&font_info.font_family), text_range)?;
+                text_layout.SetFontFamilyName(&font_info.font_family_h, text_range)?;
                 text_layout.SetFontSize(font_size.0, text_range)?;
                 text_layout.SetFontStyle(font_info.font_face.GetStyle(), text_range)?;
                 text_layout.SetFontWeight(font_info.font_face.GetWeight(), text_range)?;
@@ -804,6 +831,7 @@ impl DirectWriteState {
         params: &RenderGlyphParams,
         glyph_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+        let _perf_dwr = crate::perf::DWRITE_RASTER.enter();
         if glyph_bounds.size.width.0 == 0 || glyph_bounds.size.height.0 == 0 {
             anyhow::bail!("glyph bounds are empty");
         }
@@ -1573,6 +1601,7 @@ struct StringIndexConverter<'a> {
     text: &'a str,
     utf8_ix: usize,
     utf16_ix: usize,
+    is_ascii: bool,
 }
 
 impl<'a> StringIndexConverter<'a> {
@@ -1581,11 +1610,17 @@ impl<'a> StringIndexConverter<'a> {
             text,
             utf8_ix: 0,
             utf16_ix: 0,
+            is_ascii: text.is_ascii(),
         }
     }
 
     #[allow(dead_code)]
     fn advance_to_utf8_ix(&mut self, utf8_target: usize) {
+        if self.is_ascii {
+            self.utf8_ix = utf8_target.min(self.text.len());
+            self.utf16_ix = self.utf8_ix;
+            return;
+        }
         for (ix, c) in self.text[self.utf8_ix..].char_indices() {
             if self.utf8_ix + ix >= utf8_target {
                 self.utf8_ix += ix;
@@ -1597,6 +1632,11 @@ impl<'a> StringIndexConverter<'a> {
     }
 
     fn advance_to_utf16_ix(&mut self, utf16_target: usize) {
+        if self.is_ascii {
+            self.utf8_ix = utf16_target.min(self.text.len());
+            self.utf16_ix = self.utf8_ix;
+            return;
+        }
         for (ix, c) in self.text[self.utf8_ix..].char_indices() {
             if self.utf16_ix >= utf16_target {
                 self.utf8_ix += ix;

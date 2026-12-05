@@ -25,11 +25,15 @@ use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use smallvec::{SmallVec, smallvec};
 use std::{
     borrow::Cow,
+    cell::RefCell,
     cmp,
     fmt::{Debug, Display, Formatter},
     hash::{Hash, Hasher},
     ops::{Deref, DerefMut, Range},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
 };
 
 /// An opaque identifier for a specific font.
@@ -52,24 +56,27 @@ pub(crate) const SUBPIXEL_VARIANTS_Y: u8 =
 
 /// The GPUI text rendering sub system.
 pub struct TextSystem {
+    id: u64,
+    font_generation: AtomicU64,
     platform_text_system: Arc<dyn PlatformTextSystem>,
     font_ids_by_font: RwLock<FxHashMap<Font, Result<FontId>>>,
     font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>,
     raster_bounds: RwLock<FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>>,
     wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<LineWrapper>>>,
-    font_runs_pool: Mutex<Vec<Vec<FontRun>>>,
     fallback_font_stack: SmallVec<[Font; 2]>,
 }
 
 impl TextSystem {
     pub(crate) fn new(platform_text_system: Arc<dyn PlatformTextSystem>) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         TextSystem {
+            id: NEXT_ID.fetch_add(1, Relaxed),
+            font_generation: AtomicU64::new(0),
             platform_text_system,
             font_metrics: RwLock::default(),
             raster_bounds: RwLock::default(),
             font_ids_by_font: RwLock::default(),
             wrapper_pool: Mutex::default(),
-            font_runs_pool: Mutex::default(),
             fallback_font_stack: smallvec![
                 // TODO: Remove this when Linux have implemented setting fallbacks.
                 font(".ZedMono"),
@@ -102,7 +109,14 @@ impl TextSystem {
 
     /// Add a font's data to the text system.
     pub fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
-        self.platform_text_system.add_fonts(fonts)
+        let res = self.platform_text_system.add_fonts(fonts);
+        self.font_generation.fetch_add(1, Relaxed);
+        res
+    }
+
+    #[inline]
+    pub(crate) fn font_generation(&self) -> u64 {
+        self.font_generation.load(Relaxed)
     }
 
     /// Get the FontId for the configure font family and style.
@@ -148,23 +162,60 @@ impl TextSystem {
     ///
     /// Panics if the font and none of the fallbacks can be resolved.
     pub fn resolve_font(&self, font: &Font) -> FontId {
-        if let Ok(font_id) = self.font_id(font) {
+        thread_local! {
+            static RESOLVED_CACHE: RefCell<SmallVec<[(u64, u64, Font, FontId); 16]>> =
+                const { RefCell::new(SmallVec::new_const()) };
+        }
+        let generation = self.font_generation.load(Relaxed);
+        if let Some(font_id) = RESOLVED_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some(ix) = cache
+                .iter()
+                .position(|(id, font_gen, cached, _)| {
+                    *id == self.id && *font_gen == generation && cached == font
+                })
+            {
+                let font_id = cache[ix].3;
+                if ix > 0 {
+                    cache[..=ix].rotate_right(1);
+                }
+                return Some(font_id);
+            }
+            None
+        }) {
             return font_id;
         }
-        for fallback in &self.fallback_font_stack {
-            if let Ok(font_id) = self.font_id(fallback) {
-                return font_id;
-            }
-        }
 
-        panic!(
-            "failed to resolve font '{}' or any of the fallbacks: {}",
-            font.family,
-            self.fallback_font_stack
-                .iter()
-                .map(|fallback| &fallback.family)
-                .join(", ")
-        );
+        let resolved = if let Ok(font_id) = self.font_id(font) {
+            font_id
+        } else {
+            let mut found = None;
+            for fallback in &self.fallback_font_stack {
+                if let Ok(font_id) = self.font_id(fallback) {
+                    found = Some(font_id);
+                    break;
+                }
+            }
+            found.unwrap_or_else(|| {
+                panic!(
+                    "failed to resolve font '{}' or any of the fallbacks: {}",
+                    font.family,
+                    self.fallback_font_stack
+                        .iter()
+                        .map(|fallback| &fallback.family)
+                        .join(", ")
+                )
+            })
+        };
+
+        RESOLVED_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= 16 {
+                cache.pop();
+            }
+            cache.insert(0, (self.id, generation, font.clone(), resolved));
+        });
+        resolved
     }
 
     /// Get the bounding box for the given font and font size.
@@ -321,8 +372,8 @@ impl TextSystem {
     pub(crate) fn rasterize_glyph(
         &self,
         params: &RenderGlyphParams,
+        raster_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
-        let raster_bounds = self.raster_bounds(params)?;
         self.platform_text_system
             .rasterize_glyph(params, raster_bounds)
     }
@@ -374,7 +425,7 @@ impl WindowTextSystem {
             "text argument should not contain newlines"
         );
 
-        let mut decoration_runs = SmallVec::<[DecorationRun; 32]>::new();
+        let mut decoration_runs = SmallVec::<[DecorationRun; 2]>::new();
         for run in runs {
             if let Some(last_run) = decoration_runs.last_mut()
                 && last_run.color == run.color
@@ -414,26 +465,31 @@ impl WindowTextSystem {
         wrap_width: Option<Pixels>,
         line_clamp: Option<usize>,
     ) -> Result<SmallVec<[WrappedLine; 1]>> {
-        let mut runs = runs.iter().filter(|run| run.len > 0).cloned().peekable();
-        let mut font_runs = self.font_runs_pool.lock().pop().unwrap_or_default();
+        let mut runs = runs.iter().filter(|run| run.len > 0);
+        let mut current_run: Option<(&TextRun, usize)> = None;
+        let mut font_runs = SmallVec::<[FontRun; 4]>::new();
 
         let mut lines = SmallVec::new();
         let mut line_start = 0;
-        let mut max_wrap_lines = line_clamp.unwrap_or(usize::MAX);
+        let max_wrap_lines = line_clamp.unwrap_or(usize::MAX);
         let mut wrapped_lines = 0;
 
         let mut process_line = |line_text: SharedString| {
             font_runs.clear();
             let line_end = line_start + line_text.len();
 
-            let mut decoration_runs = SmallVec::<[DecorationRun; 32]>::new();
+            let mut decoration_runs = SmallVec::<[DecorationRun; 2]>::new();
             let mut run_start = line_start;
             while run_start < line_end {
-                let Some(run) = runs.peek_mut() else {
-                    break;
-                };
+                if current_run.is_none() {
+                    let Some(next_run) = runs.next() else {
+                        break;
+                    };
+                    current_run = Some((next_run, next_run.len));
+                }
+                let (run, rem_len) = current_run.as_mut().unwrap();
 
-                let run_len_within_line = cmp::min(line_end, run_start + run.len) - run_start;
+                let run_len_within_line = cmp::min(line_end - run_start, *rem_len);
 
                 let decoration_changed = if let Some(last_run) = decoration_runs.last_mut()
                     && last_run.color == run.color
@@ -467,11 +523,11 @@ impl WindowTextSystem {
                     });
                 }
 
-                if run_len_within_line == run.len {
-                    runs.next();
+                if run_len_within_line == *rem_len {
+                    current_run = None;
                 } else {
                     // Preserve the remainder of the run for the next line
-                    run.len -= run_len_within_line;
+                    *rem_len -= run_len_within_line;
                 }
                 run_start += run_len_within_line;
             }
@@ -493,10 +549,15 @@ impl WindowTextSystem {
 
             // Skip `\n` character.
             line_start = line_end + 1;
-            if let Some(run) = runs.peek_mut() {
-                run.len -= 1;
-                if run.len == 0 {
-                    runs.next();
+            if current_run.is_none()
+                && let Some(next_run) = runs.next()
+            {
+                current_run = Some((next_run, next_run.len));
+            }
+            if let Some((_, rem_len)) = &mut current_run {
+                *rem_len -= 1;
+                if *rem_len == 0 {
+                    current_run = None;
                 }
             }
         };
@@ -519,8 +580,6 @@ impl WindowTextSystem {
             process_line(text);
         }
 
-        self.font_runs_pool.lock().push(font_runs);
-
         Ok(lines)
     }
 
@@ -541,8 +600,7 @@ impl WindowTextSystem {
     ) -> Arc<LineLayout> {
         let mut last_run = None::<&TextRun>;
         let mut last_font: Option<FontId> = None;
-        let mut font_runs = self.font_runs_pool.lock().pop().unwrap_or_default();
-        font_runs.clear();
+        let mut font_runs = SmallVec::<[FontRun; 4]>::new();
 
         for run in runs.iter() {
             let decoration_changed = if let Some(last_run) = last_run
@@ -573,16 +631,12 @@ impl WindowTextSystem {
             }
         }
 
-        let layout = self.line_layout_cache.layout_line(
+        self.line_layout_cache.layout_line(
             &SharedString::new(text),
             font_size,
             &font_runs,
             force_width,
-        );
-
-        self.font_runs_pool.lock().push(font_runs);
-
-        layout
+        )
     }
 }
 

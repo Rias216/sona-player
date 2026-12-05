@@ -47,6 +47,8 @@ pub(crate) struct DirectXRenderer {
     direct_composition: Option<DirectComposition>,
     path_vertices: Vec<PathRasterizationVertex>,
     path_params: Vec<PathRasterizationParams>,
+    path_sprites: Vec<PathSprite>,
+    empty_path_frames: u16,
     needs_full_redraw: bool,
 }
 
@@ -193,6 +195,8 @@ impl DirectXRenderer {
             direct_composition,
             path_vertices: Vec::new(),
             path_params: Vec::new(),
+            path_sprites: Vec::new(),
+            empty_path_frames: 0,
             needs_full_redraw: true,
         })
     }
@@ -224,6 +228,7 @@ impl DirectXRenderer {
 
     #[inline]
     fn present(&mut self, dirty: Option<RECT>) -> Result<()> {
+        let _perf_dxp = crate::perf::DX_PRESENT.enter();
         let result = unsafe {
             if let Some(mut rect) = dirty {
                 self.resources.swap_chain.Present1(
@@ -325,14 +330,23 @@ impl DirectXRenderer {
     }
 
     pub(crate) fn draw(&mut self, scene: &Scene, damage: SceneDamage) -> Result<()> {
-        let capture_request = std::env::var_os("SONA_BENCH_CAPTURE_FRAME")
-            .map(std::path::PathBuf::from).filter(|path| path.is_file());
+        let _perf_dx = crate::perf::DX_DRAW.enter();
+        static CAPTURE_PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+        let capture_request = CAPTURE_PATH
+            .get_or_init(|| std::env::var_os("SONA_BENCH_CAPTURE_FRAME").map(std::path::PathBuf::from))
+            .as_ref()
+            .filter(|path| path.is_file());
         let damage = if self.needs_full_redraw || capture_request.is_some() { SceneDamage::Full } else { damage };
         if matches!(damage, SceneDamage::None) {
             return Ok(());
         }
         if scene.paths.is_empty() {
-            self.resources.path_targets = None;
+            self.empty_path_frames = self.empty_path_frames.saturating_add(1);
+            if self.empty_path_frames >= 120 {
+                self.resources.path_targets = None;
+            }
+        } else {
+            self.empty_path_frames = 0;
         }
         let full_rect = RECT {
             left: 0,
@@ -448,22 +462,42 @@ impl DirectXRenderer {
             .then_some(tint)
         });
         for batch in batches {
-            if region.as_ref().is_some_and(|region| !batch.intersects(region)) {
-                continue;
-            }
+            let batch = if let Some(region) = &region {
+                let Some(batch) = batch.trim_to_region(region) else {
+                    continue;
+                };
+                batch
+            } else {
+                batch
+            };
             match batch {
-                PrimitiveBatch::Shadows(shadows) => self.draw_shadows(shadows),
-                PrimitiveBatch::Quads(quads) => self.draw_quads(quads),
-                PrimitiveBatch::Paths(paths) => self.draw_paths(paths, region, scissor, mask_tint),
+                PrimitiveBatch::Shadows(shadows) => {
+                    let _perf = crate::perf::DX_SHADOWS.enter();
+                    self.draw_shadows(shadows)
+                }
+                PrimitiveBatch::Quads(quads) => {
+                    let _perf = crate::perf::DX_QUADS.enter();
+                    self.draw_quads(quads)
+                }
+                PrimitiveBatch::Paths(paths) => {
+                    let _perf = crate::perf::DX_PATHS.enter();
+                    self.draw_paths(paths, region, scissor, mask_tint)
+                }
                 PrimitiveBatch::Underlines(underlines) => self.draw_underlines(underlines),
                 PrimitiveBatch::MonochromeSprites {
                     texture_id,
                     sprites,
-                } => self.draw_monochrome_sprites(texture_id, sprites),
+                } => {
+                    let _perf = crate::perf::DX_MONO.enter();
+                    self.draw_monochrome_sprites(texture_id, sprites)
+                }
                 PrimitiveBatch::PolychromeSprites {
                     texture_id,
                     sprites,
-                } => self.draw_polychrome_sprites(texture_id, sprites),
+                } => {
+                    let _perf = crate::perf::DX_POLY.enter();
+                    self.draw_polychrome_sprites(texture_id, sprites)
+                }
                 PrimitiveBatch::Surfaces(surfaces) => self.draw_surfaces(surfaces),
             }.with_context(|| format!("scene too large: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
                     scene.paths.len(),
@@ -715,23 +749,25 @@ impl DirectXRenderer {
         // batch combines different draw orders, we perform a single copy
         // for a minimal spanning rect.
         let mask_tint = mask_tint.unwrap_or_default();
-        let sprites = if paths.last().unwrap().order == first.order {
-            paths
-                .iter()
-                .map(|path| PathSprite {
-                    bounds: path.clipped_bounds(),
-                    target_origin: origin,
-                    mask_tint,
-                })
-                .collect::<Vec<_>>()
+        self.path_sprites.clear();
+        if paths.last().unwrap().order == first.order {
+            self.path_sprites.extend(paths.iter().map(|path| PathSprite {
+                bounds: path.clipped_bounds(),
+                target_origin: origin,
+                mask_tint,
+            }));
         } else {
-            vec![PathSprite { bounds, target_origin: origin, mask_tint }]
-        };
+            self.path_sprites.push(PathSprite {
+                bounds,
+                target_origin: origin,
+                mask_tint,
+            });
+        }
 
         self.pipelines.path_sprite_pipeline.update_buffer(
             &self.devices.device,
             &self.devices.device_context,
-            &sprites,
+            &self.path_sprites,
         )?;
 
         // Draw the sprites with the path texture
@@ -741,7 +777,7 @@ impl DirectXRenderer {
             &resources.viewport,
             &self.globals.global_params_buffer,
             &self.globals.sampler,
-            sprites.len() as u32,
+            self.path_sprites.len() as u32,
         )?;
         // The same texture can be the destination of the next path resolve.
         unsafe {

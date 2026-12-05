@@ -1,6 +1,6 @@
 use super::{Body, Packet, Preferences, ProfileConsent, SharedTrack};
 use crate::{
-    Desk,
+    core::app::Desk,
     library::{ProfileImageBytes, unix_time_ms},
 };
 use anyhow::{Context as _, Result, ensure};
@@ -30,7 +30,7 @@ pub(crate) struct SongNote {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highlight: Option<SongHighlight>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub waveform: Option<Arc<crate::engine::Waveform>>,
+    pub waveform: Option<Arc<crate::playback::engine::Waveform>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,10 +56,13 @@ impl SongNote {
             && self.track.video.is_some()
             && self.text.chars().count() <= NOTE_LIMIT
             && self.text.chars().all(|c| !c.is_control() || c == '\n')
-            && self.highlight.is_none_or(|range| range.valid(self.track.duration))
+            && self
+                .highlight
+                .is_none_or(|range| range.valid(self.track.duration))
             && self.waveform.as_ref().is_none_or(|waveform| {
-                self.highlight.is_some_and(|range| range.end_ms <= waveform.duration_ms)
-                    && waveform.peaks.len() == crate::engine::WAVEFORM_BARS
+                self.highlight
+                    .is_some_and(|range| range.end_ms <= waveform.duration_ms)
+                    && waveform.peaks.len() == crate::playback::engine::WAVEFORM_BARS
                     && u64::from(waveform.duration_ms) <= u64::from(self.track.duration) * 1_000
             })
     }
@@ -452,7 +455,7 @@ impl Desk {
         if ready.is_empty() {
             return;
         }
-        let unread = !matches!(self.dialog, Some(crate::Dialog::Notifications));
+        let unread = !matches!(self.dialog, Some(crate::core::app::Dialog::Notifications));
         let inbox: Vec<_> = ready
             .iter()
             .filter_map(|key| {
@@ -602,9 +605,9 @@ mod tests {
                 start_ms: 60_550,
                 end_ms: 68_725,
             }),
-            waveform: Some(Arc::new(crate::engine::Waveform {
+            waveform: Some(Arc::new(crate::playback::engine::Waveform {
                 duration_ms: 180_000,
-                peaks: vec![180; crate::engine::WAVEFORM_BARS],
+                peaks: vec![180; crate::playback::engine::WAVEFORM_BARS],
             })),
         };
         let pending = PendingShare::new(

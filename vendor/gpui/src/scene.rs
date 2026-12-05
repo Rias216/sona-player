@@ -23,13 +23,13 @@ pub(crate) type DrawOrder = u32;
 #[derive(Default)]
 pub(crate) struct Scene {
     pub(crate) paint_operations: Vec<PaintOperation>,
+    operation_indices: [Vec<usize>; PrimitiveKind::Surface as usize + 1],
+    sort_order: Vec<usize>,
     primitive_bounds: BoundsTree<ScaledPixels>,
     layer_stack: Vec<DrawOrder>,
     pub(crate) shadows: Vec<Shadow>,
     pub(crate) quads: Vec<Quad>,
     pub(crate) paths: Vec<Path<ScaledPixels>>,
-    // Paths are sorted for drawing; replay operations refer to insertion IDs.
-    path_indices: Vec<usize>,
     pub(crate) underlines: Vec<Underline>,
     pub(crate) monochrome_sprites: Vec<MonochromeSprite>,
     pub(crate) polychrome_sprites: Vec<PolychromeSprite>,
@@ -39,10 +39,12 @@ pub(crate) struct Scene {
 impl Scene {
     pub fn clear(&mut self) {
         self.paint_operations.clear();
+        for indices in &mut self.operation_indices {
+            indices.clear();
+        }
         self.primitive_bounds.clear();
         self.layer_stack.clear();
         self.paths.clear();
-        self.path_indices.clear();
         self.shadows.clear();
         self.quads.clear();
         self.underlines.clear();
@@ -148,7 +150,7 @@ impl Scene {
     }
 
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
-        let mut primitive = primitive.into();
+        let primitive = primitive.into();
         let clipped_bounds = primitive
             .bounds()
             .intersect(&primitive.content_mask().bounds);
@@ -162,53 +164,60 @@ impl Scene {
             .last()
             .copied()
             .unwrap_or_else(|| self.primitive_bounds.insert(clipped_bounds));
-        if let Primitive::Path(mut path) = primitive {
-            path.order = order;
-            path.id = PathId(self.paths.len());
-            self.paint_operations.push(PaintOperation::Path(path.id));
-            self.paths.push(path);
-            return;
-        }
-        match &mut primitive {
-            Primitive::Shadow(shadow) => {
+        let (kind, operation) = match primitive {
+            Primitive::Shadow(mut shadow) => {
+                let operation = PaintOperation::Shadow(self.shadows.len());
                 shadow.order = order;
-                self.shadows.push(shadow.clone());
+                self.shadows.push(shadow);
+                (PrimitiveKind::Shadow, operation)
             }
-            Primitive::Quad(quad) => {
+            Primitive::Quad(mut quad) => {
+                let operation = PaintOperation::Quad(self.quads.len());
                 quad.order = order;
-                self.quads.push(quad.clone());
+                self.quads.push(quad);
+                (PrimitiveKind::Quad, operation)
             }
-            Primitive::Path(_) => unreachable!(),
-            Primitive::Underline(underline) => {
+            Primitive::Path(mut path) => {
+                let operation = PaintOperation::Path(self.paths.len());
+                path.order = order;
+                self.paths.push(path);
+                (PrimitiveKind::Path, operation)
+            }
+            Primitive::Underline(mut underline) => {
+                let operation = PaintOperation::Underline(self.underlines.len());
                 underline.order = order;
-                self.underlines.push(underline.clone());
+                self.underlines.push(underline);
+                (PrimitiveKind::Underline, operation)
             }
-            Primitive::MonochromeSprite(sprite) => {
+            Primitive::MonochromeSprite(mut sprite) => {
+                let operation = PaintOperation::MonochromeSprite(self.monochrome_sprites.len());
                 sprite.order = order;
-                self.monochrome_sprites.push(sprite.clone());
+                self.monochrome_sprites.push(sprite);
+                (PrimitiveKind::MonochromeSprite, operation)
             }
-            Primitive::PolychromeSprite(sprite) => {
+            Primitive::PolychromeSprite(mut sprite) => {
+                let operation = PaintOperation::PolychromeSprite(self.polychrome_sprites.len());
                 sprite.order = order;
-                self.polychrome_sprites.push(sprite.clone());
+                self.polychrome_sprites.push(sprite);
+                (PrimitiveKind::PolychromeSprite, operation)
             }
-            Primitive::Surface(surface) => {
+            Primitive::Surface(mut surface) => {
+                let operation = PaintOperation::Surface(self.surfaces.len());
                 surface.order = order;
-                self.surfaces.push(surface.clone());
+                self.surfaces.push(surface);
+                (PrimitiveKind::Surface, operation)
             }
-        }
-        self.paint_operations
-            .push(PaintOperation::Primitive(primitive));
+        };
+        self.operation_indices[kind as usize].push(self.paint_operations.len());
+        self.paint_operations.push(operation);
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
         for operation in &prev_scene.paint_operations[range] {
             match operation {
-                PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
-                PaintOperation::Path(id) => {
-                    self.insert_primitive(prev_scene.paths[prev_scene.path_indices[id.0]].clone())
-                }
                 PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
                 PaintOperation::EndLayer => self.pop_layer(),
+                _ => self.insert_primitive(operation.primitive(prev_scene)),
             }
         }
     }
@@ -231,10 +240,6 @@ impl Scene {
 
         for operation in &source.paint_operations {
             let mut primitive = match operation {
-                PaintOperation::Primitive(primitive) => primitive.clone(),
-                PaintOperation::Path(id) => {
-                    Primitive::Path(source.paths[source.path_indices[id.0]].clone())
-                }
                 PaintOperation::StartLayer(bounds) => {
                     self.push_layer(project(*bounds).intersect(&clip));
                     continue;
@@ -243,6 +248,7 @@ impl Scene {
                     self.pop_layer();
                     continue;
                 }
+                _ => operation.primitive(source),
             };
             let (bounds, mask) = match &mut primitive {
                 Primitive::Shadow(shadow) => {
@@ -292,19 +298,33 @@ impl Scene {
     }
 
     pub fn finish(&mut self) {
-        self.shadows.sort_by_key(|shadow| shadow.order);
-        self.quads.sort_by_key(|quad| quad.order);
-        self.paths.sort_by_key(|path| path.order);
-        self.path_indices.resize(self.paths.len(), 0);
-        for (index, path) in self.paths.iter().enumerate() {
-            self.path_indices[path.id.0] = index;
+        // Sort indices so replay and upload share one copy of each primitive.
+        // The insertion index breaks ties in the same order as a stable sort.
+        macro_rules! order_primitives {
+            ($items:ident, $kind:ident, $key:expr) => {
+                sort_primitives(
+                    &mut self.$items,
+                    &mut self.operation_indices[PrimitiveKind::$kind as usize],
+                    &mut self.paint_operations,
+                    &mut self.sort_order,
+                    $key,
+                    PaintOperation::$kind,
+                );
+            };
         }
-        self.underlines.sort_by_key(|underline| underline.order);
-        self.monochrome_sprites
-            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
-        self.polychrome_sprites
-            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
-        self.surfaces.sort_by_key(|surface| surface.order);
+        order_primitives!(shadows, Shadow, |item| item.order);
+        order_primitives!(quads, Quad, |item| item.order);
+        order_primitives!(paths, Path, |item| item.order);
+        order_primitives!(underlines, Underline, |item| item.order);
+        order_primitives!(monochrome_sprites, MonochromeSprite, |item| (
+            item.order,
+            item.tile.tile_id
+        ));
+        order_primitives!(polychrome_sprites, PolychromeSprite, |item| (
+            item.order,
+            item.tile.tile_id
+        ));
+        order_primitives!(surfaces, Surface, |item| item.order);
     }
 
     #[cfg_attr(
@@ -361,10 +381,62 @@ pub(crate) enum PrimitiveKind {
 }
 
 pub(crate) enum PaintOperation {
-    Primitive(Primitive),
-    Path(PathId),
+    Shadow(usize),
+    Quad(usize),
+    Path(usize),
+    Underline(usize),
+    MonochromeSprite(usize),
+    PolychromeSprite(usize),
+    Surface(usize),
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,
+}
+
+impl PaintOperation {
+    fn primitive(&self, scene: &Scene) -> Primitive {
+        match *self {
+            Self::Shadow(index) => scene.shadows[index].clone().into(),
+            Self::Quad(index) => scene.quads[index].clone().into(),
+            Self::Path(index) => scene.paths[index].clone().into(),
+            Self::Underline(index) => scene.underlines[index].clone().into(),
+            Self::MonochromeSprite(index) => scene.monochrome_sprites[index].clone().into(),
+            Self::PolychromeSprite(index) => scene.polychrome_sprites[index].clone().into(),
+            Self::Surface(index) => scene.surfaces[index].clone().into(),
+            Self::StartLayer(_) | Self::EndLayer => unreachable!("layers are handled during replay"),
+        }
+    }
+}
+
+fn sort_primitives<T, K: Ord>(
+    items: &mut [T],
+    operation_indices: &mut [usize],
+    operations: &mut [PaintOperation],
+    sort_order: &mut Vec<usize>,
+    key: impl Fn(&T) -> K,
+    operation: impl Fn(usize) -> PaintOperation,
+) {
+    if items.is_sorted_by_key(&key) {
+        return;
+    }
+    sort_order.clear();
+    sort_order.extend(0..items.len());
+    sort_order.sort_unstable_by_key(|&index| (key(&items[index]), index));
+    for (new, &old) in sort_order.iter().enumerate() {
+        operations[operation_indices[old]] = operation(new);
+    }
+    for start in 0..items.len() {
+        let mut index = start;
+        loop {
+            let next = sort_order[index];
+            sort_order[index] = index;
+            if next == start {
+                break;
+            }
+            items.swap(index, next);
+            operation_indices.swap(index, next);
+            index = next;
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -391,12 +463,23 @@ impl SceneDamage {
 impl PaintOperation {
     fn same_paint(&self, other: &Self, scene: &Scene, previous: &Scene) -> bool {
         match (self, other) {
-            (Self::Primitive(a), Self::Primitive(b)) => a == b,
+            (Self::Quad(a), Self::Quad(b)) => scene.quads[*a] == previous.quads[*b],
+            (Self::Shadow(a), Self::Shadow(b)) => scene.shadows[*a] == previous.shadows[*b],
+            (Self::Underline(a), Self::Underline(b)) => {
+                scene.underlines[*a] == previous.underlines[*b]
+            }
+            (Self::MonochromeSprite(a), Self::MonochromeSprite(b)) => {
+                scene.monochrome_sprites[*a] == previous.monochrome_sprites[*b]
+            }
+            (Self::PolychromeSprite(a), Self::PolychromeSprite(b)) => {
+                scene.polychrome_sprites[*a] == previous.polychrome_sprites[*b]
+            }
+            (Self::Surface(a), Self::Surface(b)) => scene.surfaces[*a] == previous.surfaces[*b],
             (Self::StartLayer(a), Self::StartLayer(b)) => a == b,
             (Self::EndLayer, Self::EndLayer) => true,
             (Self::Path(a), Self::Path(b)) => {
-                let a = &scene.paths[scene.path_indices[a.0]];
-                let b = &previous.paths[previous.path_indices[b.0]];
+                let a = &scene.paths[*a];
+                let b = &previous.paths[*b];
                 a.order == b.order && a.bounds == b.bounds && a.content_mask == b.content_mask
                     && a.color == b.color && a.vertices == b.vertices
             }
@@ -405,13 +488,29 @@ impl PaintOperation {
     }
 
     fn damage(&self, scene: &Scene) -> SceneDamage {
-        let bounds = match self {
-            Self::Path(id) => scene.paths[scene.path_indices[id.0]].clipped_bounds(),
-            Self::Primitive(primitive) => match primitive {
-                Primitive::Shadow(shadow) => shadow.painted_bounds(),
-                Primitive::MonochromeSprite(sprite) => sprite.painted_bounds(),
-                _ => primitive.bounds().intersect(&primitive.content_mask().bounds),
-            },
+        let clip = |bounds: Bounds<ScaledPixels>, mask: &ContentMask<ScaledPixels>| {
+            bounds.intersect(&mask.bounds)
+        };
+        let bounds = match *self {
+            Self::Path(index) => scene.paths[index].clipped_bounds(),
+            Self::Shadow(index) => scene.shadows[index].painted_bounds(),
+            Self::MonochromeSprite(index) => scene.monochrome_sprites[index].painted_bounds(),
+            Self::Quad(index) => {
+                let item = &scene.quads[index];
+                clip(item.bounds, &item.content_mask)
+            }
+            Self::Underline(index) => {
+                let item = &scene.underlines[index];
+                clip(item.bounds, &item.content_mask)
+            }
+            Self::PolychromeSprite(index) => {
+                let item = &scene.polychrome_sprites[index];
+                clip(item.bounds, &item.content_mask)
+            }
+            Self::Surface(index) => {
+                let item = &scene.surfaces[index];
+                clip(item.bounds, &item.content_mask)
+            }
             Self::StartLayer(_) | Self::EndLayer => return SceneDamage::Full,
         };
         if bounds.is_empty() {
@@ -677,25 +776,50 @@ pub(crate) enum PrimitiveBatch<'a> {
 }
 
 #[cfg(target_os = "windows")]
-impl PrimitiveBatch<'_> {
-    pub(crate) fn intersects(&self, region: &Bounds<ScaledPixels>) -> bool {
+impl<'a> PrimitiveBatch<'a> {
+    pub(crate) fn trim_to_region(self, region: &Bounds<ScaledPixels>) -> Option<Self> {
         let intersects = |bounds: &Bounds<ScaledPixels>, mask: &ContentMask<ScaledPixels>| {
             region.intersects(bounds) && region.intersects(&mask.bounds)
         };
-        match self {
-            Self::Shadows(items) => items.iter().any(|item| region.intersects(&item.painted_bounds())),
-            Self::Quads(items) => items.iter().any(|item| intersects(&item.bounds, &item.content_mask)),
-            Self::Paths(items) => items.iter().any(|item| intersects(&item.bounds, &item.content_mask)),
-            Self::Underlines(items) => items.iter().any(|item| intersects(&item.bounds, &item.content_mask)),
-            Self::MonochromeSprites { sprites, .. } => sprites.iter().any(|item| {
-                region.intersects(&item.content_mask.bounds) && region.intersects(&item.painted_bounds())
-            }),
-            Self::PolychromeSprites { sprites, .. } => {
-                sprites.iter().any(|item| intersects(&item.bounds, &item.content_mask))
-            }
-            Self::Surfaces(items) => items.iter().any(|item| intersects(&item.bounds, &item.content_mask)),
-        }
+        Some(match self {
+            Self::Shadows(items) => Self::Shadows(visible_span(items, |item| {
+                region.intersects(&item.painted_bounds())
+            })?),
+            Self::Quads(items) => Self::Quads(visible_span(items, |item| {
+                intersects(&item.bounds, &item.content_mask)
+            })?),
+            Self::Paths(items) => Self::Paths(visible_span(items, |item| {
+                intersects(&item.bounds, &item.content_mask)
+            })?),
+            Self::Underlines(items) => Self::Underlines(visible_span(items, |item| {
+                intersects(&item.bounds, &item.content_mask)
+            })?),
+            Self::MonochromeSprites { texture_id, sprites } => Self::MonochromeSprites {
+                texture_id,
+                sprites: visible_span(sprites, |item| {
+                    region.intersects(&item.content_mask.bounds)
+                        && region.intersects(&item.painted_bounds())
+                })?,
+            },
+            Self::PolychromeSprites { texture_id, sprites } => Self::PolychromeSprites {
+                texture_id,
+                sprites: visible_span(sprites, |item| intersects(&item.bounds, &item.content_mask))?,
+            },
+            Self::Surfaces(items) => Self::Surfaces(visible_span(items, |item| {
+                intersects(&item.bounds, &item.content_mask)
+            })?),
+        })
     }
+}
+
+#[cfg(target_os = "windows")]
+fn visible_span<T>(items: &[T], intersects: impl Fn(&T) -> bool) -> Option<&[T]> {
+    // Keep an ordered, contiguous slice for the instance upload. The scissor
+    // handles any gaps inside the span.
+    let first = items.iter().position(&intersects)?;
+    let last = items[first + 1..].iter().rposition(intersects);
+    let end = last.map_or(first + 1, |last| first + last + 2);
+    Some(&items[first..end])
 }
 
 #[derive(Default, Debug, Clone)]
@@ -955,14 +1079,10 @@ impl From<PaintSurface> for Primitive {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct PathId(pub(crate) usize);
-
 /// A line made up of a series of vertices and control points.
 #[derive(Clone, Debug)]
 #[cfg_attr(target_os = "windows", derive(PartialEq))]
 pub struct Path<P: Clone + Debug + Default + PartialEq> {
-    pub(crate) id: PathId,
     pub(crate) order: DrawOrder,
     pub(crate) bounds: Bounds<P>,
     pub(crate) content_mask: ContentMask<P>,
@@ -977,7 +1097,6 @@ impl Path<Pixels> {
     /// Create a new path with the given starting point.
     pub fn new(start: Point<Pixels>) -> Self {
         Self {
-            id: PathId(0),
             order: DrawOrder::default(),
             vertices: Vec::new(),
             start,
@@ -1009,7 +1128,6 @@ impl Path<Pixels> {
 
     fn scaled_with_vertices(&self, factor: f32, vertices: Vec<PathVertex<ScaledPixels>>) -> Path<ScaledPixels> {
         Path {
-            id: self.id,
             order: self.order,
             bounds: self.bounds.scale(factor),
             content_mask: self.content_mask.scale(factor),

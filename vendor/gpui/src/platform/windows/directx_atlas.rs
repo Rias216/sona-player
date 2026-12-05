@@ -1,6 +1,7 @@
 use collections::FxHashMap;
 use etagere::BucketedAtlasAllocator;
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Graphics::{
     Direct3D11::{
         D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
@@ -11,17 +12,20 @@ use windows::Win32::Graphics::{
 
 use crate::{
     AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, DevicePixels, PlatformAtlas,
-    Point, Size, platform::AtlasTextureList,
+    Point, RenderGlyphParams, Size, TextSystem, platform::AtlasTextureList,
 };
 
-pub(crate) struct DirectXAtlas(Mutex<DirectXAtlasState>);
+pub(crate) struct DirectXAtlas {
+    state: Mutex<DirectXAtlasState>,
+    clear_epoch: AtomicU64,
+}
 
 struct DirectXAtlasState {
     device: ID3D11Device,
     device_context: ID3D11DeviceContext,
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
-    tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+    tiles_by_key: FxHashMap<AtlasKey, Option<(AtlasTile, Point<DevicePixels>)>>,
 }
 
 struct DirectXAtlasTexture {
@@ -35,20 +39,23 @@ struct DirectXAtlasTexture {
 
 impl DirectXAtlas {
     pub(crate) fn new(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Self {
-        DirectXAtlas(Mutex::new(DirectXAtlasState {
-            device: device.clone(),
-            device_context: device_context.clone(),
-            monochrome_textures: Default::default(),
-            polychrome_textures: Default::default(),
-            tiles_by_key: Default::default(),
-        }))
+        Self {
+            state: Mutex::new(DirectXAtlasState {
+                device: device.clone(),
+                device_context: device_context.clone(),
+                monochrome_textures: Default::default(),
+                polychrome_textures: Default::default(),
+                tiles_by_key: Default::default(),
+            }),
+            clear_epoch: AtomicU64::new(0),
+        }
     }
 
     pub(crate) fn get_texture_view(
         &self,
         id: AtlasTextureId,
     ) -> [Option<ID3D11ShaderResourceView>; 1] {
-        let lock = self.0.lock();
+        let lock = self.state.lock();
         let tex = lock.texture(id);
         tex.view.clone()
     }
@@ -58,12 +65,13 @@ impl DirectXAtlas {
         device: &ID3D11Device,
         device_context: &ID3D11DeviceContext,
     ) {
-        let mut lock = self.0.lock();
+        let mut lock = self.state.lock();
         lock.device = device.clone();
         lock.device_context = device_context.clone();
         lock.monochrome_textures = AtlasTextureList::default();
         lock.polychrome_textures = AtlasTextureList::default();
         lock.tiles_by_key.clear();
+        self.clear_epoch.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -75,21 +83,41 @@ impl PlatformAtlas for DirectXAtlas {
             Option<(Size<DevicePixels>, std::borrow::Cow<'a, [u8]>)>,
         >,
     ) -> anyhow::Result<Option<AtlasTile>> {
-        let mut lock = self.0.lock();
-        if let Some(tile) = lock.tiles_by_key.get(key) {
-            Ok(Some(tile.clone()))
-        } else {
-            let Some((size, bytes)) = build()? else {
-                return Ok(None);
-            };
-            let tile = lock
-                .allocate(size, key.texture_kind())
-                .ok_or_else(|| anyhow::anyhow!("failed to allocate"))?;
-            let texture = lock.texture(tile.texture_id);
-            texture.upload(&lock.device_context, tile.bounds, &bytes);
-            lock.tiles_by_key.insert(key.clone(), tile.clone());
-            Ok(Some(tile))
+        let mut lock = self.state.lock();
+        if let Some(entry) = lock.tiles_by_key.get(key) {
+            return Ok(entry.as_ref().map(|(tile, _)| tile.clone()));
         }
+        let Some((size, bytes)) = build()? else {
+            return Ok(None);
+        };
+        let tile = lock.upload_tile(size, key.texture_kind(), &bytes)?;
+        lock.tiles_by_key
+            .insert(key.clone(), Some((tile.clone(), Point::default())));
+        Ok(Some(tile))
+    }
+
+    fn get_or_insert_glyph(
+        &self,
+        params: &RenderGlyphParams,
+        text_system: &TextSystem,
+    ) -> anyhow::Result<Option<(AtlasTile, Point<DevicePixels>)>> {
+        let key = AtlasKey::Glyph(params.clone());
+        let mut lock = self.state.lock();
+        if let Some(entry) = lock.tiles_by_key.get(&key) {
+            crate::perf::ATLAS_GLYPH_HIT.inc();
+            return Ok(entry.clone());
+        }
+        let _perf_miss = crate::perf::ATLAS_GLYPH_MISS.enter();
+        let bounds = text_system.raster_bounds(params)?;
+        let entry = if bounds.is_empty() {
+            None
+        } else {
+            let (size, bytes) = text_system.rasterize_glyph(params, bounds)?;
+            let tile = lock.upload_tile(size, key.texture_kind(), &bytes)?;
+            Some((tile, bounds.origin))
+        };
+        lock.tiles_by_key.insert(key, entry.clone());
+        Ok(entry)
     }
 
     fn replace_image(
@@ -99,8 +127,8 @@ impl PlatformAtlas for DirectXAtlas {
         changed: Bounds<DevicePixels>,
         pixels: &[u8],
     ) -> Option<AtlasTile> {
-        let lock = self.0.lock();
-        let tile = lock.tiles_by_key.get(key)?;
+        let lock = self.state.lock();
+        let (tile, _) = lock.tiles_by_key.get(key)?.as_ref()?;
         if tile.bounds.size != size {
             return None;
         }
@@ -120,9 +148,12 @@ impl PlatformAtlas for DirectXAtlas {
     }
 
     fn remove(&self, key: &AtlasKey) {
-        let mut lock = self.0.lock();
+        if matches!(key, AtlasKey::Glyph(_)) {
+            self.clear_epoch.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut lock = self.state.lock();
 
-        let Some(tile) = lock.tiles_by_key.remove(key) else {
+        let Some(Some((tile, _))) = lock.tiles_by_key.remove(key) else {
             return;
         };
         let id = tile.texture_id;
@@ -146,9 +177,27 @@ impl PlatformAtlas for DirectXAtlas {
             }
         }
     }
+
+    fn clear_epoch(&self) -> u64 {
+        self.clear_epoch.load(Ordering::Relaxed)
+    }
 }
 
 impl DirectXAtlasState {
+    fn upload_tile(
+        &mut self,
+        size: Size<DevicePixels>,
+        kind: AtlasTextureKind,
+        pixels: &[u8],
+    ) -> anyhow::Result<AtlasTile> {
+        let tile = self
+            .allocate(size, kind)
+            .ok_or_else(|| anyhow::anyhow!("failed to allocate"))?;
+        self.texture(tile.texture_id)
+            .upload(&self.device_context, tile.bounds, pixels);
+        Ok(tile)
+    }
+
     fn allocate(
         &mut self,
         size: Size<DevicePixels>,
@@ -188,7 +237,22 @@ impl DirectXAtlasState {
             width: DevicePixels(16384),
             height: DevicePixels(16384),
         };
-        let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
+        let min_size = min_size.min(&MAX_ATLAS_SIZE);
+        let size = if min_size.width > DEFAULT_ATLAS_SIZE.width
+            || min_size.height > DEFAULT_ATLAS_SIZE.height
+        {
+            // Oversized artwork already needs a new page. Keep its short side
+            // close to the artwork height or width, with space for filtering.
+            min_size.map(|side| {
+                if side < DEFAULT_ATLAS_SIZE.width {
+                    DevicePixels((side.0 / 64 + 1) * 64)
+                } else {
+                    side
+                }
+            })
+        } else {
+            DEFAULT_ATLAS_SIZE
+        };
         let pixel_format;
         let bind_flag;
         let bytes_per_pixel;

@@ -7,6 +7,7 @@ use lyon::path::{ArcFlags, Polygon};
 use lyon::tessellation::{
     BuffersBuilder, FillTessellator, FillVertex, StrokeTessellator, StrokeVertex, VertexBuffers,
 };
+use std::cell::RefCell;
 
 pub use lyon::math::Transform;
 pub use lyon::tessellation::{FillOptions, FillRule, StrokeOptions};
@@ -242,6 +243,7 @@ impl PathBuilder {
     /// Builds into a [`Path`].
     #[inline]
     pub fn build(self) -> Result<Path<Pixels>, Error> {
+        let _perf_lyon = crate::perf::LYON_BUILD.enter();
         let path = if let Some(transform) = self.transform {
             self.raw.build().transformed(&transform)
         } else {
@@ -258,18 +260,18 @@ impl PathBuilder {
         path: &lyon::path::Path,
         options: &FillOptions,
     ) -> Result<Path<Pixels>, Error> {
-        // Will contain the result of the tessellation.
-        let mut buf: VertexBuffers<lyon::math::Point, u16> = VertexBuffers::new();
-        let mut tessellator = FillTessellator::new();
-
-        // Compute the tessellation.
-        tessellator.tessellate_path(
-            path,
-            options,
-            &mut BuffersBuilder::new(&mut buf, |vertex: FillVertex| vertex.position()),
-        )?;
-
-        Ok(Self::build_path(buf))
+        TESSELLATION_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            let TessellationScratch { fill, buf, .. } = &mut *scratch;
+            buf.vertices.clear();
+            buf.indices.clear();
+            fill.tessellate_path(
+                path,
+                options,
+                &mut BuffersBuilder::new(buf, |vertex: FillVertex| vertex.position()),
+            )?;
+            Ok(Self::build_path_ref(buf))
+        })
     }
 
     fn tessellate_stroke(
@@ -277,6 +279,7 @@ impl PathBuilder {
         path: &lyon::path::Path,
         options: &StrokeOptions,
     ) -> Result<Path<Pixels>, Error> {
+        let dashed;
         let path = if let Some(dash_array) = dash_array {
             let measurements = lyon::algorithms::measure::PathMeasurements::from_path(path, 0.01);
             let mut sampler = measurements
@@ -299,27 +302,32 @@ impl PathBuilder {
                 dash_index += 1;
             }
 
-            &builder.build()
+            dashed = builder.build();
+            &dashed
         } else {
             path
         };
 
-        // Will contain the result of the tessellation.
-        let mut buf: VertexBuffers<lyon::math::Point, u16> = VertexBuffers::new();
-        let mut tessellator = StrokeTessellator::new();
-
-        // Compute the tessellation.
-        tessellator.tessellate_path(
-            path,
-            options,
-            &mut BuffersBuilder::new(&mut buf, |vertex: StrokeVertex| vertex.position()),
-        )?;
-
-        Ok(Self::build_path(buf))
+        TESSELLATION_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            let TessellationScratch { stroke, buf, .. } = &mut *scratch;
+            buf.vertices.clear();
+            buf.indices.clear();
+            stroke.tessellate_path(
+                path,
+                options,
+                &mut BuffersBuilder::new(buf, |vertex: StrokeVertex| vertex.position()),
+            )?;
+            Ok(Self::build_path_ref(buf))
+        })
     }
 
     /// Builds a [`Path`] from a [`lyon::tessellation::VertexBuffers`].
     pub fn build_path(buf: VertexBuffers<lyon::math::Point, u16>) -> Path<Pixels> {
+        Self::build_path_ref(&buf)
+    }
+
+    fn build_path_ref(buf: &VertexBuffers<lyon::math::Point, u16>) -> Path<Pixels> {
         if buf.vertices.is_empty() {
             return Path::new(Point::default());
         }
@@ -345,4 +353,18 @@ impl PathBuilder {
 
         path
     }
+}
+
+struct TessellationScratch {
+    fill: FillTessellator,
+    stroke: StrokeTessellator,
+    buf: VertexBuffers<lyon::math::Point, u16>,
+}
+
+thread_local! {
+    static TESSELLATION_SCRATCH: RefCell<TessellationScratch> = RefCell::new(TessellationScratch {
+        fill: FillTessellator::new(),
+        stroke: StrokeTessellator::new(),
+        buf: VertexBuffers::new(),
+    });
 }

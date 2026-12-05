@@ -17,7 +17,7 @@ use std::{
 use util::ResultExt;
 
 impl Element for &'static str {
-    type RequestLayoutState = TextLayout;
+    type RequestLayoutState = FrameTextLayout;
     type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
@@ -35,9 +35,7 @@ impl Element for &'static str {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut state = TextLayout::default();
-        let layout_id = state.layout(SharedString::from(*self), None, window, cx);
-        (layout_id, state)
+        FrameTextLayout::layout(SharedString::from(*self), window, cx)
     }
 
     fn prepaint(
@@ -46,10 +44,10 @@ impl Element for &'static str {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         text_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut App,
     ) {
-        text_layout.prepaint(bounds, self)
+        text_layout.prepaint(bounds, self, window)
     }
 
     fn paint(
@@ -57,7 +55,7 @@ impl Element for &'static str {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         _bounds: Bounds<Pixels>,
-        text_layout: &mut TextLayout,
+        text_layout: &mut Self::RequestLayoutState,
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
@@ -83,7 +81,7 @@ impl IntoElement for String {
 }
 
 impl Element for SharedString {
-    type RequestLayoutState = TextLayout;
+    type RequestLayoutState = FrameTextLayout;
     type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
@@ -101,9 +99,7 @@ impl Element for SharedString {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut state = TextLayout::default();
-        let layout_id = state.layout(self.clone(), None, window, cx);
-        (layout_id, state)
+        FrameTextLayout::layout(self.clone(), window, cx)
     }
 
     fn prepaint(
@@ -112,10 +108,10 @@ impl Element for SharedString {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         text_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut App,
     ) {
-        text_layout.prepaint(bounds, self.as_ref())
+        text_layout.prepaint(bounds, self.as_ref(), window)
     }
 
     fn paint(
@@ -307,18 +303,496 @@ impl IntoElement for StyledText {
     }
 }
 
+/// Arena-backed frame-local state for plain string text elements (`&'static str` / `SharedString`).
+pub struct FrameTextLayout(u32);
+
+#[doc(hidden)]
+#[derive(Clone)]
+pub(crate) struct FrameTextStyle {
+    pub(crate) font: crate::Font,
+    pub(crate) font_size: Pixels,
+    pub(crate) line_height: Pixels,
+    pub(crate) white_space: WhiteSpace,
+    pub(crate) text_overflow: Option<TextOverflow>,
+    pub(crate) line_clamp: Option<usize>,
+    pub(crate) shape_hash: u64,
+}
+
+impl FrameTextStyle {
+    pub(crate) fn from_text_style(style: &TextStyle, rem_size: Pixels) -> Self {
+        let font = style.font();
+        let font_size = style.font_size.to_pixels(rem_size);
+        let line_height = style.line_height.to_pixels(font_size.into(), rem_size);
+        let mut h = 0xcbf29ce484222325u64;
+        for b in font.family.as_bytes() {
+            h = mix_hash(h, u64::from(*b));
+        }
+        h = mix_hash(h, font.weight.0.to_bits() as u64);
+        h = mix_hash(h, font.style as u64);
+        h = mix_hash(h, font_size.0.to_bits() as u64);
+        h = mix_hash(h, line_height.0.to_bits() as u64);
+        h = mix_hash(h, style.white_space as u64);
+        h = mix_hash(h, style.line_clamp.unwrap_or(usize::MAX) as u64);
+        if let Some(TextOverflow::Truncate(s)) = &style.text_overflow {
+            h = mix_hash(h, 1);
+            for b in s.as_bytes() {
+                h = mix_hash(h, u64::from(*b));
+            }
+        }
+        if !font.features.0.is_empty() {
+            h = mix_hash(h, font.features.0.len() as u64);
+        }
+        if let Some(fb) = &font.fallbacks {
+            h = mix_hash(h, fb.0.len() as u64);
+        }
+        Self {
+            font,
+            font_size,
+            line_height,
+            white_space: style.white_space,
+            text_overflow: style.text_overflow.clone(),
+            line_clamp: style.line_clamp,
+            shape_hash: h,
+        }
+    }
+}
+
+#[inline(always)]
+fn mix_hash(h: u64, v: u64) -> u64 {
+    h.rotate_left(5).bitxor(v).wrapping_mul(0x517cc1b727220a95)
+}
+
+use std::ops::BitXor as _;
+
+#[inline]
+pub(crate) fn plain_text_cache_key(
+    text: &str,
+    style: &FrameTextStyle,
+    wrap_width: Option<Pixels>,
+    truncate_width: Option<Pixels>,
+) -> u64 {
+    let mut h = style.shape_hash;
+    for b in text.as_bytes() {
+        h = mix_hash(h, u64::from(*b));
+    }
+    h = mix_hash(h, text.len() as u64);
+    h = mix_hash(
+        h,
+        wrap_width.map_or(u64::MAX, |p| p.0.to_bits() as u64),
+    );
+    h = mix_hash(
+        h,
+        truncate_width.map_or(u64::MAX, |p| p.0.to_bits() as u64),
+    );
+    h
+}
+
+#[doc(hidden)]
+pub struct CachedTextShape {
+    len: usize,
+    single_line_unwrapped: bool,
+    lines: SmallVec<[WrappedLine; 1]>,
+    line_height: Pixels,
+    wrap_width: Option<Pixels>,
+    pub(crate) size: Size<Pixels>,
+}
+
+#[doc(hidden)]
+pub struct PlainTextCacheEntry {
+    text: SharedString,
+    font: crate::Font,
+    font_size_bits: u32,
+    line_height_bits: u32,
+    white_space: WhiteSpace,
+    wrap_width_bits: Option<u32>,
+    truncate_width_bits: Option<u32>,
+    truncation_suffix: Option<SharedString>,
+    line_clamp: Option<usize>,
+    pub(crate) shape: Rc<CachedTextShape>,
+}
+
+impl PlainTextCacheEntry {
+    #[inline]
+    pub(crate) fn matches(
+        &self,
+        text: &str,
+        style: &FrameTextStyle,
+        wrap_width: Option<Pixels>,
+        truncate_width: Option<Pixels>,
+        truncation_suffix: Option<&str>,
+    ) -> bool {
+        self.text.as_ref() == text
+            && self.font_size_bits == style.font_size.0.to_bits()
+            && self.line_height_bits == style.line_height.0.to_bits()
+            && self.white_space == style.white_space
+            && self.wrap_width_bits == wrap_width.map(|p| p.0.to_bits())
+            && self.truncate_width_bits == truncate_width.map(|p| p.0.to_bits())
+            && self.line_clamp == style.line_clamp
+            && self.truncation_suffix.as_ref().map(|s| s.as_ref()) == truncation_suffix
+            && self.font == style.font
+    }
+}
+
+#[doc(hidden)]
+pub struct FrameTextLayoutSlot {
+    pub(crate) shape: Option<Rc<CachedTextShape>>,
+    pub(crate) bounds: Option<Bounds<Pixels>>,
+}
+
+impl FrameTextLayout {
+    fn layout(text: SharedString, window: &mut Window, _cx: &mut App) -> (LayoutId, Self) {
+        let slot = window.alloc_text_layout_slot();
+        let style_slot = window.alloc_frame_text_style();
+        let layout_id = window.request_measured_layout(
+            Default::default(),
+            move |known_dimensions, available_space, window, cx| {
+                let font_gen = cx.text_system().font_generation();
+                if let Some(size) = window.lookup_plain_text_cached(
+                    slot,
+                    style_slot,
+                    font_gen,
+                    &text,
+                    known_dimensions,
+                    available_space,
+                ) {
+                    return size;
+                }
+
+                let style = window.frame_text_style(style_slot).clone();
+                let (wrap_width, truncate_width, truncation_suffix) = measure_params(
+                    style.white_space,
+                    &style.text_overflow,
+                    style.line_clamp,
+                    known_dimensions,
+                    available_space,
+                );
+                let truncation_opt = truncate_width.map(|_| truncation_suffix);
+                let cache_key =
+                    plain_text_cache_key(&text, &style, wrap_width, truncate_width);
+
+                let mut runs = SmallVec::<[TextRun; 1]>::from_elem(
+                    TextRun {
+                        len: text.len(),
+                        font: style.font.clone(),
+                        color: Default::default(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    },
+                    1,
+                );
+                let shape = Rc::new(compute_cached_shape(
+                    &text,
+                    &mut runs,
+                    style.font_size,
+                    style.line_height,
+                    wrap_width,
+                    truncate_width,
+                    truncation_suffix,
+                    style.line_clamp,
+                    window,
+                    cx,
+                ));
+                let size = shape.size;
+                window.insert_plain_text_cache(
+                    font_gen,
+                    cache_key,
+                    PlainTextCacheEntry {
+                        text: text.clone(),
+                        font: style.font,
+                        font_size_bits: style.font_size.0.to_bits(),
+                        line_height_bits: style.line_height.0.to_bits(),
+                        white_space: style.white_space,
+                        wrap_width_bits: wrap_width.map(|p| p.0.to_bits()),
+                        truncate_width_bits: truncate_width.map(|p| p.0.to_bits()),
+                        truncation_suffix: truncation_opt.map(SharedString::new),
+                        line_clamp: style.line_clamp,
+                        shape: Rc::clone(&shape),
+                    },
+                );
+                window.text_layout_slot_mut(slot).shape = Some(shape);
+                size
+            },
+        );
+        (layout_id, Self(slot))
+    }
+
+    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str, window: &mut Window) {
+        let slot = window.text_layout_slot_mut(self.0);
+        if slot.shape.is_none() {
+            panic!("measurement has not been performed on {text}");
+        }
+        slot.bounds = Some(bounds);
+    }
+
+    fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
+        let (shape, bounds) = {
+            let slot = window.text_layout_slot_mut(self.0);
+            let shape = slot
+                .shape
+                .clone()
+                .with_context(|| format!("measurement has not been performed on {text}"))
+                .unwrap();
+            let bounds = slot
+                .bounds
+                .with_context(|| format!("prepaint has not been performed on {text}"))
+                .unwrap();
+            (shape, bounds)
+        };
+        paint_lines_inner(&shape.lines, shape.line_height, true, bounds, window, cx);
+    }
+}
+
 /// The Layout for TextElement. This can be used to map indices to pixels and vice versa.
 #[derive(Default, Clone)]
 pub struct TextLayout(Rc<RefCell<Option<TextLayoutInner>>>);
 
-struct TextLayoutInner {
+#[doc(hidden)]
+pub struct TextLayoutInner {
     len: usize,
     inherits_style: bool,
+    single_line_unwrapped: bool,
     lines: SmallVec<[WrappedLine; 1]>,
     line_height: Pixels,
     wrap_width: Option<Pixels>,
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
+}
+
+#[inline]
+pub(crate) fn cached_shape_size(
+    shape: &CachedTextShape,
+    wrap_width: Option<Pixels>,
+    truncate_width: Option<Pixels>,
+) -> Option<Size<Pixels>> {
+    if wrap_width.is_none()
+        || wrap_width == shape.wrap_width
+        || (shape.single_line_unwrapped
+            && truncate_width.is_none()
+            && wrap_width.is_some_and(|w| w >= shape.size.width))
+    {
+        Some(shape.size)
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub(crate) fn measure_params<'a>(
+    white_space: WhiteSpace,
+    text_overflow: &'a Option<TextOverflow>,
+    line_clamp: Option<usize>,
+    known_dimensions: Size<Option<Pixels>>,
+    available_space: Size<crate::AvailableSpace>,
+) -> (Option<Pixels>, Option<Pixels>, &'a str) {
+    let wrap_width = if white_space == WhiteSpace::Normal {
+        known_dimensions.width.or(match available_space.width {
+            crate::AvailableSpace::Definite(x) => Some(x),
+            _ => None,
+        })
+    } else {
+        None
+    };
+
+    let (truncate_width, truncation_suffix) = if let Some(text_overflow) = text_overflow {
+        let width = known_dimensions.width.or(match available_space.width {
+            crate::AvailableSpace::Definite(x) => match line_clamp {
+                Some(max_lines) => Some(x * max_lines),
+                None => Some(x),
+            },
+            _ => None,
+        });
+
+        match text_overflow {
+            TextOverflow::Truncate(s) => (width, s.as_ref()),
+        }
+    } else {
+        (None, "")
+    };
+
+    (wrap_width, truncate_width, truncation_suffix)
+}
+
+#[inline]
+fn cached_text_size(
+    text_layout: &TextLayoutInner,
+    wrap_width: Option<Pixels>,
+    truncate_width: Option<Pixels>,
+) -> Option<Size<Pixels>> {
+    let size = text_layout.size?;
+    if wrap_width.is_none()
+        || wrap_width == text_layout.wrap_width
+        || (text_layout.single_line_unwrapped
+            && truncate_width.is_none()
+            && wrap_width.is_some_and(|w| w >= size.width))
+    {
+        Some(size)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_cached_shape(
+    text: &SharedString,
+    runs: &mut SmallVec<[TextRun; 1]>,
+    font_size: Pixels,
+    line_height: Pixels,
+    wrap_width: Option<Pixels>,
+    truncate_width: Option<Pixels>,
+    truncation_suffix: &str,
+    line_clamp: Option<usize>,
+    window: &mut Window,
+    cx: &mut App,
+) -> CachedTextShape {
+    let text = if let Some(truncate_width) = truncate_width {
+        let font = runs
+            .first()
+            .map_or_else(|| window.text_style_ref().font(), |run| run.font.clone());
+        let mut line_wrapper = cx.text_system().line_wrapper(font, font_size);
+        line_wrapper.truncate_line_smallvec(text.clone(), truncate_width, truncation_suffix, runs)
+    } else {
+        text.clone()
+    };
+    let len = text.len();
+
+    let Some(lines) = window
+        .text_system()
+        .shape_text(text, font_size, runs, wrap_width, line_clamp)
+        .log_err()
+    else {
+        return CachedTextShape {
+            lines: Default::default(),
+            len: 0,
+            single_line_unwrapped: true,
+            line_height,
+            wrap_width,
+            size: Size::default(),
+        };
+    };
+
+    let mut size: Size<Pixels> = Size::default();
+    for line in &lines {
+        let line_size = line.size(line_height);
+        size.height += line_size.height;
+        size.width = size.width.max(line_size.width).ceil();
+    }
+    let single_line_unwrapped =
+        lines.len() == 1 && lines[0].layout.wrap_boundaries.is_empty();
+
+    CachedTextShape {
+        lines,
+        len,
+        single_line_unwrapped,
+        line_height,
+        wrap_width,
+        size,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_text_layout_inner(
+    text: &SharedString,
+    runs: &mut SmallVec<[TextRun; 1]>,
+    inherits_style: bool,
+    font_size: Pixels,
+    line_height: Pixels,
+    wrap_width: Option<Pixels>,
+    truncate_width: Option<Pixels>,
+    truncation_suffix: &str,
+    line_clamp: Option<usize>,
+    window: &mut Window,
+    cx: &mut App,
+) -> (TextLayoutInner, Size<Pixels>) {
+    let shape = compute_cached_shape(
+        text,
+        runs,
+        font_size,
+        line_height,
+        wrap_width,
+        truncate_width,
+        truncation_suffix,
+        line_clamp,
+        window,
+        cx,
+    );
+    let size = shape.size;
+    (
+        TextLayoutInner {
+            lines: shape.lines,
+            len: shape.len,
+            inherits_style,
+            single_line_unwrapped: shape.single_line_unwrapped,
+            line_height: shape.line_height,
+            wrap_width: shape.wrap_width,
+            size: Some(size),
+            bounds: None,
+        },
+        size,
+    )
+}
+
+fn paint_lines_inner(
+    lines: &[WrappedLine],
+    line_height: Pixels,
+    inherits_style: bool,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let mut line_origin = bounds.origin;
+    let (text_align, decoration_template) = {
+        let text_style = window.text_style_ref();
+        (
+            text_style.text_align,
+            inherits_style.then(|| DecorationRun {
+                len: 0,
+                color: text_style.color,
+                background_color: text_style.background_color,
+                underline: text_style.underline,
+                strikethrough: text_style.strikethrough,
+            }),
+        )
+    };
+    for line in lines {
+        line.paint_background(line_origin, line_height, text_align, Some(bounds), window, cx)
+            .log_err();
+        let decoration = decoration_template.clone().map(|mut run| {
+            run.len = line.len() as u32;
+            run
+        });
+        line.paint_with_decoration(
+            line_origin,
+            line_height,
+            text_align,
+            Some(bounds),
+            decoration,
+            window,
+            cx,
+        )
+        .log_err();
+        line_origin.y += line.size(line_height).height;
+    }
+}
+
+fn paint_text_layout_inner(
+    element_state: &TextLayoutInner,
+    text: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let bounds = element_state
+        .bounds
+        .with_context(|| format!("prepaint has not been performed on {text}"))
+        .unwrap();
+    paint_lines_inner(
+        &element_state.lines,
+        element_state.line_height,
+        element_state.inherits_style,
+        bounds,
+        window,
+        cx,
+    );
 }
 
 impl TextLayout {
@@ -329,109 +803,60 @@ impl TextLayout {
         window: &mut Window,
         _: &mut App,
     ) -> LayoutId {
-        let text_style = window.text_style();
-        let font_size = text_style.font_size.to_pixels(window.rem_size());
-        let line_height = text_style
-            .line_height
-            .to_pixels(font_size.into(), window.rem_size());
+        let rem_size = window.rem_size();
+        let (font_size, line_height, white_space, text_overflow, line_clamp, single_run) = {
+            let text_style = window.text_style_ref();
+            let font_size = text_style.font_size.to_pixels(rem_size);
+            let line_height = text_style.line_height.to_pixels(font_size.into(), rem_size);
+            (
+                font_size,
+                line_height,
+                text_style.white_space,
+                text_style.text_overflow.clone(),
+                text_style.line_clamp,
+                runs.is_none().then(|| text_style.to_run(text.len())),
+            )
+        };
 
         let inherits_style = runs.is_none();
-        let mut runs = if let Some(runs) = runs {
-            runs
+        let mut runs: SmallVec<[TextRun; 1]> = if let Some(runs) = runs {
+            runs.into()
         } else {
-            vec![text_style.to_run(text.len())]
+            SmallVec::from_elem(single_run.unwrap(), 1)
         };
 
         window.request_measured_layout(Default::default(), {
             let element_state = self.clone();
 
             move |known_dimensions, available_space, window, cx| {
-                let wrap_width = if text_style.white_space == WhiteSpace::Normal {
-                    known_dimensions.width.or(match available_space.width {
-                        crate::AvailableSpace::Definite(x) => Some(x),
-                        _ => None,
-                    })
-                } else {
-                    None
-                };
-
-                let (truncate_width, truncation_suffix) =
-                    if let Some(text_overflow) = text_style.text_overflow.clone() {
-                        let width = known_dimensions.width.or(match available_space.width {
-                            crate::AvailableSpace::Definite(x) => match text_style.line_clamp {
-                                Some(max_lines) => Some(x * max_lines),
-                                None => Some(x),
-                            },
-                            _ => None,
-                        });
-
-                        match text_overflow {
-                            TextOverflow::Truncate(s) => (width, s),
-                        }
-                    } else {
-                        (None, "".into())
-                    };
+                let (wrap_width, truncate_width, truncation_suffix) = measure_params(
+                    white_space,
+                    &text_overflow,
+                    line_clamp,
+                    known_dimensions,
+                    available_space,
+                );
 
                 if let Some(text_layout) = element_state.0.borrow().as_ref()
-                    && text_layout.size.is_some()
-                    && (wrap_width.is_none() || wrap_width == text_layout.wrap_width)
+                    && let Some(size) = cached_text_size(text_layout, wrap_width, truncate_width)
                 {
-                    return text_layout.size.unwrap();
+                    return size;
                 }
 
-                let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
-                let text = if let Some(truncate_width) = truncate_width {
-                    line_wrapper.truncate_line(
-                        text.clone(),
-                        truncate_width,
-                        &truncation_suffix,
-                        &mut runs,
-                    )
-                } else {
-                    text.clone()
-                };
-                let len = text.len();
-
-                let Some(lines) = window
-                    .text_system()
-                    .shape_text(
-                        text,
-                        font_size,
-                        &runs,
-                        wrap_width,            // Wrap if we know the width.
-                        text_style.line_clamp, // Limit the number of lines if line_clamp is set.
-                    )
-                    .log_err()
-                else {
-                    element_state.0.borrow_mut().replace(TextLayoutInner {
-                        lines: Default::default(),
-                        len: 0,
-                        inherits_style,
-                        line_height,
-                        wrap_width,
-                        size: Some(Size::default()),
-                        bounds: None,
-                    });
-                    return Size::default();
-                };
-
-                let mut size: Size<Pixels> = Size::default();
-                for line in &lines {
-                    let line_size = line.size(line_height);
-                    size.height += line_size.height;
-                    size.width = size.width.max(line_size.width).ceil();
-                }
-
-                element_state.0.borrow_mut().replace(TextLayoutInner {
-                    lines,
-                    len,
+                let (next_inner, size) = compute_text_layout_inner(
+                    &text,
+                    &mut runs,
                     inherits_style,
+                    font_size,
                     line_height,
                     wrap_width,
-                    size: Some(size),
-                    bounds: None,
-                });
-
+                    truncate_width,
+                    truncation_suffix,
+                    line_clamp,
+                    window,
+                    cx,
+                );
+                element_state.0.borrow_mut().replace(next_inner);
                 size
             }
         })
@@ -452,44 +877,7 @@ impl TextLayout {
             .as_ref()
             .with_context(|| format!("measurement has not been performed on {text}"))
             .unwrap();
-        let bounds = element_state
-            .bounds
-            .with_context(|| format!("prepaint has not been performed on {text}"))
-            .unwrap();
-
-        let line_height = element_state.line_height;
-        let mut line_origin = bounds.origin;
-        let text_style = window.text_style();
-        for line in &element_state.lines {
-            line.paint_background(
-                line_origin,
-                line_height,
-                text_style.text_align,
-                Some(bounds),
-                window,
-                cx,
-            )
-            .log_err();
-            // Plain text inherits the paint-time style. Explicit text runs keep their decoration.
-            let decoration = element_state.inherits_style.then(|| DecorationRun {
-                len: line.len() as u32,
-                color: text_style.color,
-                background_color: text_style.background_color,
-                underline: text_style.underline,
-                strikethrough: text_style.strikethrough,
-            });
-            line.paint_with_decoration(
-                line_origin,
-                line_height,
-                text_style.text_align,
-                Some(bounds),
-                decoration,
-                window,
-                cx,
-            )
-            .log_err();
-            line_origin.y += line.size(line_height).height;
-        }
+        paint_text_layout_inner(element_state, text, window, cx);
     }
 
     /// Get the byte index into the input of the pixel position.

@@ -587,6 +587,7 @@ impl Hsla {
 }
 
 impl From<Rgba> for Hsla {
+    #[inline]
     fn from(color: Rgba) -> Self {
         let r = color.r;
         let g = color.g;
@@ -595,24 +596,31 @@ impl From<Rgba> for Hsla {
         let max = r.max(g.max(b));
         let min = r.min(g.min(b));
         let delta = max - min;
+        let l = (max + min) * 0.5;
 
-        let l = (max + min) / 2.0;
-        let s = if l == 0.0 || l == 1.0 {
-            0.0
-        } else if l < 0.5 {
-            delta / (2.0 * l)
+        if delta == 0.0 {
+            return Hsla {
+                h: 0.0,
+                s: 0.0,
+                l,
+                a: color.a,
+            };
+        }
+
+        let s = if l < 0.5 {
+            delta / (max + min)
         } else {
-            delta / (2.0 - 2.0 * l)
+            delta / (2.0 - (max + min))
         };
 
-        let h = if delta == 0.0 {
-            0.0
-        } else if max == r {
-            ((g - b) / delta).rem_euclid(6.0) / 6.0
+        let inv_delta = 1.0 / delta;
+        let h = if max == r {
+            let seg = (g - b) * inv_delta;
+            (if seg < 0.0 { seg + 6.0 } else { seg }) * (1.0 / 6.0)
         } else if max == g {
-            ((b - r) / delta + 2.0) / 6.0
+            ((b - r) * inv_delta + 2.0) * (1.0 / 6.0)
         } else {
-            ((r - g) / delta + 4.0) / 6.0
+            ((r - g) * inv_delta + 4.0) * (1.0 / 6.0)
         };
 
         Hsla {

@@ -89,9 +89,8 @@ The gallery uses a sample library and demo listeners.*
 
 ## Quick start
 
-1. Run the Windows installer, or extract the portable ZIP and open
-   `sona.exe`. To launch from a source checkout, use `build-and-run.bat`
-   after installing the build tools below.
+1. Get the [latest Windows release](https://github.com/Rias216/sona-player/releases/latest).
+   Run the installer, or extract the portable ZIP and open `sona.exe`.
 2. Press **Ctrl+K** to find a song and start listening.
 <details>
 <summary>Windows requirements and troubleshooting</summary>
@@ -150,11 +149,49 @@ cargo build --release --locked --target x86_64-pc-windows-msvc
 The executable is written to
 `target\x86_64-pc-windows-msvc\release\sona.exe`. Sona uses Rust and
 vendored GPUI, embeds its interface assets, and links the Visual C++
-runtime statically.
+runtime statically. `build-and-run.bat` builds and launches Sona from
+the checkout.
 
-Install Inno Setup 6 and run `build-installer-and-zip.bat` to build the
-per-user installer and portable ZIP under `dist`. Set `ISCC_PATH` to
-point to a custom Inno Setup compiler. Bundled dependencies and artwork
-credits are documented separately. [Third-party notices](THIRD_PARTY_NOTICES.md)
+Install Inno Setup 6 to package the per-user installer and portable ZIP.
+Set `ISCC_PATH` to point to a custom Inno Setup compiler. To package a
+local build with the updater disabled, run `& .\scripts\package.ps1 -UpdateUrl ''`.
+These packages go in `dist\unsigned`. [Third-party notices](THIRD_PARTY_NOTICES.md)
+
+### Publishing in-app updates
+
+Release builds use the signed `latest.json` asset from the public
+[`Rias216/sona-player` GitHub release](https://github.com/Rias216/sona-player/releases/latest).
+On the Windows release machine, create the release signing key on the
+first packaging run.
+
+```powershell
+& .\scripts\package.ps1 -CreateUpdateKey
+```
+
+For subsequent releases, run `build-installer-and-zip.bat` or
+`& .\scripts\package.ps1` from the same Windows account. Packaging keeps
+the signing key in that account's Windows CNG key store and embeds its
+public key in Sona. Installed copies use that key to verify later releases.
+
+Increase the version in `Cargo.toml` and keep `Cargo.lock` in sync. Create a
+draft GitHub release tagged `v<version>` and attach all three files from
+the same packaging run in `dist`.
+
+- `Sona-<version>-win64-setup.exe`
+- `Sona-<version>-win64.zip`
+- `latest.json`
+
+Publish the draft as the latest stable release. The signed manifest points
+to the installer at the exact release tag. If you use a tag such as `1.0.2`,
+pass `-ReleaseTag 1.0.2` when packaging. Builds installed before the GitHub
+feed was enabled need a one-time manual upgrade using the installer or ZIP.
+
+Sona checks shortly after launch and every six hours. **Notifications** offers
+**Download**, shows progress, and lets the user choose **Restart Sona** after
+verification. This works for per-user installs and portable folders the user
+can write to. Setup logs to `%LOCALAPPDATA%\Sona\logs\update-setup.log` by
+default. For a separate release channel, set `SONA_UPDATE_URL` to its manifest
+URL and `SONA_UPDATE_KEY_NAME` to its signing key name. Local test feeds can
+use `http://127.0.0.1`.
 
 </details>

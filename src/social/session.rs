@@ -970,9 +970,10 @@ impl GuestLink {
     }
 
     pub(super) fn expire_pass(&mut self, now: u64) -> bool {
-        if self.pending_pass.is_some_and(|(_, at)| {
-            now.saturating_sub(at) >= PASS_TIMEOUT.as_millis() as u64
-        }) {
+        if self
+            .pending_pass
+            .is_some_and(|(_, at)| now.saturating_sub(at) >= PASS_TIMEOUT.as_millis() as u64)
+        {
             self.pending_pass = None;
             return true;
         }

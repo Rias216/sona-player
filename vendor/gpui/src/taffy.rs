@@ -52,9 +52,20 @@ impl TaffyLayoutEngine {
         self.computed_layouts.clear();
     }
 
+    #[allow(dead_code)]
     pub fn request_layout(
         &mut self,
         style: Style,
+        rem_size: Pixels,
+        scale_factor: f32,
+        children: &[LayoutId],
+    ) -> LayoutId {
+        self.request_layout_ref(&style, rem_size, scale_factor, children)
+    }
+
+    pub(crate) fn request_layout_ref(
+        &mut self,
+        style: &Style,
         rem_size: Pixels,
         scale_factor: f32,
         children: &[LayoutId],
@@ -156,6 +167,7 @@ impl TaffyLayoutEngine {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let _perf_taffy = crate::perf::TAFFY_LAYOUT.enter();
         // Leaving this here until we have a better instrumentation approach.
         // println!("Laying out {} children", self.count_all_children(id)?);
         // println!("Max layout depth: {}", self.max_depth(0, id)?);
@@ -309,7 +321,7 @@ impl ToTaffy<taffy::style::Style> for Style {
             unit: &Option<u16>,
         ) -> Vec<taffy::GridTemplateComponent<T>> {
             // grid-template-columns: repeat(<number>, minmax(0, 1fr));
-            unit.map(|count| vec![repeat(count, vec![minmax(length(0.0), fr(1.0))])])
+            unit.map(|count| vec![repeat(count, vec![minmax(length(0.0_f32), fr(1.0_f32))])])
                 .unwrap_or_default()
         }
 

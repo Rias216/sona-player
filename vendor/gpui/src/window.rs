@@ -2,7 +2,7 @@
 use crate::Inspector;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
-    AsyncWindowContext, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow, Capslock,
+    AsyncWindowContext, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow, Capslock,
     Context, Corners, CursorStyle, Decorations, DevicePixels, DispatchActionListener,
     DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity, EntityId, EventEmitter,
     FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, Hsla, InputHandler, IsZero,
@@ -668,7 +668,7 @@ pub(crate) struct DeferredDraw {
     current_view: EntityId,
     priority: usize,
     parent_node: DispatchNodeId,
-    element_id_stack: SmallVec<[ElementId; 32]>,
+    element_id_stack: SmallVec<[ElementId; 8]>,
     text_style_stack: Vec<TextStyleRefinement>,
     element: Option<AnyElement>,
     absolute_offset: Point<Pixels>,
@@ -688,6 +688,8 @@ pub(crate) struct Frame {
     pub(crate) hitboxes: Vec<Hitbox>,
     pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
+    pub(crate) text_layouts: Vec<crate::FrameTextLayoutSlot>,
+    pub(crate) text_styles: Vec<crate::FrameTextStyle>,
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
     pub(crate) cursor_styles: Vec<CursorStyleRequest>,
@@ -737,6 +739,8 @@ impl Frame {
             hitboxes: Vec::new(),
             window_control_hitboxes: Vec::new(),
             deferred_draws: Vec::new(),
+            text_layouts: Vec::new(),
+            text_styles: Vec::new(),
             input_handlers: Vec::new(),
             tooltip_requests: Vec::new(),
             cursor_styles: Vec::new(),
@@ -766,6 +770,8 @@ impl Frame {
         self.hitboxes.clear();
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
+        self.text_layouts.clear();
+        self.text_styles.clear();
         self.tab_stops.clear();
         self.focus = None;
 
@@ -840,6 +846,10 @@ pub struct Window {
     pub(crate) platform_window: Box<dyn PlatformWindow>,
     display_id: Option<DisplayId>,
     sprite_atlas: Arc<dyn PlatformAtlas>,
+    glyph_tile_cache: FxHashMap<RenderGlyphParams, Option<(AtlasTile, Point<DevicePixels>)>>,
+    plain_text_cache: FxHashMap<u64, crate::PlainTextCacheEntry>,
+    plain_text_cache_gen: u64,
+    glyph_cache_epoch: u64,
     retired_images: FxHashMap<ImageId, usize>,
     text_system: Arc<WindowTextSystem>,
     rem_size: Pixels,
@@ -851,13 +861,15 @@ pub struct Window {
     pub(crate) viewport_size: Size<Pixels>,
     layout_engine: Option<TaffyLayoutEngine>,
     pub(crate) root: Option<AnyView>,
-    pub(crate) element_id_stack: SmallVec<[ElementId; 32]>,
+    pub(crate) element_id_stack: SmallVec<[ElementId; 8]>,
     pub(crate) text_style_stack: Vec<TextStyleRefinement>,
+    pub(crate) resolved_text_style_stack: Vec<(TextStyle, Option<u32>)>,
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
+    pub(crate) tab_reveal: TabReveal,
     pub(crate) image_cache_stack: Vec<AnyImageCache>,
     pub(crate) rendered_frame: Frame,
     pub(crate) next_frame: Frame,
@@ -1245,6 +1257,10 @@ impl Window {
             platform_window,
             display_id,
             sprite_atlas,
+            glyph_tile_cache: FxHashMap::default(),
+            plain_text_cache: FxHashMap::default(),
+            plain_text_cache_gen: 0,
+            glyph_cache_epoch: 0,
             retired_images: FxHashMap::default(),
             text_system,
             rem_size: px(16.),
@@ -1254,11 +1270,13 @@ impl Window {
             root: None,
             element_id_stack: SmallVec::default(),
             text_style_stack: Vec::new(),
+            resolved_text_style_stack: vec![(TextStyle::default(), None)],
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
             requested_autoscroll: None,
+            tab_reveal: TabReveal::Idle,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             #[cfg(target_os = "windows")]
@@ -1315,6 +1333,13 @@ impl Window {
 pub(crate) struct DispatchEventResult {
     pub propagate: bool,
     pub default_prevented: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TabReveal {
+    Idle,
+    Seeking(FocusId),
+    Located(Bounds<Pixels>),
 }
 
 /// Indicates which region of the window is visible. Content falling outside of this mask will not be
@@ -1476,7 +1501,8 @@ impl Window {
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.next(self.focus.as_ref()) {
-            self.focus(&handle)
+            self.focus(&handle);
+            self.tab_reveal = TabReveal::Seeking(handle.id);
         }
     }
 
@@ -1487,7 +1513,8 @@ impl Window {
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.prev(self.focus.as_ref()) {
-            self.focus(&handle)
+            self.focus(&handle);
+            self.tab_reveal = TabReveal::Seeking(handle.id);
         }
     }
 
@@ -1497,12 +1524,114 @@ impl Window {
     }
 
     /// The current text style. Which is composed of all the style refinements provided to `with_text_style`.
+    #[inline]
     pub fn text_style(&self) -> TextStyle {
-        let mut style = TextStyle::default();
-        for refinement in &self.text_style_stack {
-            style.refine(refinement);
+        self.resolved_text_style_stack.last().unwrap().0.clone()
+    }
+
+    #[inline]
+    pub(crate) fn text_style_ref(&self) -> &TextStyle {
+        &self.resolved_text_style_stack.last().unwrap().0
+    }
+
+    #[inline]
+    pub(crate) fn alloc_text_layout_slot(&mut self) -> u32 {
+        let ix = self.next_frame.text_layouts.len() as u32;
+        self.next_frame.text_layouts.push(crate::FrameTextLayoutSlot {
+            shape: None,
+            bounds: None,
+        });
+        ix
+    }
+
+    #[inline]
+    pub(crate) fn text_layout_slot_mut(&mut self, slot: u32) -> &mut crate::FrameTextLayoutSlot {
+        &mut self.next_frame.text_layouts[slot as usize]
+    }
+
+    #[inline]
+    pub(crate) fn alloc_frame_text_style(&mut self) -> u32 {
+        let rem_size = self.rem_size();
+        let top = self.resolved_text_style_stack.last_mut().unwrap();
+        if let Some(slot) = top.1 {
+            return slot;
         }
-        style
+        let slot = self.next_frame.text_styles.len() as u32;
+        let frame_style = crate::FrameTextStyle::from_text_style(&top.0, rem_size);
+        self.next_frame.text_styles.push(frame_style);
+        top.1 = Some(slot);
+        slot
+    }
+
+    #[inline]
+    pub(crate) fn frame_text_style(&self, slot: u32) -> &crate::FrameTextStyle {
+        &self.next_frame.text_styles[slot as usize]
+    }
+
+    #[inline]
+    pub(crate) fn lookup_plain_text_cached(
+        &mut self,
+        layout_slot: u32,
+        style_slot: u32,
+        font_gen: u64,
+        text: &str,
+        known_dimensions: Size<Option<Pixels>>,
+        available_space: Size<AvailableSpace>,
+    ) -> Option<Size<Pixels>> {
+        let style = &self.next_frame.text_styles[style_slot as usize];
+        let (wrap_width, truncate_width, truncation_suffix) = crate::measure_params(
+            style.white_space,
+            &style.text_overflow,
+            style.line_clamp,
+            known_dimensions,
+            available_space,
+        );
+        if let Some(cached_shape) = self.next_frame.text_layouts[layout_slot as usize]
+            .shape
+            .as_ref()
+            && let Some(size) = crate::cached_shape_size(cached_shape, wrap_width, truncate_width)
+        {
+            return Some(size);
+        }
+        if self.plain_text_cache_gen != font_gen {
+            self.plain_text_cache.clear();
+            self.plain_text_cache_gen = font_gen;
+            return None;
+        }
+        let key = crate::plain_text_cache_key(text, style, wrap_width, truncate_width);
+        let truncation_opt = truncate_width.map(|_| truncation_suffix);
+        let entry = self.plain_text_cache.get(&key)?;
+        if entry.matches(text, style, wrap_width, truncate_width, truncation_opt) {
+            let size = entry.shape.size;
+            self.next_frame.text_layouts[layout_slot as usize].shape =
+                Some(std::rc::Rc::clone(&entry.shape));
+            Some(size)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert_plain_text_cache(
+        &mut self,
+        font_gen: u64,
+        key: u64,
+        entry: crate::PlainTextCacheEntry,
+    ) {
+        if self.plain_text_cache_gen != font_gen || self.plain_text_cache.len() >= 2048 {
+            self.plain_text_cache.clear();
+            self.plain_text_cache_gen = font_gen;
+        }
+        self.plain_text_cache.insert(key, entry);
+    }
+
+    fn rebuild_resolved_text_styles(&mut self) {
+        self.resolved_text_style_stack.truncate(1);
+        for refinement in &self.text_style_stack {
+            let mut style = self.resolved_text_style_stack.last().unwrap().0.clone();
+            style.refine(refinement);
+            self.resolved_text_style_stack.push((style, None));
+        }
     }
 
     /// Check if the platform window is maximized
@@ -2007,6 +2136,7 @@ impl Window {
     }
 
     fn draw_frame(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        let _perf_frame = crate::perf::DRAW_FRAME.enter();
         self.invalidate_entities();
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
@@ -2018,6 +2148,7 @@ impl Window {
             self.rendered_frame.input_handlers.push(Some(input_handler));
         }
         self.draw_roots(cx);
+        self.tab_reveal = TabReveal::Idle;
         self.dirty_views.clear();
         self.next_frame.window_active = self.active.get();
 
@@ -2029,10 +2160,14 @@ impl Window {
 
         self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();
-        self.next_frame.finish(&mut self.rendered_frame);
+        {
+            let _perf_sf = crate::perf::SCENE_FINISH.enter();
+            self.next_frame.finish(&mut self.rendered_frame);
+        }
 
         #[cfg(target_os = "windows")]
         if !matches!(self.frame_damage.get(), crate::SceneDamage::Full) {
+            let _perf_sd = crate::perf::SCENE_DAMAGE.enter();
             let damage = self.next_frame.scene.damage_from(&self.rendered_frame.scene);
             self.frame_damage.set(self.frame_damage.get().union(damage));
         }
@@ -2113,6 +2248,7 @@ impl Window {
 
     #[profiling::function]
     fn present(&self) {
+        let _perf_p = crate::perf::PRESENT.enter();
         #[cfg(target_os = "windows")]
         self.platform_window
             .draw_with_damage(&self.rendered_frame.scene, self.frame_damage.take());
@@ -2123,6 +2259,7 @@ impl Window {
     }
 
     fn draw_roots(&mut self, cx: &mut App) {
+        let _perf_roots = crate::perf::DRAW_ROOTS.enter();
         self.invalidator.set_phase(DrawPhase::Prepaint);
         self.tooltip_bounds.take();
 
@@ -2145,8 +2282,12 @@ impl Window {
         };
 
         // Layout all root elements.
-        let mut root_element = self.root.as_ref().unwrap().clone().into_any();
-        root_element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
+        let mut root_element = {
+            let _perf_pp = crate::perf::PREPAINT.enter();
+            let mut root_element = self.root.as_ref().unwrap().clone().into_any();
+            root_element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
+            root_element
+        };
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         let inspector_element = self.prepaint_inspector(_inspector_width, cx);
@@ -2178,7 +2319,10 @@ impl Window {
 
         // Now actually paint the elements.
         self.invalidator.set_phase(DrawPhase::Paint);
-        root_element.paint(self, cx);
+        {
+            let _perf_paint = crate::perf::PAINT.enter();
+            root_element.paint(self, cx);
+        }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector(inspector_element, cx);
@@ -2276,6 +2420,7 @@ impl Window {
                 .clone_from(&deferred_draw.element_id_stack);
             self.text_style_stack
                 .clone_from(&deferred_draw.text_style_stack);
+            self.rebuild_resolved_text_styles();
             self.next_frame
                 .dispatch_tree
                 .set_active_node(deferred_draw.parent_node);
@@ -2301,6 +2446,7 @@ impl Window {
         self.next_frame.deferred_draws = deferred_draws;
         self.element_id_stack.clear();
         self.text_style_stack.clear();
+        self.resolved_text_style_stack.truncate(1);
     }
 
     fn paint_deferred_draws(&mut self, deferred_draw_indices: &[usize], cx: &mut App) {
@@ -2313,6 +2459,7 @@ impl Window {
                 .clone_from(&deferred_draw.element_id_stack);
             self.text_style_stack
                 .clone_from(&deferred_draw.text_style_stack);
+            self.rebuild_resolved_text_styles();
             self.next_frame
                 .dispatch_tree
                 .set_active_node(deferred_draw.parent_node);
@@ -2331,6 +2478,7 @@ impl Window {
         self.next_frame.deferred_draws = deferred_draws;
         self.element_id_stack.clear();
         self.text_style_stack.clear();
+        self.resolved_text_style_stack.truncate(1);
     }
 
     pub(crate) fn prepaint_index(&self) -> PrepaintStateIndex {
@@ -2461,9 +2609,36 @@ impl Window {
     {
         self.invalidator.debug_assert_paint_or_prepaint();
         if let Some(style) = style {
+            let mut resolved = self.resolved_text_style_stack.last().unwrap().0.clone();
+            resolved.refine(&style);
+            self.resolved_text_style_stack.push((resolved, None));
             self.text_style_stack.push(style);
             let result = f(self);
             self.text_style_stack.pop();
+            self.resolved_text_style_stack.pop();
+            result
+        } else {
+            f(self)
+        }
+    }
+
+    pub(crate) fn with_text_style_ref<F, R>(
+        &mut self,
+        style: Option<&TextStyleRefinement>,
+        f: F,
+    ) -> R
+    where
+        F: FnOnce(&mut Self) -> R,
+    {
+        self.invalidator.debug_assert_paint_or_prepaint();
+        if let Some(style) = style {
+            let mut resolved = self.resolved_text_style_stack.last().unwrap().0.clone();
+            resolved.refine(style);
+            self.resolved_text_style_stack.push((resolved, None));
+            self.text_style_stack.push(style.clone());
+            let result = f(self);
+            self.text_style_stack.pop();
+            self.resolved_text_style_stack.pop();
             result
         } else {
             f(self)
@@ -3138,17 +3313,25 @@ impl Window {
             is_emoji: false,
         };
 
-        let raster_bounds = self.text_system().raster_bounds(&params)?;
-        if !raster_bounds.is_zero() {
-            let tile = self
+        let atlas_epoch = self.sprite_atlas.clear_epoch();
+        if self.glyph_cache_epoch != atlas_epoch {
+            self.glyph_tile_cache.clear();
+            self.glyph_cache_epoch = atlas_epoch;
+        }
+        let cached = if let Some(entry) = self.glyph_tile_cache.get(&params) {
+            crate::perf::ATLAS_GLYPH_HIT.inc();
+            entry.as_ref().map(|(tile, origin)| (tile.clone(), *origin))
+        } else {
+            let entry = self
                 .sprite_atlas
-                .get_or_insert_with(&params.clone().into(), &mut || {
-                    let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
-                    Ok(Some((size, Cow::Owned(bytes))))
-                })?
-                .expect("Callback above only errors or returns Some");
+                .get_or_insert_glyph(&params, self.text_system())?;
+            self.glyph_tile_cache.insert(params, entry.clone());
+            entry
+        };
+
+        if let Some((tile, origin)) = cached {
             let bounds = Bounds {
-                origin: glyph_origin.map(|px| px.floor()) + raster_bounds.origin.map(Into::into),
+                origin: glyph_origin.map(|px| px.floor()) + origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
             };
             let content_mask = self.content_mask().scale(scale_factor);
@@ -3194,18 +3377,25 @@ impl Window {
             is_emoji: true,
         };
 
-        let raster_bounds = self.text_system().raster_bounds(&params)?;
-        if !raster_bounds.is_zero() {
-            let tile = self
+        let atlas_epoch = self.sprite_atlas.clear_epoch();
+        if self.glyph_cache_epoch != atlas_epoch {
+            self.glyph_tile_cache.clear();
+            self.glyph_cache_epoch = atlas_epoch;
+        }
+        let cached = if let Some(entry) = self.glyph_tile_cache.get(&params) {
+            crate::perf::ATLAS_GLYPH_HIT.inc();
+            entry.as_ref().map(|(tile, origin)| (tile.clone(), *origin))
+        } else {
+            let entry = self
                 .sprite_atlas
-                .get_or_insert_with(&params.clone().into(), &mut || {
-                    let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
-                    Ok(Some((size, Cow::Owned(bytes))))
-                })?
-                .expect("Callback above only errors or returns Some");
+                .get_or_insert_glyph(&params, self.text_system())?;
+            self.glyph_tile_cache.insert(params, entry.clone());
+            entry
+        };
 
+        if let Some((tile, origin)) = cached {
             let bounds = Bounds {
-                origin: glyph_origin.map(|px| px.floor()) + raster_bounds.origin.map(Into::into),
+                origin: glyph_origin.map(|px| px.floor()) + origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
             };
             let content_mask = self.content_mask().scale(scale_factor);
@@ -3445,6 +3635,16 @@ impl Window {
         children: impl IntoIterator<Item = LayoutId>,
         cx: &mut App,
     ) -> LayoutId {
+        self.request_layout_ref(&style, children, cx)
+    }
+
+    #[must_use]
+    pub(crate) fn request_layout_ref(
+        &mut self,
+        style: &Style,
+        children: impl IntoIterator<Item = LayoutId>,
+        cx: &mut App,
+    ) -> LayoutId {
         self.invalidator.debug_assert_prepaint();
 
         cx.layout_id_buffer.clear();
@@ -3452,11 +3652,24 @@ impl Window {
         let rem_size = self.rem_size();
         let scale_factor = self.scale_factor();
 
-        self.layout_engine.as_mut().unwrap().request_layout(
+        self.layout_engine.as_mut().unwrap().request_layout_ref(
             style,
             rem_size,
             scale_factor,
             &cx.layout_id_buffer,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn request_layout_slice(&mut self, style: &Style, children: &[LayoutId]) -> LayoutId {
+        self.invalidator.debug_assert_prepaint();
+        let rem_size = self.rem_size();
+        let scale_factor = self.scale_factor();
+        self.layout_engine.as_mut().unwrap().request_layout_ref(
+            style,
+            rem_size,
+            scale_factor,
+            children,
         )
     }
 

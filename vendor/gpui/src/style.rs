@@ -618,16 +618,31 @@ impl Style {
             window.paint_quad(crate::outline(bounds, crate::red(), BorderStyle::default()));
         }
 
+        let has_shadow = !self.box_shadow.is_empty();
+        let background_color = self.background.as_ref().and_then(Fill::color);
+        let has_background = background_color.is_some_and(|color| !color.is_transparent());
+        let has_border = self.is_border_visible();
+
+        if !has_shadow && !has_background && !has_border {
+            continuation(window, cx);
+            #[cfg(debug_assertions)]
+            if self.debug_below {
+                cx.remove_global::<DebugBelow>();
+            }
+            return;
+        }
+
         let rem_size = window.rem_size();
         let corner_radii = self
             .corner_radii
             .to_pixels(rem_size)
             .clamp_radii_for_quad_size(bounds.size);
 
-        window.paint_shadows(bounds, corner_radii, &self.box_shadow);
+        if has_shadow {
+            window.paint_shadows(bounds, corner_radii, &self.box_shadow);
+        }
 
-        let background_color = self.background.as_ref().and_then(Fill::color);
-        if background_color.is_some_and(|color| !color.is_transparent()) {
+        if has_background {
             let mut border_color = match background_color {
                 Some(color) => match color.tag {
                     BackgroundTag::Solid => color.solid,
@@ -653,7 +668,7 @@ impl Style {
 
         continuation(window, cx);
 
-        if self.is_border_visible() {
+        if has_border {
             let border_widths = self.border_widths.to_pixels(rem_size);
             let max_border_width = border_widths.max();
             let max_corner_radius = corner_radii.max();

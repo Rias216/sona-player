@@ -776,6 +776,21 @@ pub(crate) trait PlatformAtlas: Send + Sync {
         key: &AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>>;
+    fn get_or_insert_glyph(
+        &self,
+        params: &RenderGlyphParams,
+        text_system: &crate::TextSystem,
+    ) -> Result<Option<(AtlasTile, Point<DevicePixels>)>> {
+        let bounds = text_system.raster_bounds(params)?;
+        if bounds.is_empty() {
+            return Ok(None);
+        }
+        let tile = self.get_or_insert_with(&params.clone().into(), &mut || {
+            let (size, bytes) = text_system.rasterize_glyph(params, bounds)?;
+            Ok(Some((size, Cow::Owned(bytes))))
+        })?;
+        Ok(tile.map(|tile| (tile, bounds.origin)))
+    }
     #[cfg(target_os = "windows")]
     fn replace_image(
         &self,
@@ -787,6 +802,9 @@ pub(crate) trait PlatformAtlas: Send + Sync {
         None
     }
     fn remove(&self, key: &AtlasKey);
+    fn clear_epoch(&self) -> u64 {
+        0
+    }
 }
 
 struct AtlasTextureList<T> {

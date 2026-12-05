@@ -3,9 +3,9 @@
 // https://labs.api.listenbrainz.org/similar-artists
 use super::{Taste, current_day, identity};
 use crate::{
-    catalog::{Catalog, Track},
-    net::NetClient,
-    player::Event,
+    core::network::NetClient,
+    library::catalog::{Catalog, Track},
+    playback::player::Event,
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};

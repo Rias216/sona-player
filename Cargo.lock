@@ -4597,7 +4597,7 @@ dependencies = [
 
 [[package]]
 name = "sona"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
@@ -4618,9 +4618,12 @@ dependencies = [
  "nostr",
  "nostr-sdk",
  "raw-window-handle",
+ "ring",
  "rustls",
+ "semver",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "unicode-linebreak",

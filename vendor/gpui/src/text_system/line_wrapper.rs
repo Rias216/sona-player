@@ -1,5 +1,6 @@
 use crate::{FontId, FontRun, Pixels, PlatformTextSystem, SharedString, TextRun, px};
 use collections::HashMap;
+use smallvec::SmallVec;
 use std::{iter, sync::Arc};
 
 /// The GPUI line wrapper, used to wrap lines of text to a given width.
@@ -136,32 +137,102 @@ impl LineWrapper {
         truncation_suffix: &str,
         runs: &mut Vec<TextRun>,
     ) -> SharedString {
+        let mut new_len = runs.len();
+        let result = self.truncate_line_impl(
+            line,
+            truncate_width,
+            truncation_suffix,
+            runs.as_mut_slice(),
+            &mut new_len,
+        );
+        runs.truncate(new_len);
+        result
+    }
+
+    pub(crate) fn truncate_line_smallvec(
+        &mut self,
+        line: SharedString,
+        truncate_width: Pixels,
+        truncation_suffix: &str,
+        runs: &mut SmallVec<[TextRun; 1]>,
+    ) -> SharedString {
+        let len = runs.len();
+        let mut new_len = len;
+        let result = self.truncate_line_impl(
+            line,
+            truncate_width,
+            truncation_suffix,
+            runs.as_mut_slice(),
+            &mut new_len,
+        );
+        runs.truncate(new_len);
+        result
+    }
+
+    fn truncate_line_impl(
+        &mut self,
+        line: SharedString,
+        truncate_width: Pixels,
+        truncation_suffix: &str,
+        runs: &mut [TextRun],
+        runs_len: &mut usize,
+    ) -> SharedString {
         let mut width = px(0.);
-        let mut suffix_width = truncation_suffix
-            .chars()
-            .map(|c| self.width_for_char(c))
-            .fold(px(0.0), |a, x| a + x);
-        let mut char_indices = line.char_indices();
-        let mut truncate_ix = 0;
-        for (ix, c) in char_indices {
-            if width + suffix_width < truncate_width {
-                truncate_ix = ix;
+        let mut overflow_ix = None;
+        if line.is_ascii() {
+            for (ix, &b) in line.as_bytes().iter().enumerate() {
+                width += self.width_for_char(b as char);
+                if width.floor() > truncate_width {
+                    overflow_ix = Some(ix);
+                    break;
+                }
             }
-
-            let char_width = self.width_for_char(c);
-            width += char_width;
-
-            if width.floor() > truncate_width {
-                let result =
-                    SharedString::from(format!("{}{}", &line[..truncate_ix], truncation_suffix));
-                update_runs_after_truncation(&result, truncation_suffix, runs);
-
-                return result;
+        } else {
+            for (ix, c) in line.char_indices() {
+                width += self.width_for_char(c);
+                if width.floor() > truncate_width {
+                    overflow_ix = Some(ix);
+                    break;
+                }
             }
         }
 
-        line
+        let Some(overflow_ix) = overflow_ix else {
+            return line;
+        };
+
+        let suffix_width = truncation_suffix
+            .chars()
+            .map(|c| self.width_for_char(c))
+            .fold(px(0.0), |a, x| a + x);
+        let mut prefix_width = px(0.);
+        let mut truncate_ix = 0;
+        if line.is_ascii() {
+            for (ix, &b) in line.as_bytes()[..=overflow_ix].iter().enumerate() {
+                if prefix_width + suffix_width < truncate_width {
+                    truncate_ix = ix;
+                }
+                prefix_width += self.width_for_char(b as char);
+            }
+        } else {
+            let overflow_end = line[overflow_ix..]
+                .chars()
+                .next()
+                .map_or(line.len(), |c| overflow_ix + c.len_utf8());
+            for (ix, c) in line[..overflow_end].char_indices() {
+                if prefix_width + suffix_width < truncate_width {
+                    truncate_ix = ix;
+                }
+                prefix_width += self.width_for_char(c);
+            }
+        }
+
+        let result =
+            SharedString::from(format!("{}{}", &line[..truncate_ix], truncation_suffix));
+        *runs_len = update_runs_after_truncation(&result, truncation_suffix, runs);
+        result
     }
+
 
     /// Any character in this list should be treated as a word character,
     /// meaning it can be part of a word that should not be wrapped.
@@ -224,17 +295,17 @@ impl LineWrapper {
     }
 }
 
-fn update_runs_after_truncation(result: &str, ellipsis: &str, runs: &mut Vec<TextRun>) {
+fn update_runs_after_truncation(result: &str, ellipsis: &str, runs: &mut [TextRun]) -> usize {
     let mut truncate_at = result.len() - ellipsis.len();
     for (run_index, run) in runs.iter_mut().enumerate() {
         if run.len <= truncate_at {
             truncate_at -= run.len;
         } else {
             run.len = truncate_at + ellipsis.len();
-            runs.truncate(run_index + 1);
-            break;
+            return run_index + 1;
         }
     }
+    runs.len()
 }
 
 /// A fragment of a line that can be wrapped.
