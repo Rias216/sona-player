@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>A native Windows music player with personal mixes, synced lyrics, and shared rooms.</strong><br>
-  Stream from YouTube Music, build a library you can take offline, and see how you listen.
+  Stream, build a library you can take offline, and see how you listen.
 </p>
 
 <p align="center">
