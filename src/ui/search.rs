@@ -53,6 +53,19 @@ pub(super) fn search_spinner(sz: f32, angle: f32, color: Hsla) -> impl IntoEleme
 }
 
 impl Desk {
+    pub(super) fn search_track_menu(
+        track: Track,
+        source: Option<(Page, usize)>,
+        cx: &Context<Self>,
+    ) -> impl Fn(&gpui::MouseUpEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |s, event: &gpui::MouseUpEvent, window, cx| {
+            s.dialog = Some(Dialog::Track(track.clone(), source, event.position));
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+        })
+    }
+
     fn search_media_row(
         id: impl Into<ElementId>,
         title: String,
@@ -242,10 +255,12 @@ impl Desk {
             .when(interactive, |el| {
                 el.occlude()
                     .on_mouse_down_out(cx.listener(|s, e: &gpui::MouseDownEvent, _, cx| {
-                        if !s
-                            .search_bounds
-                            .get()
-                            .is_some_and(|bounds| bounds.contains(&e.position))
+                        if e.button == MouseButton::Left
+                            && s.dialog.is_none()
+                            && !s
+                                .search_bounds
+                                .get()
+                                .is_some_and(|bounds| bounds.contains(&e.position))
                         {
                             s.close_search();
                             cx.notify();
@@ -368,18 +383,9 @@ impl Desk {
                         .when(!selected && is_current, |el| el.bg(rgba(accent_rgba(0x0c))))
                         .hover(|s| s.bg(rgb(palette().hover)))
                         .cursor_pointer()
-                        .on_mouse_down(
+                        .on_mouse_up(
                             MouseButton::Right,
-                            cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                s.close_search();
-                                s.dialog = Some(Dialog::Track(
-                                    menu_track.clone(),
-                                    Some((Page::Search, index)),
-                                    event.position,
-                                ));
-                                cx.notify();
-                            }),
+                            Self::search_track_menu(menu_track, Some((Page::Search, index)), cx),
                         )
                         .on_mouse_down(
                             MouseButton::Left,
@@ -655,16 +661,9 @@ impl Desk {
             .flex()
             .items_center()
             .gap_2()
-            .on_mouse_down(
+            .on_mouse_up(
                 MouseButton::Right,
-                cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
-                    s.dialog = Some(Dialog::Track(
-                        right_click_track.clone(),
-                        Some((Page::Search, 0)),
-                        event.position,
-                    ));
-                    cx.notify();
-                }),
+                Self::search_track_menu(right_click_track, Some((Page::Search, 0)), cx),
             )
             .child(
                 div()
@@ -931,11 +930,7 @@ impl Desk {
                 )
             };
             let is_rich = entry.track.is_some() || entry.artist.is_some();
-            let room_menu_track = if dropdown && self.room_accepts_suggestions() {
-                entry.track.clone()
-            } else {
-                None
-            };
+            let menu_track = entry.track.clone();
             let selected = dropdown && self.search_selection == Some(i);
             let row_h = if is_rich {
                 if dropdown { 50. } else { 54. }
@@ -974,16 +969,8 @@ impl Desk {
                         s.bg(rgb(palette().hover))
                             .border_color(rgba(accent_rgba(0x18)))
                     })
-                    .when_some(room_menu_track, |el, track| {
-                        el.on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                s.close_search();
-                                s.dialog = Some(Dialog::Track(track.clone(), None, event.position));
-                                cx.notify();
-                            }),
-                        )
+                    .when_some(menu_track, |el, track| {
+                        el.on_mouse_up(MouseButton::Right, Self::search_track_menu(track, None, cx))
                     })
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.open_search_suggestion(i, dropdown, cx);

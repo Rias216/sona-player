@@ -254,7 +254,6 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        profile_scope!("render_artist");
         let reduced = self.library.data.lyrics.reduce_motion;
         let width = f32::from(window.viewport_size().width) / UI_SCALE - side_width - 48.;
         let columns = ((width / 205.) as usize).clamp(3, 8);
@@ -900,7 +899,6 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        profile_scope!("render_album");
         let reduced = self.library.data.lyrics.reduce_motion;
         let (
             cover_url,

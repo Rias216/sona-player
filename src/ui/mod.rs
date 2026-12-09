@@ -43,6 +43,7 @@ mod queue;
 mod search;
 mod settings;
 mod social;
+mod palette;
 mod theme;
 pub(crate) use color_picker::{ThemePicker, ThemePickerMotion};
 pub(crate) use dialogs::{DialogKeys, DialogMotion};
@@ -63,11 +64,9 @@ pub(crate) use queue::QueueMotion;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use search::search_spinner;
 use social::ProfileImage;
-#[cfg(feature = "profiling")]
-pub(crate) use social::bench_stats;
 pub(crate) use social::{
     BannerCrop, ListenerView, ListeningInviteMotion, SessionPanelMotion, ShareDraft, ShareMedia,
-    shared_listener_profile,
+    ThemeShareDraft, shared_listener_profile,
 };
 pub(crate) use theme::ThemeMotion;
 use theme::{accent_rgba, mix_color, palette};
@@ -206,22 +205,8 @@ impl DeskPanes {
         self.home_backdrop.entity_id()
     }
 
-    pub(crate) fn main_id(&self) -> gpui::EntityId {
-        self.main.entity_id()
-    }
-
-    #[cfg(feature = "profiling")]
     pub(crate) fn transport_id(&self) -> gpui::EntityId {
         self.transport.entity_id()
-    }
-
-    pub(crate) fn lyrics_id(&self) -> gpui::EntityId {
-        self.lyrics.entity_id()
-    }
-
-    #[cfg(feature = "profiling")]
-    pub(crate) fn mini_lyrics_id(&self) -> gpui::EntityId {
-        self.mini_lyrics.entity_id()
     }
 
     pub(crate) fn new(cx: &mut Context<Desk>) -> Self {
@@ -258,7 +243,6 @@ impl DeskPanes {
                 let mut h = StampHash::new();
                 h.feed(&desk.library.revision)
                     .feed(&page_key)
-                    .feed(&desk.featured.len())
                     .feed(&desk.sidebar_customizing)
                     .feed(&desk.sidebar_drag_width.map(f32::to_bits))
                     .feed(&matches!(desk.drag, Some(Drag::Sidebar { .. })))
@@ -294,11 +278,16 @@ impl DeskPanes {
                 h.0
             };
             let transport_stamp = {
+                let track = desk
+                    .state
+                    .track
+                    .as_ref()
+                    .map(|track| (&track.id, &track.title, &track.album, &track.album_id));
                 let mut h = StampHash::new();
                 h.feed(&desk.state.playing)
                     .feed(&desk.state.position.to_bits())
                     .feed(&desk.state.duration.to_bits())
-                    .feed(&desk.state.track.as_ref().map(|t| &t.id))
+                    .feed(&track)
                     .feed(&desk.upcoming.first().map(|t| &t.id))
                     .feed(&std::mem::discriminant(&desk.shuffle))
                     .feed(&std::mem::discriminant(&desk.repeat))
@@ -319,8 +308,6 @@ impl DeskPanes {
             };
             let home_stamp = pane_hash(&(
                 desk.library.data.lyrics.reduce_motion,
-                desk.benchmark,
-                desk.benchmark_foreground,
                 theme,
             ));
 
@@ -471,6 +458,7 @@ enum Icon {
     Copy,
     Clipboard,
     Link,
+    QrCode,
     Back,
     Forward,
     Speaker(bool),
@@ -513,6 +501,7 @@ fn draw_icon(kind: Icon, sz: f32, color: Hsla) -> impl IntoElement {
         Icon::Copy => "icons/copy.svg",
         Icon::Clipboard => "icons/clipboard.svg",
         Icon::Link => "icons/link.svg",
+        Icon::QrCode => "icons/qr-code.svg",
         Icon::Back => "icons/back.svg",
         Icon::Forward => "icons/forward.svg",
         Icon::Speaker(false) => "icons/speaker-on.svg",
@@ -1233,11 +1222,17 @@ impl Desk {
         let (dragged, change) =
             self.sidebar_settings_reorder
                 .finish(position, &self.scroll, window);
-        if self.page == Page::Settings
-            && self.settings_section == SettingsSection::Appearance
-            && let Some((from, to)) = change
-        {
-            self.reorder_sidebar(from, to);
+        let appearance =
+            self.page == Page::Settings && self.settings_section == SettingsSection::Appearance;
+        if dragged {
+            if appearance && let Some((from, to)) = change {
+                self.reorder_sidebar(from, to);
+            }
+            return true;
+        }
+        let (dragged, change) = self.theme_reorder.finish(position, &self.scroll, window);
+        if appearance && let Some((from, to)) = change {
+            self.edit(|lib| lib.reorder_theme(from, to));
         }
         dragged
     }
@@ -1257,7 +1252,9 @@ impl Desk {
         if overview == Some(true) {
             self.listener_view.reset_hover();
         }
-        if let Some(redraw) = overview.or_else(|| self.sidebar_settings_reorder.move_pointer(event))
+        if let Some(redraw) = overview
+            .or_else(|| self.sidebar_settings_reorder.move_pointer(event))
+            .or_else(|| self.theme_reorder.move_pointer(event))
         {
             if redraw {
                 App::notify(cx, self.panes.main.entity_id());
@@ -1347,7 +1344,6 @@ impl Desk {
             Page::Home => "Home".into(),
             Page::Browse => "Browse".into(),
             Page::Radio => "Radio".into(),
-            Page::Featured => "Night Drive".into(),
             Page::Search => "Search".into(),
             Page::Liked => "Liked Songs".into(),
             Page::Playlists => "Playlists".into(),
@@ -1544,7 +1540,6 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        profile_scope!("render_topbar");
         let can_back = !self.history.is_empty();
         let can_forward = !self.forward.is_empty();
         let history_btn = |id: &'static str, icon: Icon, enabled: bool, back: bool| {
@@ -1805,19 +1800,21 @@ impl Desk {
                 search_entity.update(cx, |s, _| s.search_bounds.set(bounds.first().copied()));
             })
             .child(search_pill);
-        if self.dialog.is_some() {
-            if !search_focused {
-                self.search_motion = Default::default();
+        let search_menu =
+            search_focused && matches!(self.dialog, Some(Dialog::Track(..) | Dialog::AddTo(..)));
+        if self.dialog.is_none() || search_menu {
+            if let Some(size) = self.search_motion.update(
+                search_focused,
+                self.library.data.lyrics.reduce_motion,
+                window,
+            ) {
+                search_control = search_control.child(deferred(motion::pointer_events(
+                    self.render_search_dropdown(compact, size, window, cx),
+                    search_focused,
+                )));
             }
-        } else if let Some(size) = self.search_motion.update(
-            self.editing_search,
-            self.library.data.lyrics.reduce_motion,
-            window,
-        ) {
-            search_control = search_control.child(deferred(motion::pointer_events(
-                self.render_search_dropdown(compact, size, window, cx),
-                self.editing_search,
-            )));
+        } else if !search_focused {
+            self.search_motion = Default::default();
         }
 
         let notifications_open = matches!(self.dialog, Some(Dialog::Notifications));
@@ -1829,15 +1826,7 @@ impl Desk {
         if notifications_amount.is_none() {
             self.notification_motion = Default::default();
         }
-        let unread = self.notifications_unread
-            || self
-                .library
-                .data
-                .social
-                .shares
-                .inbox
-                .iter()
-                .any(|share| share.unread);
+        let unread = self.notifications_unread || self.library.data.social.shares.unread();
         let notifications_button = keyboard_control(div().id("notifications"))
             .relative()
             .size(px(34.))
@@ -1885,7 +1874,7 @@ impl Desk {
                 } else {
                     s.close_search();
                     s.notifications_unread = false;
-                    s.read_song_notifications();
+                    s.read_share_notifications();
                     s.dialog = Some(Dialog::Notifications);
                 }
                 cx.notify();
@@ -2108,20 +2097,6 @@ impl Desk {
         };
 
         let (kicker, title, subtitle, art_el, can_fav, is_fav, pl_id) = match self.page {
-            Page::Featured => (
-                "CURATED PLAYLIST",
-                "Night Drive".to_owned(),
-                format!("Synthwave · {}", summary()),
-                img(artwork::NIGHT_DRIVE.clone())
-                    .size(px(art_sz))
-                    .rounded(px(4.))
-                    .object_fit(ObjectFit::Cover)
-                    .shadow_2xl()
-                    .into_any_element(),
-                true,
-                self.library.data.night_drive_saved,
-                None,
-            ),
             Page::Liked => (
                 "PLAYLIST",
                 "Liked Songs".to_owned(),
@@ -2633,18 +2608,27 @@ impl Desk {
                     .font_family(self.library.data.ui_font.family())
                     .shadow_md()
             })
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
-                    s.close_search();
-                    s.dialog = Some(Dialog::Track(
-                        t_rclick.clone(),
-                        Some((page, i)),
-                        event.position,
-                    ));
-                    cx.notify();
-                }),
-            )
+            .map(|row| {
+                if search_row {
+                    row.on_mouse_up(
+                        MouseButton::Right,
+                        Self::search_track_menu(t_rclick, Some((page, i)), cx),
+                    )
+                } else {
+                    row.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
+                            s.close_search();
+                            s.dialog = Some(Dialog::Track(
+                                t_rclick.clone(),
+                                Some((page, i)),
+                                event.position,
+                            ));
+                            cx.notify();
+                        }),
+                    )
+                }
+            })
             .child(main_click)
             .child(
                 div()
@@ -2768,6 +2752,7 @@ impl Desk {
             || self.queue_motion.drag.is_some()
             || self.listener_view.overview_reorder.has_press()
             || self.sidebar_settings_reorder.has_press()
+            || self.theme_reorder.has_press()
             || limit <= px(0.)
         {
             self.main_wheel = None;
@@ -2795,7 +2780,6 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        profile_scope!("render_main");
         let compact = compact || window.viewport_size().width - px(side_width) < px(800.);
         if let Some(motion) = &mut self.main_wheel {
             if !self.library.data.lyrics.reduce_motion && motion.advance(&self.scroll) {
@@ -2959,7 +2943,6 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        profile_scope!("render_collection_rows");
         let page = self.page;
         let count = indices.len();
         let height = px(if page == Page::Search {
@@ -3081,7 +3064,6 @@ impl Desk {
 
 impl Render for Desk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        profile_scope!("render");
         let ui_font = self.library.data.ui_font;
         if !self.loaded_ui_fonts.contains(&ui_font) {
             self.loaded_ui_fonts.push(ui_font);
@@ -3115,10 +3097,6 @@ impl Render for Desk {
         }
         window.set_interactive_colors_immediate(sync_colors);
         theme::sync_window_border(window, &mut self.window_border_color);
-        #[cfg(feature = "profiling")]
-        if self.benchmark {
-            crate::core::profiling::record_draw();
-        }
         window.set_interactive_style_animations(!self.library.data.lyrics.reduce_motion);
         self.update_profile_media(window, cx);
         self.update_sidebar_motion(window);

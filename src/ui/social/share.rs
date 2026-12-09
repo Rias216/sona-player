@@ -1,11 +1,12 @@
 use super::{friends, profile};
 use crate::ui::*;
 use crate::{
-    library::ProfileImageBytes,
+    library::{ProfileImageBytes, ThemePreset},
     playback::engine::Waveform,
     playback::lyrics::{SectionKind, Version},
     social::{
-        NOTE_LIMIT, ReceivedShare, SharedTrack, SongHighlight, SongNote, read_share_attachment,
+        Contact, NOTE_LIMIT, ReceivedShare, SharedTrack, SongHighlight, SongNote,
+        read_share_attachment,
     },
 };
 use gpui::{HighlightStyle, Size, StyledText};
@@ -25,6 +26,13 @@ pub(crate) struct ShareDraft {
     highlight_preview: Option<SongHighlight>,
     media: ProfileImageBytes,
     picking: bool,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct ThemeShareDraft {
+    recipient: Option<PublicKey>,
+    recipients: ScrollHandle,
     error: Option<String>,
 }
 
@@ -968,12 +976,22 @@ impl Desk {
         true
     }
 
-    pub(crate) fn handle_song_share_key(
+    pub(crate) fn handle_share_key(
         &mut self,
         key: &Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if matches!(self.dialog, Some(Dialog::SendTheme(..)))
+            && key.key == "enter"
+            && key.modifiers.control
+        {
+            self.send_theme_draft(cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return true;
+        }
         let Some(Dialog::SendSong(_, draft)) = self.dialog.clone() else {
             return false;
         };
@@ -1064,6 +1082,21 @@ impl Desk {
             waveform: highlight.and_then(|_| draft.waveform.data().cloned()),
         };
         match self.queue_song_share(peer, song, &draft.media.bytes(), cx) {
+            Ok(()) => self.dialog = None,
+            Err(error) => draft.error = Some(error.to_string()),
+        }
+    }
+
+    fn send_theme_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::SendTheme(theme, draft)) = self.dialog.clone() else {
+            return;
+        };
+        let mut draft = draft.borrow_mut();
+        let Some(peer) = draft.recipient else {
+            draft.error = Some("Choose a friend to send this theme to.".into());
+            return;
+        };
+        match self.queue_theme_share(peer, theme, cx) {
             Ok(()) => self.dialog = None,
             Err(error) => draft.error = Some(error.to_string()),
         }
@@ -1192,6 +1225,269 @@ impl Desk {
         )
     }
 
+    fn share_contacts(&self) -> Vec<(&PublicKey, &Contact)> {
+        let mut friends: Vec<_> = self
+            .library
+            .data
+            .social
+            .contacts
+            .iter()
+            .filter(|(_, contact)| contact.mutual())
+            .collect();
+        friends.sort_by_cached_key(|(_, contact)| contact.name().to_lowercase());
+        friends
+    }
+
+    fn share_recipients(
+        &self,
+        friends: Vec<(&PublicKey, &Contact)>,
+        recipient: Option<PublicKey>,
+        scroll: &ScrollHandle,
+        compact: bool,
+        cx: &Context<Self>,
+        register: &impl Fn(ElementId, Stateful<Div>, Option<(ScrollHandle, usize)>) -> Stateful<Div>,
+    ) -> Stateful<Div> {
+        let theme = palette();
+        div()
+            .id("share-friend-list")
+            .track_scroll(scroll)
+            .overflow_y_scroll()
+            .max_h(px(136.))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .when(compact, |list| {
+                list.max_h(px(180.))
+                    .p_1()
+                    .rounded(px(9.))
+                    .bg(rgb(theme.panel))
+                    .border_1()
+                    .border_color(rgb(theme.border))
+            })
+            .children(
+                friends
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (&peer, contact))| {
+                        let id = ElementId::Name(format!("share-friend-{}", peer.to_hex()).into());
+                        let selected = recipient == Some(peer);
+                        let choice = div()
+                            .id(id.clone())
+                            .h(px(if compact { 36. } else { 43. }))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .rounded(px(if compact { 6. } else { 10. }))
+                            .border_1()
+                            .border_color(rgb(if selected {
+                                mix_color(theme.border, theme.accent, 0.24)
+                            } else if compact {
+                                theme.panel
+                            } else {
+                                theme.border
+                            }))
+                            .cursor_pointer()
+                            .bg(rgb(if selected {
+                                mix_color(theme.card[0], theme.accent, 0.09)
+                            } else if compact {
+                                theme.panel
+                            } else {
+                                theme.card[0]
+                            }))
+                            .hover(|style| style.bg(rgb(palette().hover)))
+                            .child(friends::avatar(
+                                contact.profile.as_ref().map(|(_, p)| p.as_ref()),
+                                if compact { 23. } else { 26. },
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .child(contact.name().to_owned()),
+                            )
+                            .when(selected, |row| {
+                                row.child(
+                                    div()
+                                        .size(px(21.))
+                                        .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(rgba(accent_rgba(0x20)))
+                                        .child(draw_icon(
+                                            Icon::Check,
+                                            13.,
+                                            rgb(theme.accent).into(),
+                                        )),
+                                )
+                            })
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                match &s.dialog {
+                                    Some(Dialog::SendSong(_, draft)) => {
+                                        let mut draft = draft.borrow_mut();
+                                        draft.recipient = Some(peer);
+                                        draft.error = None;
+                                    }
+                                    Some(Dialog::SendTheme(_, draft)) => {
+                                        let mut draft = draft.borrow_mut();
+                                        draft.recipient = Some(peer);
+                                        draft.error = None;
+                                    }
+                                    _ => return,
+                                }
+                                cx.notify();
+                            }));
+                        register(id, choice, Some((scroll.clone(), index)))
+                    }),
+            )
+    }
+
+    pub(in crate::ui) fn render_theme_composer(
+        &self,
+        preset: &ThemePreset,
+        draft: &ThemeShareDraft,
+        window: &Window,
+        cx: &Context<Self>,
+        register: &impl Fn(ElementId, Stateful<Div>, Option<(ScrollHandle, usize)>) -> Stateful<Div>,
+    ) -> Stateful<Div> {
+        let close = register(
+            "share-close".into(),
+            icon_btn(
+                "share-close",
+                Icon::Close,
+                17.,
+                palette().muted,
+                cx.listener(|s, _, _, cx| {
+                    s.dialog = None;
+                    cx.notify();
+                }),
+            ),
+            None,
+        );
+        let surface = share_surface("send-theme", window)
+            .w(px(344.))
+            .p(px(14.))
+            .gap(px(12.))
+            .rounded(px(13.))
+            .bg(rgb(palette().modal))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(Self::theme_swatch(preset.colors, 30.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(palette().muted))
+                                    .child("Send theme"),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(text_px(17.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(preset.name.clone()),
+                            ),
+                    )
+                    .child(close),
+            );
+
+        let friends = self.share_contacts();
+        let explanation = if !self.library.data.social.enabled {
+            Some("Turn on Friends to share themes.")
+        } else if self.social.key.is_none() {
+            Some("Friends is unavailable. Check your Friends settings to reconnect.")
+        } else if friends.is_empty() {
+            Some("Add a friend and wait for them to accept before sending a theme.")
+        } else {
+            None
+        };
+        if let Some(explanation) = explanation {
+            let open = share_button(
+                "share-friends",
+                Icon::Person,
+                "Open Friends",
+                true,
+                cx.listener(|s, _, _, cx| {
+                    s.dialog = None;
+                    s.open_friends_tab();
+                    cx.notify();
+                }),
+            );
+            return surface
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(palette().muted))
+                        .child(explanation),
+                )
+                .child(div().flex().justify_end().child(register(
+                    "share-friends".into(),
+                    open,
+                    None,
+                )));
+        }
+
+        let send = modal_button(
+            "share-send",
+            "Send",
+            None,
+            ButtonTone::Primary,
+            cx.listener(|s, _, _, cx| {
+                s.send_theme_draft(cx);
+                cx.notify();
+            }),
+        )
+        .w(px(84.))
+        .h(px(32.))
+        .justify_center();
+        let action = if draft.recipient.is_some() {
+            register("share-send".into(), send, None).into_any_element()
+        } else {
+            div()
+                .w(px(84.))
+                .h(px(32.))
+                .rounded(px(9.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(palette().pill))
+                .text_color(rgb(palette().muted))
+                .text_sm()
+                .child("Send")
+                .into_any_element()
+        };
+        surface
+            .child(self.share_recipients(
+                friends,
+                draft.recipient,
+                &draft.recipients,
+                true,
+                cx,
+                register,
+            ))
+            .when_some(draft.error.as_ref(), |surface, error| {
+                surface.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0xff7a7a))
+                        .child(error.clone()),
+                )
+            })
+            .child(div().flex().justify_end().child(action))
+    }
+
     pub(in crate::ui) fn render_song_composer(
         &self,
         track: &Track,
@@ -1204,8 +1500,7 @@ impl Desk {
     ) -> Stateful<Div> {
         let prefs = &self.library.data.social;
         let shareable = SharedTrack::new(track).video.is_some();
-        let mut friends: Vec<_> = prefs.contacts.iter().filter(|(_, c)| c.mutual()).collect();
-        friends.sort_by_cached_key(|(_, contact)| contact.name().to_lowercase());
+        let friends = self.share_contacts();
         let close = register(
             "share-close".into(),
             icon_btn(
@@ -1432,82 +1727,14 @@ impl Desk {
                     ),
                 ))
         });
-        let recipients = div()
-            .id("share-friend-list")
-            .track_scroll(&draft.recipients)
-            .overflow_y_scroll()
-            .max_h(px(136.))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .children(
-                friends
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (&peer, contact))| {
-                        let id = ElementId::Name(format!("share-friend-{}", peer.to_hex()).into());
-                        let selected = draft.recipient == Some(peer);
-                        let choice = div()
-                            .id(id.clone())
-                            .h(px(43.))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px_2()
-                            .rounded(px(10.))
-                            .border_1()
-                            .border_color(rgb(if selected {
-                                mix_color(theme.border, theme.accent, 0.24)
-                            } else {
-                                theme.border
-                            }))
-                            .cursor_pointer()
-                            .bg(rgb(if selected {
-                                mix_color(theme.card[0], theme.accent, 0.09)
-                            } else {
-                                palette().card[0]
-                            }))
-                            .hover(|style| style.bg(rgb(palette().hover)))
-                            .child(friends::avatar(
-                                contact.profile.as_ref().map(|(_, p)| p.as_ref()),
-                                26.,
-                            ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .child(contact.name().to_owned()),
-                            )
-                            .when(selected, |row| {
-                                row.child(
-                                    div()
-                                        .size(px(21.))
-                                        .rounded_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .bg(rgba(accent_rgba(0x20)))
-                                        .child(draw_icon(
-                                            Icon::Check,
-                                            13.,
-                                            rgb(theme.accent).into(),
-                                        )),
-                                )
-                            })
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                if let Some(Dialog::SendSong(_, draft)) = &s.dialog {
-                                    let mut draft = draft.borrow_mut();
-                                    draft.recipient = Some(peer);
-                                    draft.error = None;
-                                    cx.notify();
-                                }
-                            }));
-                        register(id, choice, Some((draft.recipients.clone(), index)))
-                    }),
-            );
+        let recipients = self.share_recipients(
+            friends,
+            draft.recipient,
+            &draft.recipients,
+            false,
+            cx,
+            register,
+        );
 
         let note = register(
             "share-note".into(),
@@ -1919,7 +2146,7 @@ impl Desk {
             13.,
             palette().muted,
             cx.listener(move |s, _, window, cx| {
-                if s.dismiss_song_notification(peer, id, cx) {
+                if s.dismiss_share_notification(peer, id, cx) {
                     s.dialog_keys.focus_after_dismiss(&focus_id, window);
                 }
             }),

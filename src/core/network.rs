@@ -251,19 +251,6 @@ impl NetClient {
         rx.recv().context("Network runtime stopped")?
     }
 
-    #[cfg(feature = "profiling")]
-    pub(crate) fn block_on_bench<F, T>(&self, fut: F) -> T
-    where
-        F: std::future::Future<Output = T> + Send + 'static,
-        T: Send + 'static,
-    {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.inner.rt.spawn(async move {
-            let _ = tx.send(fut.await);
-        });
-        rx.recv().expect("bench runtime")
-    }
-
     pub fn prewarm_host(&self, host: &str) {
         let inner = Arc::clone(&self.inner);
         let host = host.to_owned();
@@ -407,10 +394,6 @@ impl NetClient {
         key: &HostKey,
         prefer_h2_lock: bool,
     ) -> Result<Conn> {
-        #[cfg(feature = "profiling")]
-        if crate::core::profiling::offline() {
-            bail!("Network disabled for fixture benchmarks");
-        }
         let pk = key.pool_key();
         let h2_cand = { inner.h2.lock().unwrap().get(&pk).cloned() };
         if let Some(mut s) = h2_cand
@@ -544,7 +527,6 @@ impl NetClient {
         max_bytes: usize,
         timeout_dur: Duration,
     ) -> Result<(HeaderMap<HeaderValue>, Bytes)> {
-        profile_scope!("request_buffered");
         self.run_sync(self.buffered_request(
             method,
             Url::parse(url_str)?,
@@ -860,7 +842,6 @@ impl NetClient {
     }
 
     pub fn get_stream(&self, url_str: &str, range: Option<(u64, u64)>) -> Result<StreamResponse> {
-        profile_scope!("get_stream");
         let client = self.clone();
         let url = url_str.to_owned();
         let (status, content_range, content_length, rx) = self.run_sync(async move {

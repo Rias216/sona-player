@@ -86,19 +86,6 @@ impl ProfileTab {
     }
 }
 
-impl OverviewPanel {
-    pub(in crate::ui) fn title(self) -> &'static str {
-        match self {
-            Self::Activity => "Echo activity",
-            Self::Habit => "Listening habit",
-            Self::Genres => "Genre spread",
-            Self::Tracks => "Top tracks",
-            Self::Artists => "Top artists",
-            Self::History => "Echo history",
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui) enum ProfileImage {
     Avatar,
@@ -828,15 +815,8 @@ fn playback_boundaries(period: Period, activity_start: u64, now: u64) -> Vec<u64
     boundaries
 }
 
-#[cfg(feature = "profiling")]
-pub(crate) fn bench_stats(library: &Library, now: u64) -> usize {
-    let stats = Stats::build(library, Period::All, now, 0);
-    stats.count + stats.unique_tracks + stats.unique_artists + stats.genres.len()
-}
-
 impl Stats {
     fn build(library: &Library, period: Period, now: u64, history_page: usize) -> Self {
-        profile_scope!("listener_stats");
         let listener = &library.listener;
         let mut stats = Self::default();
         let start = period.start(now);
@@ -1087,46 +1067,7 @@ fn listener_stats(library: &Library, period: Period, now: u64, page: usize) -> (
 
 pub(crate) fn shared_listener_profile(library: &Library) -> crate::social::Profile {
     use crate::social::{Profile, Ranking, SharedTrack, label, listener_name};
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use image::{codecs::jpeg::JpegEncoder, imageops::FilterType};
-
-    fn preview(bytes: &[u8], width: u32, height: u32, position: [f32; 2], budget: usize) -> String {
-        let Ok(image) = image::load_from_memory(bytes) else {
-            return String::new();
-        };
-        let (w, h) = (image.width(), image.height());
-        let crop_w = w.min((u64::from(h) * u64::from(width) / u64::from(height)).max(1) as u32);
-        let crop_h = h.min((u64::from(w) * u64::from(height) / u64::from(width)).max(1) as u32);
-        let origin = |size, crop, center: f32| {
-            ((size as f32 * center - crop as f32 / 2.).clamp(0., (size - crop) as f32)) as u32
-        };
-        let scaled = image
-            .crop_imm(
-                origin(w, crop_w, position[0]),
-                origin(h, crop_h, position[1]),
-                crop_w,
-                crop_h,
-            )
-            .resize_exact(width, height, FilterType::Triangle)
-            .to_rgb8();
-        let mut encoded = Vec::new();
-        for quality in [60, 38, 20] {
-            encoded.clear();
-            if JpegEncoder::new_with_quality(&mut encoded, quality)
-                .encode(
-                    scaled.as_raw(),
-                    width,
-                    height,
-                    image::ExtendedColorType::Rgb8,
-                )
-                .is_ok()
-                && encoded.len().div_ceil(3) * 4 <= budget
-            {
-                return STANDARD.encode(&encoded);
-            }
-        }
-        String::new()
-    }
+    use crate::social::image_preview as preview;
 
     let now = unix_time();
     let listener = &library.listener;
@@ -3521,6 +3462,7 @@ impl Desk {
                     listener.tracks.insert(id.clone(), track);
                 }
                 listener.listens.push(Listen {
+                    origin: 0,
                     track_id: id.into(),
                     played_at,
                 });
@@ -3649,6 +3591,7 @@ impl Desk {
         if self
             .edit(move |library| {
                 Arc::make_mut(&mut library.listener).username = username;
+                Arc::make_mut(&mut library.social).touch_device_name();
                 Ok(())
             })
             .is_some()

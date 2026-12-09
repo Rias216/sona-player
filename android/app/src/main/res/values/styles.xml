@@ -1,0 +1,11 @@
+<resources>
+    <style name="SonaTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#13131E</item>
+        <item name="android:colorAccent">#D8D0FF</item>
+        <item name="android:statusBarColor">#13131E</item>
+        <item name="android:navigationBarColor">#13131E</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+</resources>
+

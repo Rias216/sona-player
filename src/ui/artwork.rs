@@ -1,8 +1,6 @@
 use crate::library::catalog::Track;
 use crate::playback::lyrics::Blur;
-use gpui::{
-    App, Asset, AssetSource, Image, ImageFormat, RenderImage, SharedString, Styled, Window,
-};
+use gpui::{App, Asset, AssetSource, RenderImage, SharedString, Styled, Window};
 use std::{
     borrow::Cow,
     cell::Cell,
@@ -29,13 +27,6 @@ impl AssetSource for EmbeddedAssets {
         })
     }
 }
-
-pub static NIGHT_DRIVE: LazyLock<Arc<Image>> = LazyLock::new(|| {
-    Arc::new(Image::from_bytes(
-        ImageFormat::Jpeg,
-        include_bytes!("../../assets/night-drive.jpg").to_vec(),
-    ))
-});
 
 pub struct TheaterArtwork {
     pub id: gpui::ImageId,
@@ -307,7 +298,6 @@ impl TheaterArtwork {
         amount: u16,
         prepared: Option<(Arc<RenderImage>, [u32; 3])>,
     ) -> Option<Self> {
-        profile_scope!("new");
         use image::{Frame, RgbaImage};
         let (preview, colors) = prepared.or_else(|| Self::prepare(cover))?;
         let bytes = preview.as_bytes(0)?;
@@ -475,7 +465,6 @@ impl Cover {
                 Cow::Owned(bytes)
             }
         };
-        profile_scope!("cover_decode");
         let format = if bytes.starts_with(b"RIFF") {
             image::ImageFormat::WebP
         } else if bytes.starts_with(b"\x89PNG") {

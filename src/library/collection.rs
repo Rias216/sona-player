@@ -1,231 +1,43 @@
-use crate::library::catalog::{RelatedArtist, Track, TrackData};
+use super::FollowedArtist;
+use super::search_history::deserialize_search_history;
+pub use super::{
+    appearance::*,
+    playback_preferences::*,
+    search_history::{SearchHistoryEntry, push_search_history},
+    shared::{OverviewPanel, ProfileImageBytes, Shared},
+};
+use crate::library::catalog::{Track, TrackData};
 use anyhow::{Context, Result, ensure};
-use base64::{Engine as _, display::Base64Display, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     collections::HashSet,
     fmt, fs,
     io::{BufWriter, Write},
-    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, OnceLock},
     thread::{self, JoinHandle},
     time::{Duration, SystemTime},
 };
 
-// The writer holds immutable snapshots while edits copy only the collections they change.
-#[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Shared<T>(Arc<T>);
-
-impl<T> Shared<T> {
-    pub fn same_snapshot(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl<T> From<T> for Shared<T> {
-    fn from(value: T) -> Self {
-        Self(Arc::new(value))
-    }
-}
-
-impl<T> Deref for Shared<T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        &self.0
-    }
-}
-
-impl<T: Clone> DerefMut for Shared<T> {
-    fn deref_mut(&mut self) -> &mut T {
-        Arc::make_mut(&mut self.0)
-    }
-}
-
-impl<'a, T> IntoIterator for &'a Shared<T>
-where
-    &'a T: IntoIterator,
-{
-    type Item = <&'a T as IntoIterator>::Item;
-    type IntoIter = <&'a T as IntoIterator>::IntoIter;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.as_ref().into_iter()
-    }
-}
-
-#[derive(Clone, Default)]
-pub struct ProfileImageBytes(Arc<[u8]>);
-
-impl ProfileImageBytes {
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub fn bytes(&self) -> Arc<[u8]> {
-        self.0.clone()
-    }
-}
-
-impl From<Vec<u8>> for ProfileImageBytes {
-    fn from(bytes: Vec<u8>) -> Self {
-        Self(bytes.into())
-    }
-}
-
-impl From<Arc<[u8]>> for ProfileImageBytes {
-    fn from(bytes: Arc<[u8]>) -> Self {
-        Self(bytes)
-    }
-}
-
-impl Serialize for ProfileImageBytes {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(&Base64Display::new(&self.0, &STANDARD))
-    }
-}
-
-impl<'de> Deserialize<'de> for ProfileImageBytes {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ImageVisitor;
-
-        impl<'de> serde::de::Visitor<'de> for ImageVisitor {
-            type Value = ProfileImageBytes;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("base64 image data or a byte array")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                STANDARD.decode(value).map(Into::into).map_err(E::custom)
-            }
-
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut bytes = Vec::new();
-                while let Some(byte) = seq.next_element::<u8>()? {
-                    bytes.push(byte);
-                }
-                Ok(bytes.into())
-            }
-        }
-
-        deserializer.deserialize_any(ImageVisitor)
-    }
-}
-
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DailySnapshot {
     pub day: u64,
     pub mixes: [crate::mixes::Mix; 3],
-    pub stations: [Vec<Track>; 3],
+    #[serde(deserialize_with = "deserialize_stations")]
+    pub stations: [Vec<Track>; 2],
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SearchHistoryEntry {
-    pub query: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub track: Option<Track>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub artist: Option<RelatedArtist>,
-}
-
-/// Inserts `entry` at the front of `history` while deduplicating matching items and
-/// upgrading any plain-text search entry whose query led to a clicked track or artist.
-pub fn push_search_history(history: &mut Vec<SearchHistoryEntry>, mut entry: SearchHistoryEntry) {
-    entry.query = entry.query.trim().to_owned();
-    if entry.query == "fixture"
-        || (entry.query.is_empty() && entry.track.is_none() && entry.artist.is_none())
-    {
-        return;
-    }
-    let is_rich = entry.track.is_some() || entry.artist.is_some();
-    if !is_rich
-        && history.iter().any(|existing| {
-            (existing.track.is_some() || existing.artist.is_some())
-                && existing.query.eq_ignore_ascii_case(&entry.query)
-        })
-    {
-        // Keep the existing clicked track/artist instead of adding a redundant plain query.
-        return;
-    }
-    history.retain(|existing| {
-        if let (Some(a), Some(b)) = (&existing.track, &entry.track) {
-            return a.id != b.id;
-        }
-        if let (Some(a), Some(b)) = (&existing.artist, &entry.artist) {
-            if !a.browse_id.is_empty() && !b.browse_id.is_empty() {
-                return a.browse_id != b.browse_id;
-            }
-            return !a.name.eq_ignore_ascii_case(&b.name);
-        }
-        if existing.track.is_none() && existing.artist.is_none() {
-            if !is_rich {
-                return !existing.query.eq_ignore_ascii_case(&entry.query);
-            }
-            if !entry.query.is_empty()
-                && (existing.query.eq_ignore_ascii_case(&entry.query)
-                    || entry
-                        .query
-                        .to_ascii_lowercase()
-                        .starts_with(&existing.query.to_ascii_lowercase()))
-            {
-                return false;
-            }
-            if let Some(artist) = &entry.artist
-                && existing.query.eq_ignore_ascii_case(&artist.name)
-            {
-                return false;
-            }
-            if let Some(track) = &entry.track
-                && existing.query.eq_ignore_ascii_case(&track.title)
-            {
-                return false;
-            }
-        }
-        true
-    });
-    history.insert(0, entry);
-    history.truncate(12);
-}
-
-fn deserialize_search_history<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Vec<SearchHistoryEntry>, D::Error>
+fn deserialize_stations<'de, D>(deserializer: D) -> Result<[Vec<Track>; 2], D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum RawEntry {
-        Text(String),
-        Rich(SearchHistoryEntry),
+    let mut stations = Vec::<Vec<Track>>::deserialize(deserializer)?;
+    if stations.len() == 3 {
+        stations.remove(0);
     }
-    let raw = Vec::<RawEntry>::deserialize(deserializer)?;
-    Ok(raw
-        .into_iter()
-        .filter_map(|entry| match entry {
-            RawEntry::Text(query) => {
-                let q = query.trim().to_owned();
-                (!q.is_empty()).then_some(SearchHistoryEntry {
-                    query: q,
-                    track: None,
-                    artist: None,
-                })
-            }
-            RawEntry::Rich(mut item) => {
-                item.query = item.query.trim().to_owned();
-                (!item.query.is_empty() || item.track.is_some() || item.artist.is_some())
-                    .then_some(item)
-            }
-        })
-        .collect())
+    Ok(stations.try_into().unwrap_or_default())
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -233,7 +45,6 @@ where
 pub struct Library {
     pub liked: Shared<Vec<Track>>,
     pub playlists: Shared<Vec<Playlist>>,
-    pub night_drive_saved: bool,
     pub recent: Shared<Vec<Track>>,
     pub listener: Arc<ListenerProfile>,
     pub resume: Option<ResumePoint>,
@@ -243,6 +54,12 @@ pub struct Library {
     pub theme: Theme,
     pub dark_accent: Option<u32>,
     pub custom_theme: CustomTheme,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub theme_presets: Shared<Vec<ThemePreset>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_theme_preset: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    builtin_theme_positions: Option<[usize; 2]>,
     pub lyrics: crate::playback::lyrics::Preferences,
     pub discord: crate::playback::discord::Preferences,
     #[serde(skip_serializing_if = "crate::social::Preferences::is_empty")]
@@ -291,17 +108,6 @@ pub enum ListenerBanner {
     Collage,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OverviewPanel {
-    Activity,
-    Habit,
-    Genres,
-    Tracks,
-    Artists,
-    History,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum OverviewWidth {
     Automatic,
@@ -328,19 +134,7 @@ impl ListenerProfile {
     }
 
     pub fn overview_order(&self) -> Vec<OverviewPanel> {
-        use OverviewPanel::*;
-        let mut order = Vec::with_capacity(6);
-        for panel in self
-            .overview_order
-            .iter()
-            .copied()
-            .chain([Activity, Habit, Genres, Tracks, Artists, History])
-        {
-            if !order.contains(&panel) {
-                order.push(panel);
-            }
-        }
-        order
+        OverviewPanel::ordered(&self.overview_order)
     }
 
     pub fn active_banner(&self) -> ListenerBanner {
@@ -358,12 +152,16 @@ impl ListenerProfile {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Listen {
+    #[serde(default, skip_serializing_if = "crate::device_sync::is_local")]
+    pub origin: u64,
     pub track_id: Arc<str>,
     pub played_at: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PlaybackSpan {
+    #[serde(default, skip_serializing_if = "crate::device_sync::is_local")]
+    pub origin: u64,
     pub track_id: Arc<str>,
     pub start_ms: u64,
     pub end_ms: u64,
@@ -372,7 +170,8 @@ pub struct PlaybackSpan {
 
 impl PlaybackSpan {
     pub fn merge(&mut self, next: &Self) -> bool {
-        if self.track_id != next.track_id
+        if self.origin != next.origin
+            || self.track_id != next.track_id
             || next.end_ms <= self.end_ms
             || self.end_ms.abs_diff(next.start_ms) > 125
         {
@@ -404,6 +203,8 @@ fn deserialize_listens<'de, D: serde::Deserializer<'de>>(
         #[serde(borrow)]
         track_id: Cow<'a, str>,
         played_at: u64,
+        #[serde(default)]
+        origin: u64,
     }
 
     struct Listens;
@@ -431,6 +232,7 @@ fn deserialize_listens<'de, D: serde::Deserializer<'de>>(
                 listens.push(Listen {
                     track_id,
                     played_at: entry.played_at,
+                    origin: entry.origin,
                 });
             }
             Ok(listens.into())
@@ -453,251 +255,6 @@ pub fn unix_time_ms() -> u64 {
         .as_millis() as u64
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Theme {
-    #[default]
-    #[serde(alias = "violet")]
-    Sona,
-    #[serde(alias = "graphite", alias = "ocean", alias = "ember")]
-    Dark,
-    Custom,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CustomTheme {
-    pub accent: u32,
-    pub background: u32,
-}
-
-impl Default for CustomTheme {
-    fn default() -> Self {
-        Self {
-            accent: 0x86dbc6,
-            background: 0x101b1c,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ShuffleMode {
-    #[default]
-    Off,
-    On,
-    Endless,
-}
-
-impl ShuffleMode {
-    pub fn is_active(self) -> bool {
-        self != Self::Off
-    }
-
-    pub fn next(self) -> Self {
-        match self {
-            Self::Off => Self::On,
-            Self::On => Self::Endless,
-            Self::Endless => Self::Off,
-        }
-    }
-}
-
-fn deserialize_shuffle_mode<'de, D>(deserializer: D) -> std::result::Result<ShuffleMode, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Raw {
-        Bool(bool),
-        Mode(ShuffleMode),
-    }
-    Ok(match Raw::deserialize(deserializer)? {
-        Raw::Bool(false) => ShuffleMode::Off,
-        Raw::Bool(true) => ShuffleMode::On,
-        Raw::Mode(mode) => mode,
-    })
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Repeat {
-    #[default]
-    Off,
-    All,
-    One,
-}
-
-pub const EQ_FREQS: [f32; 6] = [60., 150., 400., 1000., 2400., 15000.];
-pub const EQ_LABELS: [&str; 6] = ["60 Hz", "150 Hz", "400 Hz", "1 kHz", "2.4 kHz", "15 kHz"];
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum EqPreset {
-    #[default]
-    Flat,
-    Acoustic,
-    BassBoost,
-    BassReducer,
-    Classical,
-    Dance,
-    Deep,
-    Electronic,
-    HipHop,
-    Jazz,
-    Latin,
-    Loudness,
-    Lounge,
-    Piano,
-    Pop,
-    Rnb,
-    Rock,
-    SmallSpeakers,
-    SpokenWord,
-    TrebleBoost,
-    TrebleReducer,
-    VocalBoost,
-    Custom,
-}
-
-impl EqPreset {
-    pub const ALL: [Self; 22] = [
-        Self::Flat,
-        Self::Acoustic,
-        Self::BassBoost,
-        Self::BassReducer,
-        Self::Classical,
-        Self::Dance,
-        Self::Deep,
-        Self::Electronic,
-        Self::HipHop,
-        Self::Jazz,
-        Self::Latin,
-        Self::Loudness,
-        Self::Lounge,
-        Self::Piano,
-        Self::Pop,
-        Self::Rnb,
-        Self::Rock,
-        Self::SmallSpeakers,
-        Self::SpokenWord,
-        Self::TrebleBoost,
-        Self::TrebleReducer,
-        Self::VocalBoost,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Flat => "Flat",
-            Self::Acoustic => "Acoustic",
-            Self::BassBoost => "Bass Booster",
-            Self::BassReducer => "Bass Reducer",
-            Self::Classical => "Classical",
-            Self::Dance => "Dance",
-            Self::Deep => "Deep",
-            Self::Electronic => "Electronic",
-            Self::HipHop => "Hip-Hop",
-            Self::Jazz => "Jazz",
-            Self::Latin => "Latin",
-            Self::Loudness => "Loudness",
-            Self::Lounge => "Lounge",
-            Self::Piano => "Piano",
-            Self::Pop => "Pop",
-            Self::Rnb => "R&B",
-            Self::Rock => "Rock",
-            Self::SmallSpeakers => "Small Speakers",
-            Self::SpokenWord => "Spoken Word",
-            Self::TrebleBoost => "Treble Booster",
-            Self::TrebleReducer => "Treble Reducer",
-            Self::VocalBoost => "Vocal Booster",
-            Self::Custom => "Custom",
-        }
-    }
-
-    /// Gain values in dB for [60 Hz, 150 Hz, 400 Hz, 1 kHz, 2.4 kHz, 15 kHz].
-    pub fn bands(self) -> [f32; 6] {
-        match self {
-            Self::Flat | Self::Custom => [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            Self::Acoustic => [3.5, 2.0, 1.0, 1.5, 3.0, 2.5],
-            Self::BassBoost => [6.5, 4.5, 1.5, 0.0, 0.0, 0.0],
-            Self::BassReducer => [-6.5, -4.5, -2.0, 0.0, 0.0, 0.0],
-            Self::Classical => [4.0, 2.5, -1.5, 0.0, 2.5, 4.0],
-            Self::Dance => [4.5, 5.5, 1.0, 0.0, 3.5, 4.5],
-            Self::Deep => [5.0, 3.5, 1.5, -1.0, -2.0, -3.5],
-            Self::Electronic => [5.5, 3.5, -1.0, 1.5, 4.0, 5.0],
-            Self::HipHop => [5.5, 4.0, 0.5, -1.0, 2.0, 3.0],
-            Self::Jazz => [3.5, 2.0, -1.5, 2.0, 1.5, 3.5],
-            Self::Latin => [4.0, 2.5, -1.0, -1.0, 2.5, 4.5],
-            Self::Loudness => [5.5, 3.0, 0.0, -1.0, 3.0, 5.0],
-            Self::Lounge => [-2.5, -1.0, 3.0, 2.0, -1.0, -2.0],
-            Self::Piano => [2.5, 1.5, 0.0, 2.5, 3.5, 2.5],
-            Self::Pop => [-1.5, 2.0, 4.0, 2.5, 0.5, -1.5],
-            Self::Rnb => [4.5, 5.0, 1.5, -1.5, 2.0, 3.0],
-            Self::Rock => [4.5, 2.5, -1.5, 1.0, 3.5, 4.5],
-            Self::SmallSpeakers => [6.0, 4.0, 2.0, 0.5, 2.0, 3.5],
-            Self::SpokenWord => [-4.5, -2.0, 2.0, 4.5, 3.5, -2.5],
-            Self::TrebleBoost => [0.0, 0.0, 0.0, 1.5, 4.0, 6.5],
-            Self::TrebleReducer => [0.0, 0.0, 0.0, -1.5, -4.0, -6.5],
-            Self::VocalBoost => [-2.5, -1.0, 2.5, 4.5, 3.5, 0.5],
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct EqualizerPreferences {
-    pub enabled: bool,
-    pub preset: EqPreset,
-    pub bands: [f32; 6],
-    pub preamp_db: f32,
-    pub auto_headroom: bool,
-}
-
-impl Default for EqualizerPreferences {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            preset: EqPreset::Flat,
-            bands: [0.0; 6],
-            preamp_db: 0.0,
-            auto_headroom: true,
-        }
-    }
-}
-
-pub const MAX_SONG_BLEND_SECONDS: u8 = 6;
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PlaybackPreferences {
-    pub volume: f64,
-    pub audible_volume: f64,
-    #[serde(deserialize_with = "deserialize_shuffle_mode")]
-    pub shuffle: ShuffleMode,
-    pub repeat: Repeat,
-    pub show_remaining: bool,
-    pub loudness_normalization: bool,
-    pub loudness_target_lufs: f64,
-    pub loudness_boost: bool,
-    pub song_blend_seconds: u8,
-    pub equalizer: EqualizerPreferences,
-}
-
-impl Default for PlaybackPreferences {
-    fn default() -> Self {
-        Self {
-            volume: 1.,
-            audible_volume: 1.,
-            shuffle: ShuffleMode::Off,
-            repeat: Repeat::Off,
-            show_remaining: false,
-            loudness_normalization: true,
-            loudness_target_lufs: -14.0,
-            loudness_boost: false,
-            song_blend_seconds: 0,
-            equalizer: EqualizerPreferences::default(),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SidebarItem {
     Home,
@@ -713,7 +270,7 @@ pub enum SidebarItem {
     Recent,
     // Older sidebar preferences can still contain the former Profile shortcut.
     Profile,
-    NightDrive,
+    NightDrive, // Legacy sidebar preference, omitted by `sidebar_items`.
     Playlist(u64),
 }
 
@@ -727,15 +284,122 @@ pub struct SidebarPreferences {
     pub hidden_items: Vec<SidebarItem>,
 }
 
+impl ThemeColors {
+    pub fn apply(self, library: &mut Library) {
+        let (theme, custom, dark_accent) = self.selection();
+        library.theme = theme;
+        match theme {
+            Theme::Sona => {}
+            Theme::Dark => library.dark_accent = dark_accent,
+            Theme::Custom => library.custom_theme = custom,
+        }
+    }
+}
+
 impl Library {
+    pub(crate) fn theme_order(&self) -> Vec<ThemeChoice> {
+        let mut order: Vec<_> = self
+            .theme_presets
+            .iter()
+            .map(|preset| ThemeChoice::Preset(preset.key()))
+            .collect();
+        let [sona, dark] = self.builtin_theme_positions.unwrap_or([0, 1]);
+        let mut builtins = [(sona, ThemeChoice::Sona), (dark, ThemeChoice::Dark)];
+        builtins.sort_by_key(|&(index, _)| index);
+        let mut next = 0;
+        for (index, choice) in builtins {
+            let index = index.clamp(next, order.len());
+            order.insert(index, choice);
+            next = index + 1;
+        }
+        order
+    }
+
+    fn save_builtin_theme_positions(&mut self, order: &[ThemeChoice]) {
+        let position = |choice| order.iter().position(|&item| item == choice).unwrap();
+        let positions = [position(ThemeChoice::Sona), position(ThemeChoice::Dark)];
+        self.builtin_theme_positions = (positions != [0, 1]).then_some(positions);
+    }
+
+    pub(crate) fn theme_preset_index(&self, key: u64) -> Option<usize> {
+        self.theme_presets
+            .iter()
+            .position(|preset| preset.key() == key)
+    }
+
+    pub(crate) fn reorder_theme(&mut self, from: ThemeChoice, to: ThemeChoice) -> Result<()> {
+        let mut order = self.theme_order();
+        let source = order
+            .iter()
+            .position(|&item| item == from)
+            .context("Theme changed")?;
+        let target = order
+            .iter()
+            .position(|&item| item == to)
+            .context("Theme changed")?;
+        order.remove(source);
+        order.insert(target, from);
+        if let ThemeChoice::Preset(key) = from {
+            let active = self
+                .selected_theme_preset()
+                .map(|index| self.theme_presets[index].key());
+            let source = self
+                .theme_preset_index(key)
+                .context("Theme preset changed")?;
+            let target = order[..target]
+                .iter()
+                .filter(|item| matches!(item, ThemeChoice::Preset(_)))
+                .count();
+            if source != target {
+                let preset = self.theme_presets.remove(source);
+                self.theme_presets.insert(target, preset);
+                self.active_theme_preset = active.and_then(|key| self.theme_preset_index(key));
+            }
+        }
+        self.save_builtin_theme_positions(&order);
+        Ok(())
+    }
+
+    pub(crate) fn remove_theme_preset(&mut self, key: u64) -> Result<bool> {
+        let index = self
+            .theme_preset_index(key)
+            .context("Theme preset changed")?;
+        let mut order = self.theme_order();
+        let position = order
+            .iter()
+            .position(|&item| item == ThemeChoice::Preset(key))
+            .context("Theme preset changed")?;
+        order.remove(position);
+        self.save_builtin_theme_positions(&order);
+        let was_active = self.selected_theme_preset() == Some(index);
+        self.theme_presets.remove(index);
+        self.active_theme_preset = match self.active_theme_preset {
+            Some(active) if active == index => None,
+            Some(active) if active > index => Some(active - 1),
+            active => active,
+        };
+        if was_active {
+            if self.theme_presets.is_empty() {
+                let neighbor = order[position.min(order.len() - 1)];
+                self.theme = if neighbor == ThemeChoice::Dark {
+                    Theme::Dark
+                } else {
+                    Theme::Sona
+                };
+            } else {
+                let replacement = index.min(self.theme_presets.len() - 1);
+                self.theme_presets[replacement].colors.apply(self);
+                self.active_theme_preset = Some(replacement);
+            }
+        }
+        Ok(was_active)
+    }
+
     pub fn sidebar_items(&self) -> Vec<SidebarItem> {
         use SidebarItem::*;
         let mut available = vec![
             Home, Search, Queue, Liked, Playlists, Albums, Artists, Radio, Mixes, Downloads, Recent,
         ];
-        if self.night_drive_saved {
-            available.push(NightDrive);
-        }
         available.extend(self.playlists.iter().map(|playlist| Playlist(playlist.id)));
         let mut seen = std::collections::HashSet::new();
         self.sidebar
@@ -747,15 +411,6 @@ impl Library {
             .filter(|item| seen.insert(*item))
             .collect()
     }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct FollowedArtist {
-    pub name: String,
-    #[serde(default)]
-    pub browse_id: String,
-    #[serde(default)]
-    pub thumbnail: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -834,7 +489,6 @@ pub struct Collection {
 
 impl Collection {
     pub fn open(path: PathBuf) -> Result<Self> {
-        profile_scope!("open");
         let data = Self::read(&path)?;
         let stamp = file_stamp(&path);
         let writer = Arc::new((
@@ -872,10 +526,7 @@ impl Collection {
                         };
                         pending
                     };
-                    let new_stamp = {
-                        profile_scope!("write");
-                        Self::write(&snapshot, &w_path, &lock_path, &tmp_path)
-                    };
+                    let new_stamp = { Self::write(&snapshot, &w_path, &lock_path, &tmp_path) };
                     let mut g = w_shared.0.lock().unwrap();
                     if let Ok(st) = new_stamp {
                         g.stamp = st;
@@ -919,8 +570,11 @@ impl Collection {
             .copied()
             .find(|byte| !byte.is_ascii_whitespace());
         if first != Some(b'[') {
-            return Track::with_shared_metadata(|| serde_json::from_slice(&bytes))
-                .context("Could not read the Sona library");
+            let mut library: Library =
+                Track::with_shared_metadata(|| serde_json::from_slice(&bytes))
+                    .context("Could not read the Sona library")?;
+            library.restore_theme_selection();
+            return Ok(library);
         }
 
         // Earlier versions stored Saved tracks as a bare JSON array.
@@ -955,7 +609,6 @@ impl Collection {
     }
 
     pub fn edit<T>(&mut self, change: impl FnOnce(&mut Library) -> Result<T>) -> Result<T> {
-        profile_scope!("edit");
         // Reload only if an external window modified the file on disk since our last sync.
         let external_change = {
             let g = self.writer.0.lock().unwrap();
@@ -1009,6 +662,49 @@ impl Drop for Collection {
 }
 
 impl Library {
+    pub fn theme_colors(&self) -> ThemeColors {
+        ThemeColors::capture(self.theme, self.custom_theme, self.dark_accent)
+    }
+
+    pub fn selected_theme_preset(&self) -> Option<usize> {
+        let colors = self.theme_colors();
+        self.active_theme_preset.filter(|&index| {
+            self.theme_presets
+                .get(index)
+                .is_some_and(|preset| preset.colors == colors)
+        })
+    }
+
+    pub fn edit_theme_colors(&mut self, edit: impl FnOnce(&mut CustomTheme, &mut Option<u32>)) {
+        let selected = self.selected_theme_preset();
+        edit(&mut self.custom_theme, &mut self.dark_accent);
+        if let Some(index) = selected {
+            let colors = self.theme_colors();
+            self.theme_presets[index].colors = colors;
+        }
+    }
+
+    fn restore_theme_selection(&mut self) {
+        if self.theme != Theme::Custom || self.selected_theme_preset().is_some() {
+            return;
+        }
+        let colors = self.theme_colors();
+        let existing = self
+            .theme_presets
+            .iter()
+            .position(|preset| preset.colors == colors);
+        let index = existing.unwrap_or_else(|| {
+            let index = self.theme_presets.len();
+            self.theme_presets.push(ThemePreset {
+                name: "My theme".into(),
+                colors,
+                key: next_theme_preset_key(),
+            });
+            index
+        });
+        self.active_theme_preset = Some(index);
+    }
+
     pub fn playlist_mut(&mut self, id: u64) -> Result<&mut Playlist> {
         self.playlists
             .iter_mut()
@@ -1040,6 +736,103 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::catalog::RelatedArtist;
+
+    #[test]
+    fn deleting_active_theme_selects_a_neighbor() {
+        let mut library = Library::default();
+        for (name, accent) in [
+            ("First", 0x221133),
+            ("Second", 0x442244),
+            ("Third", 0x663344),
+        ] {
+            let colors = ThemeColors::Custom {
+                accent,
+                background: 0x111111,
+            };
+            library
+                .theme_presets
+                .push(ThemePreset::new(name, colors).unwrap());
+        }
+        library.theme_presets[1].colors.apply(&mut library);
+        library.active_theme_preset = Some(1);
+
+        assert!(
+            library
+                .remove_theme_preset(library.theme_presets[1].key())
+                .unwrap()
+        );
+        assert_eq!(library.selected_theme_preset(), Some(1));
+        assert_eq!(library.theme_presets[1].name, "Third");
+
+        assert!(
+            library
+                .remove_theme_preset(library.theme_presets[1].key())
+                .unwrap()
+        );
+        assert_eq!(library.selected_theme_preset(), Some(0));
+        assert_eq!(library.theme_presets[0].name, "First");
+
+        assert!(
+            library
+                .remove_theme_preset(library.theme_presets[0].key())
+                .unwrap()
+        );
+        assert_eq!(library.selected_theme_preset(), None);
+        assert_eq!(library.theme, Theme::Dark);
+    }
+
+    #[test]
+    fn theme_order_keeps_the_active_duplicate_through_reorder_and_reload() {
+        let legacy = r#"{
+            "theme": "dark",
+            "active_theme_preset": 1,
+            "theme_presets": [
+                {"name": "Night", "colors": {"theme": "dark", "accent": null}},
+                {"name": "Night", "colors": {"theme": "dark", "accent": null}}
+            ]
+        }"#;
+        let mut library: Library = serde_json::from_str(legacy).unwrap();
+        let first = ThemeChoice::Preset(library.theme_presets[0].key());
+        let second = ThemeChoice::Preset(library.theme_presets[1].key());
+        assert_ne!(first, second);
+        assert_eq!(
+            library.theme_order(),
+            [ThemeChoice::Sona, ThemeChoice::Dark, first, second]
+        );
+
+        library.reorder_theme(first, ThemeChoice::Dark).unwrap();
+        library.reorder_theme(second, ThemeChoice::Sona).unwrap();
+        assert_eq!(
+            library.theme_order(),
+            [second, ThemeChoice::Sona, first, ThemeChoice::Dark]
+        );
+        assert_eq!(library.selected_theme_preset(), Some(0));
+        let saved = serde_json::to_string(&library).unwrap();
+        let mut restored: Library = serde_json::from_str(&saved).unwrap();
+        let first_in_order = restored.theme_presets[0].key();
+        let second_in_order = restored.theme_presets[1].key();
+        assert_eq!(
+            restored.theme_order(),
+            [
+                ThemeChoice::Preset(first_in_order),
+                ThemeChoice::Sona,
+                ThemeChoice::Preset(second_in_order),
+                ThemeChoice::Dark
+            ]
+        );
+        assert_eq!(restored.selected_theme_preset(), Some(0));
+        assert!(!restored.remove_theme_preset(second_in_order).unwrap());
+        assert_eq!(
+            restored.theme_order(),
+            [
+                ThemeChoice::Preset(first_in_order),
+                ThemeChoice::Sona,
+                ThemeChoice::Dark
+            ]
+        );
+        assert_eq!(restored.selected_theme_preset(), Some(0));
+    }
 
     #[test]
     fn playback_preferences_deserialize_legacy_bool_and_endless() {

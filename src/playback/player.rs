@@ -1,3 +1,4 @@
+pub use super::dsp::track_gain_for;
 use super::{
     audio::{Audio, AudioEvent, WarmPlayer},
     engine::{AudioEngine, EngineEvent, PreparedAudio, TrackDecoder, Waveform, ensure_com_mta},
@@ -14,7 +15,6 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use async_channel::Sender as UiSender;
-use serde_json::json;
 use std::{
     collections::VecDeque,
     path::PathBuf,
@@ -50,7 +50,6 @@ pub enum Message {
     PrimeOutput,
     Preload(Option<Track>),
     Toggle,
-    Seek(f64),
     SeekTo(f64),
     Volume(f64),
     Loudness {
@@ -60,7 +59,6 @@ pub enum Message {
     },
     Equalizer(EqualizerPreferences),
     SongBlend(u8),
-    Sample,
     Resolved(u64, Result<Stream>),
     Preloaded(u64, Track, Result<Option<Stream>>),
     Audio(u64, AudioEvent),
@@ -162,7 +160,6 @@ pub enum Event {
     Audience(String, Result<crate::mixes::audience::Matches>),
     MixGenres(String, Result<Vec<String>>),
     ListenerGenre(String, Result<Option<String>>),
-    Bench(String),
 }
 
 #[derive(Clone, Copy)]
@@ -191,7 +188,6 @@ struct Standby {
     opened: bool,
     duration: f64,
     loudness_db: Option<f32>,
-    format: &'static str,
     alternate: Option<Url>,
     bridge_token: Option<u64>,
     cached_stream: bool,
@@ -305,34 +301,6 @@ pub fn perceptual_volume(slider: f64) -> f64 {
     }
 }
 
-/// Converts YouTube's `loudnessDb` (relative to -14 LUFS) into a normalization gain
-/// according to the user's loudness normalization settings.
-pub fn track_gain_for(
-    loudness_db: Option<f32>,
-    enabled: bool,
-    target_lufs: f64,
-    boost_quiet: bool,
-) -> f64 {
-    if !enabled {
-        return 1.0;
-    }
-    let Some(db) = loudness_db.filter(|v| v.is_finite()) else {
-        return 1.0;
-    };
-    let target = if target_lufs.is_finite() {
-        target_lufs.clamp(-20.0, -8.0)
-    } else {
-        -14.0
-    };
-    let delta_db = (target + 14.0) - f64::from(db);
-    let clamped_db = if boost_quiet {
-        delta_db.clamp(-18.0, 6.0)
-    } else {
-        delta_db.clamp(-18.0, 0.0)
-    };
-    10.0_f64.powf(clamped_db / 20.0).clamp(0.12, 2.0)
-}
-
 pub(crate) const MIN_LISTEN_SECONDS: u64 = 20;
 
 #[derive(Clone, Default)]
@@ -347,6 +315,7 @@ struct PlaybackUpdates {
 impl PlaybackLog {
     fn record(&self, track: &Track, end_ms: u64, played_ms: u64) {
         let span = PlaybackSpan {
+            origin: 0,
             track_id: Arc::from(track.id.as_str()),
             start_ms: end_ms.saturating_sub(played_ms),
             end_ms,
@@ -482,8 +451,8 @@ struct Player {
     state: State,
     alternate: Option<Url>,
     deadline: Option<(Instant, Timeout)>,
+    #[cfg(test)]
     fixture: Option<Url>,
-    benchmark: bool,
 }
 
 impl Player {
@@ -529,14 +498,6 @@ impl Player {
     }
 
     fn publish(&self) {
-        if self.benchmark {
-            println!(
-                "{}",
-                json!({"event":"state","id":self.state.track.as_ref().map(|t| &t.id),
-                "status":self.state.status,"position":self.state.position,"duration":self.state.duration,
-                "playing":self.state.playing,"audioOpen":self.audio_is_open()})
-            );
-        }
         let mut state = self.state.clone();
         state.sampled_at = Instant::now();
         if matches!(self.backend, Backend::Engine) {
@@ -646,13 +607,9 @@ impl Player {
     fn open_media_fallback(
         &mut self,
         url: &Url,
-        format: &str,
         token: Option<u64>,
         from_cache: bool,
     ) -> Result<()> {
-        if self.benchmark {
-            println!("{}", json!({"event":"source","format":format}));
-        }
         let autoplay = self.state.position == 0.;
         self.autoplay = autoplay;
         self.active_token = token;
@@ -705,7 +662,6 @@ impl Player {
         } else {
             0.
         };
-        let format = prep.format;
         let from_cache = prep.from_cache;
         let start_secs = prep.start_secs;
         if prep.loudness_db.is_some() || start_secs == 0.0 {
@@ -722,15 +678,13 @@ impl Player {
         };
         self.active_from_cache = from_cache;
         self.want_playing = true;
-        if let crate::playback::engine::TrackDecoder::Mp4 { stream, .. } = &prep.decoder {
-            stream.acquire_session();
-            self.active_stream = Some(Arc::clone(stream));
-        }
-        if self.benchmark {
-            println!(
-                "{}",
-                json!({"event":"source","format":format,"prepared":true})
-            );
+        match &prep.decoder {
+            TrackDecoder::Mp4 { stream, .. } => {
+                stream.acquire_session();
+                self.active_stream = Some(Arc::clone(stream));
+            }
+            #[cfg(test)]
+            TrackDecoder::Wav { .. } => {}
         }
         if let Some(engine) = &self.engine {
             self.backend = Backend::Engine;
@@ -772,9 +726,6 @@ impl Player {
                 active.acquire_session();
                 self.active_stream = Some(Arc::clone(&active));
                 self.backend = Backend::Engine;
-                if self.benchmark {
-                    println!("{}", json!({"event":"source","format":"offline AAC"}));
-                }
                 engine.start_cold_mp4(
                     active,
                     self.generation,
@@ -786,22 +737,20 @@ impl Player {
                 let uri = Url::from_file_path(&path)
                     .ok()
                     .context("Invalid offline file path")?;
-                self.open_media_fallback(&uri, "offline AAC", None, false)?;
+                self.open_media_fallback(&uri, None, false)?;
             }
             return Ok(());
         }
 
+        #[cfg(test)]
         if id == "fixture" {
             let url = self
                 .fixture
                 .clone()
-                .context("Benchmark fixture unavailable")?;
+                .context("Test audio fixture unavailable")?;
             if let Some(engine) = self.engine.clone()
                 && let Ok(path) = url.to_file_path()
             {
-                if self.benchmark {
-                    println!("{}", json!({"event":"source","format":"local audio"}));
-                }
                 self.status("Loading", Some(Timeout::Opening));
                 self.backend = Backend::Engine;
                 engine.start_cold_wav(
@@ -813,7 +762,7 @@ impl Player {
                 return Ok(());
             }
             self.status("Loading", Some(Timeout::Opening));
-            self.open_media_fallback(&url, "local audio", None, false)?;
+            self.open_media_fallback(&url, None, false)?;
             return Ok(());
         }
 
@@ -891,7 +840,9 @@ impl Player {
         } else {
             PREPARED_LEAD_SECS
         };
-        if target.id == "fixture" || local_path.is_some() && lead_secs == PREPARED_LEAD_SECS {
+        if (cfg!(test) && target.id == "fixture")
+            || (local_path.is_some() && lead_secs == PREPARED_LEAD_SECS)
+        {
             return;
         }
         if let Some(engine) = &self.engine {
@@ -959,7 +910,7 @@ impl Player {
                 .state
                 .track
                 .as_ref()
-                .is_some_and(|track| track.id != "fixture")
+                .is_some_and(|track| !cfg!(test) || track.id != "fixture")
     }
 
     fn sample_listening(&mut self) {
@@ -967,7 +918,7 @@ impl Player {
             .state
             .track
             .clone()
-            .filter(|track| track.id != "fixture")
+            .filter(|track| !cfg!(test) || track.id != "fixture")
         else {
             return;
         };
@@ -1016,7 +967,7 @@ impl Player {
             && !self.retried_uncached
             && self.want_playing
             && let Some(id) = self.state.track.as_ref().map(|t| t.id.clone())
-            && id != "fixture"
+            && (!cfg!(test) || id != "fixture")
         {
             self.retried_uncached = true;
             self.resolver.invalidate(&id);
@@ -1129,12 +1080,6 @@ impl Player {
                 self.listening.media_sample = None;
                 self.read_clock();
                 self.advanced = Some((Instant::now(), self.state.position));
-                if self.benchmark {
-                    println!(
-                        "{}",
-                        json!({"event":"seeked","position":self.state.position})
-                    );
-                }
                 self.publish();
             }
             AudioEvent::Ended => {
@@ -1195,12 +1140,6 @@ impl Player {
                 self.listening.media_sample = None;
                 self.state.position = actual;
                 self.advanced = Some((Instant::now(), actual));
-                if self.benchmark {
-                    println!(
-                        "{}",
-                        json!({"event":"seeked","position":self.state.position})
-                    );
-                }
                 self.publish();
             }
             EngineEvent::BlendReady => {
@@ -1242,7 +1181,7 @@ impl Player {
                     }
                     self.backend = Backend::None;
                     self.opened = false;
-                    self.open_media_fallback(&local, "audio/mp4 (AAC)", Some(tok), from_cache)?;
+                    self.open_media_fallback(&local, Some(tok), from_cache)?;
                     return Ok(());
                 }
                 bail!("{reason}");
@@ -1282,6 +1221,7 @@ impl Player {
         }
         let id = track.id.clone();
         let mix = engine.mix_format();
+        #[cfg(test)]
         if id == "fixture" {
             if let Some(url) = &self.fixture
                 && let Ok(path) = url.to_file_path()
@@ -1289,7 +1229,9 @@ impl Player {
             {
                 self.resume_prepared = Some((id, pos, prep));
             }
-        } else if let Some(active) = &self.active_stream {
+            return;
+        }
+        if let Some(active) = &self.active_stream {
             let warm_aac = engine.take_warm_aac();
             if let Ok(prep) = PreparedAudio::from_mp4(
                 id.clone(),
@@ -1407,7 +1349,6 @@ impl Player {
     }
 
     fn handle(&mut self, msg: Message) -> Result<()> {
-        profile_scope!("handle");
         match msg {
             Message::Play(mut track) => {
                 self.listening = ListeningProgress::default();
@@ -1466,9 +1407,6 @@ impl Player {
                     self.current_loudness_db = sb.loudness_db;
                     self.refresh_track_gain();
                     self.want_playing = true;
-                    if self.benchmark {
-                        println!("{}", json!({"event":"source","format":sb.format}));
-                    }
                     let eff = self.effective_media_volume();
                     if let Backend::Media(audio) = &self.backend {
                         audio.player.SetVolume(eff)?;
@@ -1518,16 +1456,9 @@ impl Player {
                     let resolver = self.resolver.clone();
                     let waveforms = self.waveforms.clone();
                     let local = self.offline_path(&id);
-                    let fixture = if id == "fixture" {
-                        self.fixture
-                            .as_ref()
-                            .and_then(|url| url.to_file_path().ok())
-                    } else {
-                        None
-                    };
                     net.spawn_blocking(move || {
                         let waveform =
-                            build_waveform(&resolver, &id, local, fixture, aborted).map(Arc::new);
+                            build_waveform(&resolver, &id, local, aborted).map(Arc::new);
                         if let Ok(waveform) = &waveform {
                             let mut waveforms = waveforms.lock().unwrap();
                             waveforms.retain(|(track, _)| *track != id);
@@ -1566,7 +1497,7 @@ impl Player {
                 self.load()?;
             }
             Message::WarmTrack(track) => {
-                if track.id != "fixture"
+                if (!cfg!(test) || track.id != "fixture")
                     && !self.prepared_cache.contains(&track.id)
                     && !self
                         .downloads
@@ -1640,13 +1571,6 @@ impl Player {
                 {
                     active.acquire_session();
                     self.active_stream = Some(Arc::clone(&active));
-                    if self.benchmark {
-                        println!(
-                            "{}",
-                            json!({"event":"source","format":stream.format,
-                            "cached":stream.from_cache,"resolveTiming":stream.timing})
-                        );
-                    }
                     self.backend = Backend::Engine;
                     engine.start_cold_mp4(
                         active,
@@ -1663,19 +1587,15 @@ impl Player {
                             let (tok, local) = self.resolver.register_fallback(&active)?;
                             self.open_media_fallback(
                                 &local,
-                                stream.format,
                                 Some(tok),
                                 stream.from_cache,
                             )?;
                             return Ok(());
                         }
                     };
-                    if let Err(e) = self.open_media_fallback(
-                        &url,
-                        stream.format,
-                        stream.token,
-                        stream.from_cache,
-                    ) {
+                    if let Err(e) =
+                        self.open_media_fallback(&url, stream.token, stream.from_cache)
+                    {
                         if let Some(tok) = stream.token {
                             self.resolver.release_token(tok);
                         }
@@ -1725,7 +1645,6 @@ impl Player {
                                     opened: false,
                                     duration: stream.duration.unwrap_or(0.),
                                     loudness_db: stream.loudness_db,
-                                    format: stream.format,
                                     alternate: stream.alternate,
                                     bridge_token: stream.token,
                                     cached_stream: stream.from_cache,
@@ -1828,16 +1747,9 @@ impl Player {
                     engine.set_equalizer(eq);
                 }
             }
-            Message::Seek(delta) | Message::SeekTo(delta)
-                if self.state.track.is_some() && delta.is_finite() =>
-            {
+            Message::SeekTo(position) if self.state.track.is_some() && position.is_finite() => {
                 self.read_clock();
-                let p = if matches!(msg, Message::SeekTo(_)) {
-                    delta
-                } else {
-                    self.state.position + delta
-                }
-                .clamp(0., self.state.duration);
+                let p = position.clamp(0., self.state.duration);
                 if self.opened {
                     self.listening.media_sample = None;
                     self.listening.seeking = true;
@@ -1855,26 +1767,6 @@ impl Player {
                 } else {
                     self.state.position = p;
                     self.publish();
-                }
-            }
-            Message::Sample if self.benchmark => {
-                self.read_clock();
-                match &self.backend {
-                    Backend::Engine => {
-                        println!(
-                            "{}",
-                            json!({"event":"sample","position":self.state.position,
-                            "duration":self.state.duration,"playing":self.state.playing})
-                        );
-                    }
-                    Backend::Media(audio) => {
-                        println!(
-                            "{}",
-                            json!({"event":"sample","position":audio.position()?,
-                            "duration":audio.duration()?,"playing":audio.session.PlaybackState()? == MediaPlaybackState::Playing})
-                        );
-                    }
-                    Backend::None => {}
                 }
             }
             Message::Engine(g, event) if g == self.generation => self.engine_event(event)?,
@@ -1952,7 +1844,6 @@ impl Player {
                     | Message::SyncRoom(..)
                     | Message::Toggle
                     | Message::SetPlaying(_)
-                    | Message::Seek(_)
                     | Message::SeekTo(_)
                     | Message::Engine(..)
                     | Message::Audio(..)
@@ -1977,7 +1868,6 @@ impl Player {
                 msg,
                 Message::Play(_)
                     | Message::Resume(..)
-                    | Message::Seek(_)
                     | Message::SeekTo(_)
                     | Message::Engine(_, EngineEvent::BlendReady)
             );
@@ -2004,15 +1894,10 @@ fn build_waveform(
     resolver: &Resolver,
     id: &str,
     local: Option<PathBuf>,
-    fixture: Option<PathBuf>,
     aborted: Arc<AtomicBool>,
 ) -> Result<Waveform> {
     if aborted.load(Ordering::Relaxed) {
         bail!("Waveform cancelled");
-    }
-    if let Some(path) = fixture {
-        let decoder = TrackDecoder::open_wav(&path, Waveform::MIX)?;
-        return Waveform::decode(decoder, &aborted);
     }
     let active = if let Some(path) = local {
         resolver.open_local_aac(&path)?
@@ -2030,7 +1915,7 @@ fn build_waveform(
 
 pub fn start(
     ui: UiSender<Event>,
-    benchmark: bool,
+    #[cfg(test)]
     fixture: Option<Url>,
     net: NetClient,
     data_dir: Option<PathBuf>,
@@ -2043,7 +1928,7 @@ pub fn start(
         .spawn(move || {
             run_player(
                 ui,
-                benchmark,
+                #[cfg(test)]
                 fixture,
                 net,
                 data_dir,
@@ -2058,7 +1943,7 @@ pub fn start(
 
 fn run_player(
     ui: UiSender<Event>,
-    benchmark: bool,
+    #[cfg(test)]
     fixture: Option<Url>,
     net: NetClient,
     data_dir: Option<PathBuf>,
@@ -2304,8 +2189,8 @@ fn run_player(
         state: State::default(),
         alternate: None,
         deadline: None,
+        #[cfg(test)]
         fixture,
-        benchmark,
     };
 
     player.run(rx);
@@ -2378,7 +2263,6 @@ mod tests {
         let net = NetClient::new(crate::playback::stream::USER_AGENT).unwrap();
         let (tx, worker) = start(
             ui_tx,
-            false,
             Some(fixture_url),
             net,
             None,
@@ -2552,7 +2436,6 @@ mod tests {
             alternate: None,
             deadline: None,
             fixture: Some(url_a),
-            benchmark: false,
         };
         let worker = thread::spawn(move || {
             unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.unwrap();
@@ -2611,7 +2494,6 @@ mod tests {
                 Ok(Some(Stream {
                     active: None,
                     url: Some(url_b),
-                    format: "local wav",
                     alternate: None,
                     title: Some("Track B Real Title".into()),
                     artist: Some("Artist B".into()),
@@ -2619,7 +2501,6 @@ mod tests {
                     loudness_db: None,
                     token: None,
                     from_cache: false,
-                    timing: None,
                 })),
             ))
             .unwrap();

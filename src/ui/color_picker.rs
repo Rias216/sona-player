@@ -1,4 +1,5 @@
 use super::*;
+use crate::library::{ThemeHsv as Hsv, hex_color};
 use gpui::{Keystroke, Point, Task, size};
 use std::{cell::Cell, ptr::NonNull, rc::Rc};
 use windows::Win32::{
@@ -36,65 +37,6 @@ impl ThemeColor {
             Self::Accent => custom.accent = color,
             Self::Background => custom.background = color,
         }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Hsv {
-    hue: f32,
-    saturation: f32,
-    value: f32,
-}
-
-impl Hsv {
-    fn from_rgb(color: u32, previous_hue: f32) -> Self {
-        let [r, g, b] = [16, 8, 0].map(|shift| ((color >> shift) & 255) as f32 / 255.);
-        let value = r.max(g).max(b);
-        let delta = value - r.min(g).min(b);
-        let hue = if delta == 0. {
-            previous_hue
-        } else {
-            let sector = if value == r {
-                (g - b) / delta
-            } else if value == g {
-                2. + (b - r) / delta
-            } else {
-                4. + (r - g) / delta
-            };
-            sector.rem_euclid(6.) / 6.
-        };
-        Self {
-            hue,
-            saturation: if value == 0. { 0. } else { delta / value },
-            value,
-        }
-    }
-
-    fn rgb(self) -> u32 {
-        let sector = self.hue.rem_euclid(1.) * 6.;
-        let chroma = self.value * self.saturation;
-        let secondary = chroma * (1. - (sector % 2. - 1.).abs());
-        let base = self.value - chroma;
-        let [r, g, b] = match sector as usize {
-            0 => [chroma, secondary, 0.],
-            1 => [secondary, chroma, 0.],
-            2 => [0., chroma, secondary],
-            3 => [0., secondary, chroma],
-            4 => [secondary, 0., chroma],
-            _ => [chroma, 0., secondary],
-        }
-        .map(|v| ((v + base) * 255.).round() as u32);
-        (r << 16) | (g << 8) | b
-    }
-}
-
-fn hex_color(text: &str) -> Option<u32> {
-    let text = text.trim();
-    let text = text.strip_prefix('#').unwrap_or(text);
-    if text.len() == 6 && text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        u32::from_str_radix(text, 16).ok()
-    } else {
-        None
     }
 }
 
@@ -531,7 +473,7 @@ impl Desk {
         let field = picker.field;
         if self
             .edit(|lib| {
-                field.set(color, &mut lib.custom_theme, &mut lib.dark_accent);
+                lib.edit_theme_colors(|custom, dark_accent| field.set(color, custom, dark_accent));
                 Ok(())
             })
             .is_some()

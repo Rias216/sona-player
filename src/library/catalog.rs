@@ -902,6 +902,20 @@ fn find_top_songs_playlist_id(res: &Value) -> Option<String> {
     None
 }
 
+fn album_header(res: &Value) -> Option<&Value> {
+    res.pointer("/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicResponsiveHeaderRenderer")
+        .or_else(|| res.pointer("/header/musicDetailHeaderRenderer"))
+}
+
+fn album_thumbnails(header: &Value) -> Option<&Vec<Value>> {
+    header
+        .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+        .or_else(|| {
+            header.pointer("/thumbnail/croppedSquareThumbnailRenderer/thumbnail/thumbnails")
+        })
+        .and_then(Value::as_array)
+}
+
 pub fn parse_album_response(
     res: &Value,
     fallback_artist: &str,
@@ -913,25 +927,17 @@ pub fn parse_album_response(
     let mut cover = String::new();
     let mut artist_credits = Vec::new();
 
-    if let Some(hdr) = res
-        .pointer("/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicResponsiveHeaderRenderer")
-        .or_else(|| res.pointer("/header/musicDetailHeaderRenderer"))
-    {
+    if let Some(hdr) = album_header(res) {
         title = runs(&hdr["title"]);
         subtitle = runs(&hdr["subtitle"]);
         let mut artists_seen = HashSet::new();
-        artist_credits = [&hdr["straplineTextOne"], &hdr["subtitle"]].into_iter()
+        artist_credits = [&hdr["straplineTextOne"], &hdr["subtitle"]]
+            .into_iter()
             .flat_map(|text| text["runs"].as_array().into_iter().flatten())
             .filter_map(credit_from_run)
             .filter(|credit| artists_seen.insert(credit.browse_id.clone()))
             .collect();
-        cover = pick_thumb(
-            hdr.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
-                .or_else(|| hdr.pointer("/thumbnail/croppedSquareThumbnailRenderer/thumbnail/thumbnails"))
-                .and_then(Value::as_array),
-            226,
-            Some(600),
-        );
+        cover = pick_thumb(album_thumbnails(hdr), 226, Some(600));
     }
 
     if title.is_empty() {
@@ -1038,7 +1044,6 @@ impl Catalog {
         version: &str,
         visitor: Option<&str>,
     ) -> Result<Value> {
-        profile_scope!("post_as");
         body["context"] = json!({
             "client": {
                 "clientName": client,
@@ -1067,7 +1072,6 @@ impl Catalog {
     }
 
     pub fn search(&self, q: &str) -> Result<SearchResults> {
-        profile_scope!("search");
         if let Some(track) = Track::from_link(q) {
             return Ok(SearchResults {
                 tracks: vec![track],
@@ -1236,7 +1240,6 @@ impl Catalog {
     }
 
     pub fn radio_for(&self, track: &Track) -> Result<Vec<Track>> {
-        profile_scope!("radio_for");
         let data = self.post_innertube(
             "next",
             json!({
@@ -1346,7 +1349,6 @@ impl Catalog {
     }
 
     pub fn fetch_artist(&self, name: &str, browse_id: Option<&str>) -> Result<ArtistProfile> {
-        profile_scope!("fetch_artist");
         let (bid, search_avatar) = match browse_id.filter(|id| id.starts_with("UC")) {
             Some(id) => (id.to_owned(), String::new()),
             None => self.resolve_artist_id(name)?,
@@ -1404,7 +1406,6 @@ impl Catalog {
         fallback_title: &str,
         fallback_cover: &str,
     ) -> Result<AlbumDetails> {
-        profile_scope!("fetch_album");
         let res = self.post_innertube("browse", json!({"browseId": browse_id}))?;
         let mut details =
             parse_album_response(&res, fallback_artist, fallback_title, fallback_cover);
@@ -1414,6 +1415,25 @@ impl Catalog {
             }
         }
         Ok(details)
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn fetch_album_cover(&self, browse_id: &str) -> Result<Option<String>> {
+        let response = self.post_innertube("browse", json!({"browseId": browse_id}))?;
+        Ok(album_header(&response)
+            .and_then(album_thumbnails)
+            .into_iter()
+            .flatten()
+            .filter_map(|thumbnail| {
+                let url = thumbnail["url"]
+                    .as_str()
+                    .filter(|url| url.starts_with("https://"))?;
+                let width = thumbnail["width"].as_u64().unwrap_or(0);
+                let height = thumbnail["height"].as_u64().unwrap_or(width);
+                Some((width.min(height), url))
+            })
+            .max_by_key(|(size, _)| *size)
+            .map(|(_, url)| url.to_owned()))
     }
 }
 
@@ -1566,4 +1586,37 @@ mod tests {
         assert_eq!(profile.related.len(), 1);
         assert_eq!(profile.related[0].name, "Ecco2k");
     }
+}
+
+pub(crate) fn key_hash(value: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in value.trim().bytes() {
+        hash ^= u64::from(byte.to_ascii_lowercase());
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+pub fn identity_into(name: &str, out: &mut String) {
+    out.clear();
+    let mut words = name.split_whitespace();
+    let Some(first) = words.next() else {
+        return;
+    };
+    out.push_str(first);
+    for word in words {
+        out.push(' ');
+        out.push_str(word);
+    }
+    if out.is_ascii() {
+        out.make_ascii_lowercase();
+    } else {
+        *out = out.to_lowercase();
+    }
+}
+
+pub fn identity(name: &str) -> String {
+    let mut normalized = String::with_capacity(name.len());
+    identity_into(name, &mut normalized);
+    normalized
 }

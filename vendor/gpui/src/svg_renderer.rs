@@ -58,7 +58,6 @@ impl SvgRenderer {
         &self,
         params: &RenderSvgParams,
     ) -> Result<Option<(Size<DevicePixels>, Vec<u8>)>> {
-        let _perf_svg = crate::perf::SVG_RENDER.enter();
         anyhow::ensure!(!params.size.is_zero(), "can't render at a zero size");
 
         // Load the tree.

@@ -1,46 +1,47 @@
-use super::{Body, NetworkEvent, Packet, Topic, unix_time_ms};
-use crate::playback::player::Event as UiEvent;
-use anyhow::{Result, ensure};
-use futures_util::{
-    StreamExt,
-    future::{AbortHandle, Abortable},
-    stream::FuturesUnordered,
-};
-use nostr::{
-    nips::{
-        nip44,
-        nip59::{GiftWrapBuilder, GiftWrapSealBuilder, UnwrappedGift},
-    },
-    prelude::*,
-};
-use nostr_sdk::prelude::{Client, ClientNotification};
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-    time::Duration,
-};
-use tokio::{
-    sync::watch,
-    task::JoinHandle,
-    time::{Instant, interval, timeout},
-};
+use super::wire::{Packet, TOPICS, Topic};
+use crate::{playback::player::Event as UiEvent, transport};
+use anyhow::Result;
+use nostr::prelude::*;
+#[cfg(test)]
+use std::time::Duration;
 
-const RELAYS: [&str; 3] = ["wss://relay.damus.io", "wss://nos.lol", "wss://nostr.mom"];
-const SONA_MESSAGE: Kind = Kind::Custom(9178);
-pub(super) const MAX_PAYLOAD: usize = 22_000;
+#[cfg(test)]
+use crate::library::unix_time_ms;
+#[cfg(test)]
+use std::sync::Arc;
+#[cfg(test)]
+pub(super) use transport::MAX_PAYLOAD;
+use transport::RELAYS;
 
-pub(super) type Outbox = Vec<(PublicKey, Arc<Packet>)>;
+pub(super) type Outbox = transport::Outbox<Packet>;
+pub(super) struct Service(transport::Service<Packet>);
 
-pub(super) struct Service {
-    pub outbox: watch::Sender<Outbox>,
-    task: JoinHandle<()>,
+impl std::ops::Deref for Service {
+    type Target = transport::Service<Packet>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+pub(super) fn wrap(keys: &Keys, peer: PublicKey, packet: &Packet) -> Result<Event> {
+    transport::wrap(keys, peer, packet)
+}
+#[cfg(test)]
+pub(super) fn unwrap(keys: &Keys, event: &Event) -> Option<(PublicKey, Packet)> {
+    transport::unwrap(keys, event)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device_sync::{Playback, PlaybackAction, Wire};
     use crate::social::session::{Frame, GuestLink, HostLink, Message};
-    use crate::social::{Approval, Body, Live, Profile, ProfileUpdate, RoomSignal, SharedTrack};
+    use crate::social::{
+        Approval, Body, Live, NetworkEvent, Profile, ProfileUpdate, RoomSignal, SharedTrack,
+    };
+    use nostr_sdk::prelude::Client;
+    use tokio::time::{Instant, timeout};
 
     async fn connected(ui: &async_channel::Receiver<UiEvent>) {
         while let Ok(event) = ui.recv().await {
@@ -178,6 +179,116 @@ mod tests {
                             received.insert(packet.topic());
                         }
                         _ => (),
+                    }
+                }
+                let (phone_events, phone_ui) = async_channel::unbounded();
+                let phone = Service::start(host, phone_events, 0).unwrap();
+                connected(&phone_ui).await;
+                first.outbox.send_replace(vec![(
+                    host_key,
+                    Arc::new(Packet {
+                        at: unix_time_ms(),
+                        body: Body::Device(crate::device_sync::Wire::Ready {
+                            from: 7,
+                            to: 42,
+                            themes: false,
+                        }),
+                    }),
+                )]);
+                loop {
+                    if let UiEvent::Social(_, NetworkEvent::Incoming(sender, packet)) =
+                        phone_ui.recv().await.unwrap()
+                        && matches!(
+                            packet.body,
+                            Body::Device(crate::device_sync::Wire::Ready {
+                                from: 7,
+                                to: 42,
+                                ..
+                            })
+                        )
+                    {
+                        assert_eq!(sender, host_key);
+                        break;
+                    }
+                }
+                phone.outbox.send_replace(vec![(
+                    host_key,
+                    Arc::new(Packet {
+                        at: unix_time_ms(),
+                        body: Body::Device(Wire::ControlPlayback {
+                            from: 42,
+                            to: 7,
+                            session: 11,
+                            id: 21,
+                            action: PlaybackAction::Seek {
+                                position_ms: 30_000,
+                                track_key: 5,
+                            },
+                        }),
+                    }),
+                )]);
+                loop {
+                    if let UiEvent::Social(_, NetworkEvent::Incoming(sender, packet)) =
+                        host_ui.recv().await.unwrap()
+                        && matches!(
+                            packet.body,
+                            Body::Device(Wire::ControlPlayback {
+                                from: 42,
+                                to: 7,
+                                session: 11,
+                                id: 21,
+                                action: PlaybackAction::Seek {
+                                    position_ms: 30_000,
+                                    track_key: 5
+                                },
+                            })
+                        )
+                    {
+                        assert_eq!(sender, host_key);
+                        break;
+                    }
+                }
+                first.outbox.send_replace(vec![(
+                    host_key,
+                    Arc::new(Packet {
+                        at: unix_time_ms(),
+                        body: Body::Device(Wire::Playback {
+                            from: 7,
+                            to: 42,
+                            session: 11,
+                            state: Playback {
+                                track: Some(("Test track".into(), "Test artist".into())),
+                                video: Some("dQw4w9WgXcQ".into()),
+                                track_key: 5,
+                                position_ms: 30_000,
+                                duration_ms: 120_000,
+                                playing: true,
+                                locked: false,
+                                volume: 60,
+                                command: Some((21, true)),
+                                ..Playback::default()
+                            },
+                        }),
+                    }),
+                )]);
+                loop {
+                    if let UiEvent::Social(_, NetworkEvent::Incoming(sender, packet)) =
+                        phone_ui.recv().await.unwrap()
+                        && matches!(
+                            packet.body,
+                            Body::Device(Wire::Playback {
+                                state: Playback {
+                                    command: Some((21, true)),
+                                    track_key: 5,
+                                    position_ms: 30_000,
+                                    ..
+                                },
+                                ..
+                            })
+                        )
+                    {
+                        assert_eq!(sender, host_key);
+                        break;
                     }
                 }
             })
@@ -388,445 +499,37 @@ impl Service {
         Self::start_on(keys, ui, generation, &RELAYS)
     }
 
+    pub(super) fn start_pairing(
+        keys: Keys,
+        ui: async_channel::Sender<crate::social::NetworkEvent>,
+    ) -> Result<transport::Service<Packet>> {
+        const PAIRING_TOPICS: &[(&str, usize)] = &[(Topic::Device.tag(), 50)];
+        let relays = Self::parse_relays(&RELAYS)?;
+        transport::Service::start(keys, ui, |event| event, PAIRING_TOPICS, relays)
+    }
+
+    fn parse_relays(relays: &[&str]) -> Result<Vec<RelayUrl>> {
+        Ok(relays
+            .iter()
+            .copied()
+            .map(RelayUrl::parse)
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+
     fn start_on(
         keys: Keys,
         ui: async_channel::Sender<UiEvent>,
         generation: u64,
         relays: &'static [&'static str],
     ) -> Result<Self> {
-        let benchmark =
-            cfg!(feature = "profiling") && std::env::args_os().any(|arg| arg == "--benchmark");
-        let proxy = if benchmark {
-            std::env::var_os("SONA_BENCH_RELAY_PROXY")
-                .map(|value| {
-                    let address: std::net::SocketAddr = value.to_string_lossy().parse()?;
-                    ensure!(
-                        address.ip().is_loopback(),
-                        "Benchmark relay proxy must be local"
-                    );
-                    Ok(address)
-                })
-                .transpose()?
-        } else {
-            None
-        };
-        // Isolate a common relay when comparing different test routes.
-        let relays = if benchmark && let Some(value) = std::env::var_os("SONA_BENCH_RELAY") {
-            let relay = RelayUrl::parse(&value.to_string_lossy())?;
-            ensure!(
-                relay.as_str().starts_with("wss://"),
-                "Benchmark relay must use TLS"
-            );
-            vec![relay]
-        } else {
-            relays
-                .iter()
-                .copied()
-                .map(RelayUrl::parse)
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        let (outbox, rx) = watch::channel(Vec::new());
-        let task = crate::core::network::NetClient::shared()?
-            .runtime()
-            .spawn(run(keys, ui, generation, rx, relays, proxy));
-        Ok(Self { outbox, task })
-    }
-
-    pub fn stopped(&self) -> bool {
-        self.task.is_finished()
-    }
-}
-
-impl Drop for Service {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-pub(super) fn wrap(keys: &Keys, peer: PublicKey, packet: &Packet) -> Result<Event> {
-    let topic = packet.topic();
-    let body = serde_json::to_string(packet)?;
-    ensure!(body.len() <= MAX_PAYLOAD, "Sona message is too large");
-    let rumor = EventBuilder::new(SONA_MESSAGE, body)
-        .tag(Tag::public_key(peer))
-        .finalize_unsigned(keys.public_key());
-    let tag = Tag::hashtag(topic.tag());
-    if !topic.is_live() {
-        return Ok(GiftWrapBuilder::new(peer, rumor)
-            .extra_tags([tag])
-            .expiration(Duration::from_secs(30 * 86_400))
-            .finalize(keys)?);
-    }
-
-    // Keep live packets short-lived on relays. The sender's seal and identity
-    // remain encrypted inside a gift wrap signed with a one-time key.
-    let seal = GiftWrapSealBuilder::new(rumor, peer).finalize(keys)?;
-    let temporary = Keys::generate();
-    let content = nip44::encrypt(
-        temporary.secret_key(),
-        &peer,
-        seal.as_json(),
-        nip44::Version::V2,
-    )?;
-    Ok(EventBuilder::new(Kind::GiftWrap, content)
-        .tags([
-            tag,
-            Tag::public_key(peer),
-            Tag::expiration(Timestamp::from_secs(unix_time_ms() / 1000 + 100)),
-        ])
-        .finalize(&temporary)?)
-}
-
-pub(super) fn unwrap(keys: &Keys, event: &Event) -> Option<(PublicKey, Packet)> {
-    if event.content.len() > 59_000
-        || event.is_expired()
-        || !event.tags.public_keys().any(|key| key == keys.public_key())
-    {
-        return None;
-    }
-    let gift = UnwrappedGift::from_gift_wrap(keys, event).ok()?;
-    if gift.sender == keys.public_key()
-        || gift.rumor.kind != SONA_MESSAGE
-        || !gift
-            .rumor
-            .tags
-            .public_keys()
-            .any(|key| key == keys.public_key())
-        || gift.rumor.content.len() > MAX_PAYLOAD
-    {
-        return None;
-    }
-    let packet: Packet = serde_json::from_str(&gift.rumor.content).ok()?;
-    if !event.tags.hashtags().any(|tag| tag == packet.topic().tag()) || !packet.valid() {
-        return None;
-    }
-    Some((gift.sender, packet))
-}
-
-struct Delivery {
-    stamp: u64,
-    attempted: Instant,
-    accepted: HashSet<RelayUrl>,
-    share_event: Option<Arc<Event>>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct DeliveryKey {
-    peer: PublicKey,
-    topic: Topic,
-    part: Option<ShareDelivery>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct ShareDelivery {
-    id: u64,
-    index: u8,
-    count: u8,
-}
-
-impl DeliveryKey {
-    fn new(peer: PublicKey, packet: &Packet) -> Self {
-        Self {
-            peer,
-            topic: packet.topic(),
-            part: match &packet.body {
-                Body::Share(part) => Some(ShareDelivery {
-                    id: part.id,
-                    index: part.index,
-                    count: part.count,
-                }),
-                _ => None,
-            },
-        }
-    }
-}
-
-async fn run(
-    keys: Keys,
-    ui: async_channel::Sender<UiEvent>,
-    generation: u64,
-    mut outbox: watch::Receiver<Outbox>,
-    relays: Vec<RelayUrl>,
-    proxy: Option<std::net::SocketAddr>,
-) {
-    let builder = Client::builder().verify_subscriptions(true);
-    let builder = if let Some(address) = proxy {
-        builder.proxy(nostr_sdk::prelude::Proxy::all(address))
-    } else {
-        builder
-    };
-    let client = builder.build();
-    let mut notifications = client.notifications();
-    let subscription = SubscriptionId::new("sona-inbox-v1");
-    let filters: Vec<_> = [Topic::Contact, Topic::Profile, Topic::Live, Topic::Share]
-        .into_iter()
-        .map(|topic| {
-            Filter::new()
-                .kind(Kind::GiftWrap)
-                .pubkey(keys.public_key())
-                .hashtag(topic.tag())
-                .limit(match topic {
-                    Topic::Live => 0,
-                    Topic::Share => 500,
-                    _ => 350,
-                })
-        })
-        .collect();
-    for relay in &relays {
-        let _ = client.add_relay(relay).await;
-    }
-    client.connect().await;
-    let pool = client.relays().await;
-    let mut ready = HashMap::new();
-    let mut subscribe_attempts = HashMap::new();
-    let mut clock = interval(Duration::from_secs(1));
-    let mut last_status = None;
-    let mut deliveries: HashMap<DeliveryKey, Delivery> = HashMap::new();
-    let mut completed_shares = HashSet::new();
-    let mut sends = FuturesUnordered::new();
-    let mut pending: HashMap<DeliveryKey, (u64, AbortHandle)> = HashMap::new();
-    loop {
-        tokio::select! {
-            changed = outbox.changed() => {
-                if changed.is_err() { break; }
-            }
-            notification = notifications.next() => match notification {
-                Some(ClientNotification::Event { event, .. }) => {
-                    if let Some((peer, packet)) = unwrap(&keys, &event) {
-                        let _ = ui.try_send(UiEvent::Social(generation, NetworkEvent::Incoming(peer, packet)));
-                    }
-                    continue;
-                }
-                Some(ClientNotification::Message { relay_url, message }) => {
-                    match *message {
-                        RelayMessage::EndOfStoredEvents(id) if id.as_ref() == &subscription => {
-                            if let Some(relay) = pool.get(&relay_url) {
-                                let connection = relay.stats().success();
-                                if ready.insert(relay_url.clone(), connection) != Some(connection) {
-                                    for (key, delivery) in &mut deliveries {
-                                        if key.part.is_none() {
-                                            delivery.accepted.remove(&relay_url);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        RelayMessage::Closed { subscription_id, .. } if subscription_id.as_ref() == &subscription => {
-                            ready.remove(&relay_url);
-                        }
-                        _ => {}
-                    }
-                }
-                Some(_) => continue,
-                None => break,
-            },
-            Some((key, stamp, accepted)) = sends.next() => {
-                if pending.get(&key).is_some_and(|(active, _)| *active == stamp) {
-                    pending.remove(&key);
-                    if let Some(delivery) = deliveries.get_mut(&key)
-                        && delivery.stamp == stamp
-                    {
-                        delivery.accepted.extend(accepted);
-                    }
-                }
-            }
-            _ = clock.tick() => {
-                if outbox.has_changed().is_err() || ui.is_closed() {
-                    break;
-                }
-                ready.retain(|url, connection| pool.get(url).is_some_and(|relay| {
-                    relay.status().is_connected() && relay.stats().success() == *connection
-                }));
-                for (url, relay) in &pool {
-                    if !relay.status().is_connected() || ready.contains_key(url) {
-                        continue;
-                    }
-                    let connection = relay.stats().success();
-                    if subscribe_attempts.get(url).is_some_and(|&(previous, at): &(usize, Instant)| {
-                        previous == connection && at.elapsed() < Duration::from_secs(8)
-                    }) {
-                        continue;
-                    }
-                    // A socket can connect before its initial REQ arrives. Retry that
-                    // relay until its inbox is ready, including after a dropped socket.
-                    subscribe_attempts.insert(url.clone(), (connection, Instant::now()));
-                    let _ = relay.unsubscribe(&subscription).await;
-                    let _ = relay.subscribe(filters.clone()).with_id(subscription.clone()).await;
-                }
-                let status = !ready.is_empty();
-                if last_status != Some(status)
-                    && ui.try_send(UiEvent::Social(generation, NetworkEvent::Connected(status))).is_ok()
-                {
-                    last_status = Some(status);
-                }
-            }
-        }
-        if ready.is_empty() {
-            continue;
-        }
-        let now = Instant::now();
-        let mut snapshot = outbox.borrow_and_update().clone();
-        let active = snapshot
-            .iter()
-            .map(|(peer, packet)| DeliveryKey::new(*peer, packet))
-            .collect::<HashSet<_>>();
-        completed_shares.retain(|key| active.contains(key));
-        pending.retain(|key, (_, task)| {
-            let keep = active.contains(key);
-            if !keep {
-                task.abort();
-            }
-            keep
-        });
-        deliveries.retain(|key, delivery| {
-            if key.part.is_none() {
-                delivery.accepted.retain(|url| ready.contains_key(url));
-            }
-            active.contains(key)
-        });
-        for &key in &active {
-            let Some(part) = key.part.filter(|part| part.index == 0) else {
-                continue;
-            };
-            if completed_shares.contains(&key) {
-                continue;
-            }
-            let accepted = deliveries.get(&key).is_some_and(|first| {
-                first.accepted.iter().any(|url| {
-                    (1..part.count).all(|index| {
-                        deliveries
-                            .get(&DeliveryKey {
-                                part: Some(ShareDelivery { index, ..part }),
-                                ..key
-                            })
-                            .is_some_and(|part| part.accepted.contains(url))
-                    })
-                })
-            });
-            if accepted
-                && ui
-                    .try_send(UiEvent::Social(
-                        generation,
-                        NetworkEvent::ShareAccepted(key.peer, part.id),
-                    ))
-                    .is_ok()
-            {
-                completed_shares.insert(key);
-            }
-        }
-        snapshot.sort_by_key(|(peer, packet)| {
-            (
-                packet.topic() != Topic::Session,
-                deliveries
-                    .get(&DeliveryKey::new(*peer, packet))
-                    .map(|delivery| delivery.attempted),
-            )
-        });
-        let mut ordinary = pending
-            .keys()
-            .filter(|key| key.topic != Topic::Session && key.part.is_none())
-            .count();
-        let mut shares = pending.keys().filter(|key| key.part.is_some()).count();
-        let mut room = pending.len() - ordinary - shares;
-        let keys = &keys;
-        let client = &client;
-        for (peer, packet) in snapshot {
-            let key = DeliveryKey::new(peer, &packet);
-            if let Some(part) = key.part
-                && completed_shares.contains(&DeliveryKey {
-                    part: Some(ShareDelivery { index: 0, ..part }),
-                    ..key
-                })
-            {
-                continue;
-            }
-            let stamp = packet.at();
-            let is_room = key.topic == Topic::Session;
-            // Room snapshots must be able to overtake a slow ACK for an older snapshot.
-            let (in_flight, limit, retry) = if is_room {
-                (&mut room, 96, Duration::from_millis(750))
-            } else if key.part.is_some() {
-                (&mut shares, 4, Duration::from_secs(5))
-            } else {
-                (&mut ordinary, 12, Duration::from_secs(5))
-            };
-            let previous = deliveries
-                .get(&key)
-                .filter(|delivery| delivery.stamp == stamp);
-            let sending = pending.get(&key);
-            if (*in_flight >= limit && sending.is_none())
-                || sending.is_some_and(|(active, _)| !is_room || *active == stamp)
-                || previous.is_some_and(|delivery| now.duration_since(delivery.attempted) < retry)
-                || !packet.valid()
-            {
-                continue;
-            }
-            let targets: Vec<_> = ready
-                .keys()
-                .filter(|url| previous.is_none_or(|delivery| !delivery.accepted.contains(*url)))
-                .cloned()
-                .collect();
-            if targets.is_empty() {
-                continue;
-            }
-            let delivery = deliveries
-                .entry(key)
-                .and_modify(|previous| {
-                    if previous.stamp != stamp {
-                        previous.stamp = stamp;
-                        previous.accepted.clear();
-                        previous.share_event = None;
-                    }
-                    previous.attempted = now;
-                })
-                .or_insert_with(|| Delivery {
-                    stamp,
-                    attempted: now,
-                    accepted: HashSet::new(),
-                    share_event: None,
-                });
-            let share_event = if key.part.is_some() {
-                if delivery.share_event.is_none() {
-                    delivery.share_event = wrap(keys, peer, &packet).ok().map(Arc::new);
-                }
-                delivery.share_event.clone()
-            } else {
-                None
-            };
-            let (abort, registration) = AbortHandle::new_pair();
-            if let Some((_, older)) = pending.insert(key, (stamp, abort)) {
-                older.abort();
-            } else {
-                *in_flight += 1;
-            }
-            sends.push(async move {
-                let accepted: Vec<RelayUrl> = Abortable::new(
-                    async {
-                        let event =
-                            share_event.map_or_else(|| wrap(keys, peer, &packet).map(Arc::new), Ok);
-                        match event {
-                            Ok(event) => timeout(
-                                Duration::from_secs(6),
-                                client
-                                    .send_event(&event)
-                                    .to(targets)
-                                    .ok_timeout(Duration::from_secs(3))
-                                    .authentication_timeout(Duration::from_secs(2)),
-                            )
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
-                            .map(|output| output.success.into_keys().collect())
-                            .unwrap_or_default(),
-                            Err(_) => Vec::new(),
-                        }
-                    },
-                    registration,
-                )
-                .await
-                .unwrap_or_default();
-                (key, stamp, accepted)
-            });
-        }
+        let relays = Self::parse_relays(relays)?;
+        let service = transport::Service::start(
+            keys,
+            ui,
+            move |event| UiEvent::Social(generation, event),
+            TOPICS,
+            relays,
+        )?;
+        Ok(Self(service))
     }
 }

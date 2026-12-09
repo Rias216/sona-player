@@ -168,7 +168,6 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        profile_scope!("render_queue_body");
         self.update_queue_drag(window);
         let reduced = self.library.data.lyrics.reduce_motion;
         let queued = self.size_of(Page::Queue);

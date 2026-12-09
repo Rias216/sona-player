@@ -35,11 +35,12 @@ impl DialogKeys {
         }
     }
 
-    pub(crate) fn playlist_text_focused(&self, window: &Window) -> bool {
+    pub(crate) fn text_focused(&self, id: &'static str, window: &Window) -> bool {
         self.scope.is_focused(window)
-            || self.items.iter().any(|item| {
-                item.id == ElementId::from("playlist-text") && item.focus.is_focused(window)
-            })
+            || self
+                .items
+                .iter()
+                .any(|item| item.id == ElementId::from(id) && item.focus.is_focused(window))
     }
 
     pub(crate) fn handle(&self, key: &Keystroke, window: &mut Window) -> bool {
@@ -140,6 +141,8 @@ fn dialog_anchor(dialog: &Dialog) -> Option<gpui::Point<Pixels>> {
         | Dialog::ProfileAvatar(point)
         | Dialog::ProfileBanner(point)
         | Dialog::OverviewCardSize(_, point)
+        | Dialog::ThemePresetEditor(point)
+        | Dialog::ThemePresetMenu(_, point)
         | Dialog::PlaylistEditor(_, point) => Some(*point),
         _ => None,
     }
@@ -738,11 +741,15 @@ impl Desk {
         } else if let Some((page, origin)) = keys.origin.take() {
             keys.items.clear();
             keys.scroll = ScrollHandle::new();
-            if !self.editing_search && keys.scope.contains_focused(window, cx) {
-                origin
-                    .filter(|_| self.page == page && self.dialog.is_none())
-                    .unwrap_or_else(|| self.focus.clone())
-                    .focus(window);
+            if keys.scope.contains_focused(window, cx) {
+                if self.editing_search {
+                    self.search_focus.focus(window);
+                } else {
+                    origin
+                        .filter(|_| self.page == page && self.dialog.is_none())
+                        .unwrap_or_else(|| self.focus.clone())
+                        .focus(window);
+                }
             }
         }
     }
@@ -809,7 +816,6 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        profile_scope!("render_dialog");
         let presentation = self.dialog_motion.as_ref()?;
         let amount = presentation.amount?;
         let dialog = presentation.dialog.clone();
@@ -950,6 +956,8 @@ impl Desk {
             | Dialog::AddTo(_, position)
             | Dialog::ProfileAvatar(position)
             | Dialog::OverviewCardSize(_, position)
+            | Dialog::ThemePresetEditor(position)
+            | Dialog::ThemePresetMenu(_, position)
             | Dialog::ProfileBanner(position) => Some(*position),
             _ => None,
         };
@@ -982,6 +990,112 @@ impl Desk {
                 .border_color(rgb(palette().border))
         };
         let card: AnyElement = match dialog {
+            Dialog::ThemePresetEditor(_) => {
+                let name_focused = scope.is_focused(window)
+                    || previous_focus
+                        .get(&ElementId::from("theme-preset-name"))
+                        .is_some_and(|focus| focus.is_focused(window));
+                let input = home::inset_surface()
+                    .id("theme-preset-name")
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(36.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .cursor_text()
+                    .child(input_display(
+                        &self.theme_preset_name,
+                        interactive && name_focused,
+                        "Theme name",
+                    ));
+                let save = pill_btn(
+                    "save-theme-preset",
+                    "Create",
+                    true,
+                    cx.listener(|s, _, _, cx| {
+                        s.save_named_theme(cx);
+                        cx.notify();
+                    }),
+                );
+                context_menu("theme-preset-editor", 304.)
+                    .child(menu_heading("New theme".into()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_1()
+                            .child(register("theme-preset-name".into(), input, None))
+                            .child(register("save-theme-preset".into(), save, None)),
+                    )
+                    .when(!self.feedback.is_empty(), |menu| {
+                        menu.child(
+                            div()
+                                .px_2()
+                                .text_xs()
+                                .text_color(rgb(0xff7a7a))
+                                .child(self.feedback.clone()),
+                        )
+                    })
+                    .child(menu_divider())
+                    .child(menu_item(
+                        "paste-theme-code",
+                        "Paste theme code".into(),
+                        Icon::Clipboard,
+                        palette().text,
+                        Box::new(|s, cx| s.paste_theme_code(cx)),
+                    ))
+                    .into_any_element()
+            }
+            Dialog::ThemePresetMenu(preset, _) => {
+                let copy_preset = preset.clone();
+                let send_preset = preset.clone();
+                context_menu("theme-preset-menu", 196.)
+                    .child(menu_item(
+                        "send-theme",
+                        "Send theme".into(),
+                        Icon::Forward,
+                        palette().text,
+                        Box::new(move |s, _| {
+                            s.dialog = Some(Dialog::SendTheme(
+                                send_preset.clone(),
+                                Rc::new(RefCell::new(ThemeShareDraft::default())),
+                            ));
+                        }),
+                    ))
+                    .child(menu_item(
+                        "copy-theme-code",
+                        "Copy theme code".into(),
+                        Icon::Copy,
+                        palette().text,
+                        Box::new(move |s, cx| {
+                            s.dialog = None;
+                            if let Ok(code) = copy_preset.share_code() {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(code));
+                                s.show_action_notice("Theme code copied", cx);
+                            } else {
+                                s.show_action_notice("Could not copy theme code", cx);
+                            }
+                        }),
+                    ))
+                    .child(menu_item(
+                        "remove-theme",
+                        "Remove theme".into(),
+                        Icon::Trash,
+                        0xff7a7a,
+                        Box::new(move |s, cx| {
+                            let removed = s.edit(|lib| lib.remove_theme_preset(preset.key()));
+                            s.dialog = None;
+                            match removed {
+                                Some(true) => s.close_theme_picker(),
+                                Some(false) => {}
+                                None => s.show_action_notice("Could not remove theme", cx),
+                            }
+                        }),
+                    ))
+                    .into_any_element()
+            }
             Dialog::Friend(peer, _) => {
                 let contact = self
                     .library
@@ -1293,6 +1407,9 @@ impl Desk {
             Dialog::ReceivedSong(share) => self
                 .render_received_song(&share, received_track?, dialog_cover, window, cx, &register)
                 .into_any_element(),
+            Dialog::SendTheme(preset, draft) => self
+                .render_theme_composer(&preset, &draft.borrow(), window, cx, &register_control)
+                .into_any_element(),
             Dialog::Track(t, source, position) => {
                 let cover = dialog_cover;
                 let liked = self.is_liked(&t.id);
@@ -1559,7 +1676,6 @@ impl Desk {
                         item,
                         crate::library::SidebarItem::Playlist(_)
                             | crate::library::SidebarItem::Liked
-                            | crate::library::SidebarItem::NightDrive
                     );
                 let mut list = div()
                     .id("sidebar-menu-items")
@@ -1926,14 +2042,236 @@ impl Desk {
                     &register_suggestion,
                 )?
                 .into_any_element(),
+            Dialog::DeviceSync => {
+                let qr = self.device_qr();
+                let expired = qr
+                    .as_ref()
+                    .is_some_and(|qr| qr.stage == crate::social::QrPairingStage::Expired);
+                let body = if let Some(qr) = qr {
+                    let status = match qr.stage {
+                        crate::social::QrPairingStage::Connecting => format!(
+                            "Connecting to sync relays… · expires in {}:{:02}",
+                            qr.remaining_secs / 60,
+                            qr.remaining_secs % 60
+                        ),
+                        crate::social::QrPairingStage::WaitingForScan => format!(
+                            "Ready to scan · expires in {}:{:02}",
+                            qr.remaining_secs / 60,
+                            qr.remaining_secs % 60
+                        ),
+                        crate::social::QrPairingStage::Handshaking => {
+                            "QR scanned! Finishing encrypted link…".to_owned()
+                        }
+                        crate::social::QrPairingStage::Expired => {
+                            "This QR code expired. Generate a new one to continue.".to_owned()
+                        }
+                    };
+                    let center = if expired {
+                        div()
+                            .size(px(244.))
+                            .rounded(px(14.))
+                            .border_1()
+                            .border_color(rgb(palette().border))
+                            .bg(rgb(palette().elevated))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(10.))
+                            .p_4()
+                            .child(draw_icon(Icon::QrCode, 34., rgb(palette().muted).into()))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(palette().muted))
+                                    .text_center()
+                                    .child("QR code expired"),
+                            )
+                            .into_any_element()
+                    } else {
+                        let width = qr.width;
+                        let modules = qr.modules.to_vec();
+                        div()
+                            .p(px(22.))
+                            .rounded(px(14.))
+                            .bg(rgb(0xffffff))
+                            .border_1()
+                            .border_color(rgba(0xffffff38))
+                            .child(
+                                canvas(
+                                    |_, _, _| {},
+                                    move |bounds, _, window, _| {
+                                        if width == 0 {
+                                            return;
+                                        }
+                                        let side = bounds.size.width.min(bounds.size.height);
+                                        let cell = side / width as f32;
+                                        let origin = bounds.origin
+                                            + point(
+                                                (bounds.size.width - side) * 0.5,
+                                                (bounds.size.height - side) * 0.5,
+                                            );
+                                        let ink: gpui::Hsla = rgb(0x111115).into();
+                                        let overlap = gpui::px(0.25);
+                                        for y in 0..width {
+                                            let mut x = 0;
+                                            while x < width {
+                                                if !modules[y * width + x] {
+                                                    x += 1;
+                                                    continue;
+                                                }
+                                                let start = x;
+                                                while x < width && modules[y * width + x] {
+                                                    x += 1;
+                                                }
+                                                window.paint_quad(gpui::fill(
+                                                    gpui::Bounds::new(
+                                                        origin
+                                                            + point(
+                                                                cell * start as f32,
+                                                                cell * y as f32,
+                                                            ),
+                                                        gpui::size(
+                                                            cell * (x - start) as f32 + overlap,
+                                                            cell + overlap,
+                                                        ),
+                                                    ),
+                                                    ink,
+                                                ));
+                                            }
+                                        }
+                                    },
+                                )
+                                .size(px(200.)),
+                            )
+                            .into_any_element()
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(center)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(palette().muted))
+                                .text_center()
+                                .child(status),
+                        )
+                        .when(!expired, |el| {
+                            el.child(register(
+                                "qr-copy".into(),
+                                action_button(
+                                    "qr-copy",
+                                    "Copy pairing code",
+                                    Some(Icon::Copy),
+                                    ButtonTone::Secondary,
+                                    cx.listener(|s, _, _, cx| s.copy_device_qr(cx)),
+                                )
+                                .h(px(32.))
+                                .rounded(px(8.)),
+                                None,
+                            ))
+                        })
+                        .into_any_element()
+                } else {
+                    div()
+                        .h(px(244.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(rgb(palette().muted))
+                        .child("Phone linked. Sync is on.")
+                        .into_any_element()
+                };
+                let mut footer = modal_footer().justify_between().child(register(
+                    "qr-paste-code".into(),
+                    modal_button(
+                        "qr-paste-code",
+                        "Paste phone code",
+                        Some(Icon::Clipboard),
+                        ButtonTone::Secondary,
+                        cx.listener(|s, _, _, cx| {
+                            if s.link_phone(cx) {
+                                s.close_device_sync();
+                                s.show_action_notice("Waiting for your phone…", cx);
+                            } else {
+                                s.feedback =
+                                    "Copy the current device code from your phone first.".into();
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                    None,
+                ));
+                let mut right = div().flex().items_center().gap(px(8.));
+                if expired {
+                    right = right.child(register(
+                        "qr-refresh".into(),
+                        modal_button(
+                            "qr-refresh",
+                            "New QR code",
+                            Some(Icon::QrCode),
+                            ButtonTone::Primary,
+                            cx.listener(|s, _, _, cx| {
+                                s.feedback.clear();
+                                s.start_device_qr(cx);
+                            }),
+                        ),
+                        None,
+                    ));
+                }
+                right = right.child(register(
+                    "qr-close".into(),
+                    modal_button(
+                        "qr-close",
+                        "Close",
+                        None,
+                        ButtonTone::Secondary,
+                        cx.listener(|s, _, _, cx| {
+                            s.close_device_sync();
+                            cx.notify();
+                        }),
+                    ),
+                    None,
+                ));
+                footer = footer.child(right);
+                modal_surface()
+                    .id("device-sync-dialog")
+                    .occlude()
+                    .w(px(452.))
+                    .max_w(window.viewport_size().width - px(24.))
+                    .child(modal_header(
+                        Icon::QrCode,
+                        "Link your phone",
+                        "Open Sona on your phone → Profile → Sync devices, then scan this QR code.",
+                        palette().accent,
+                    ))
+                    .child(body)
+                    .when(!self.feedback.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xff7a7a))
+                                .text_center()
+                                .child(self.feedback.clone()),
+                        )
+                    })
+                    .child(footer)
+                    .into_any_element()
+            }
             Dialog::Notifications => return None,
         };
 
         self.dialog_keys.items = items.into_inner();
         if interactive
-            && window.keyboard_focus_visible()
+            && (window.keyboard_focus_visible()
+                || matches!(self.dialog, Some(Dialog::ThemePresetEditor(_))))
             && scope.is_focused(window)
-            && (menu_position.is_some() || matches!(self.dialog, Some(Dialog::Confirm(_))))
+            && (menu_position.is_some()
+                || matches!(self.dialog, Some(Dialog::Confirm(_) | Dialog::DeviceSync)))
             && let Some(first) = self.dialog_keys.items.first()
         {
             first.focus.focus(window);
@@ -1992,6 +2330,7 @@ impl Desk {
                         ),
                     interactive,
                 ))
+                .with_priority(1)
                 .into_any_element(),
             );
         }
@@ -2041,6 +2380,8 @@ impl Desk {
                     cx.listener(|s, _, _, cx| {
                         if matches!(s.dialog, Some(Dialog::ProfileBannerCrop(_))) {
                             s.cancel_listener_banner_crop();
+                        } else if matches!(s.dialog, Some(Dialog::DeviceSync)) {
+                            s.close_device_sync();
                         } else {
                             s.dialog = None;
                             s.feedback.clear();

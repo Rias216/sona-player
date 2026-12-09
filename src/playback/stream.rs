@@ -14,7 +14,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use url::Url;
 
@@ -45,18 +45,9 @@ pub enum Request {
     AudioPlaylist(Url),
 }
 
-#[derive(Clone, Default, Serialize)]
-pub struct ResolveTiming {
-    pub api_ms: u64,
-    pub cdn_hdr_ms: u64,
-    pub moov_ms: u64,
-    pub cdn_host: String,
-}
-
 pub struct Stream {
     pub active: Option<Arc<ActiveStream>>,
     pub url: Option<Url>,
-    pub format: &'static str,
     pub alternate: Option<Url>,
     pub title: Option<String>,
     pub artist: Option<String>,
@@ -64,7 +55,6 @@ pub struct Stream {
     pub loudness_db: Option<f32>,
     pub token: Option<u64>,
     pub from_cache: bool,
-    pub timing: Option<ResolveTiming>,
 }
 
 // Windows Media Foundation rejects fragmented DASH MP4 streams that include an
@@ -968,14 +958,12 @@ struct CachedTrack {
     id: String,
     stream: Option<Arc<ActiveStream>>,
     hls_url: Option<Url>,
-    format: &'static str,
     alternate: Option<Url>,
     title: Option<String>,
     artist: Option<String>,
     duration: Option<f64>,
     loudness_db: Option<f32>,
     expires_at: Option<u64>,
-    timing: Option<ResolveTiming>,
 }
 
 impl CachedTrack {
@@ -1243,14 +1231,12 @@ impl Resolver {
             id: id.to_owned(),
             stream: Some(active),
             hls_url: None,
-            format: "audio/mp4 (AAC)",
             alternate: meta.alternate,
             title: meta.title,
             artist: meta.artist,
             duration: meta.duration,
             loudness_db: meta.loudness_db,
             expires_at: Some(expires_at),
-            timing: None,
         })
     }
 
@@ -1409,7 +1395,6 @@ impl Resolver {
         Ok(Stream {
             active: None,
             url: Some(url),
-            format: "audio-only HLS",
             alternate: None,
             title: None,
             artist: None,
@@ -1417,7 +1402,6 @@ impl Resolver {
             loudness_db: None,
             token: None,
             from_cache: false,
-            timing: None,
         })
     }
 
@@ -1427,19 +1411,15 @@ impl Resolver {
         hint_len: Option<u64>,
         initial_fetch: usize,
         startup: Option<(String, StartupMetadata)>,
-    ) -> Result<(Arc<ActiveStream>, u64, u64, String)> {
-        let cdn_host = remote.host_str().unwrap_or_default().to_owned();
-
+    ) -> Result<Arc<ActiveStream>> {
         let initial_end = match hint_len {
             Some(h) if h > 0 => (initial_fetch as u64 - 1).min(h - 1),
             _ => initial_fetch as u64 - 1,
         };
-        let t_hdr = Instant::now();
         let resp = self
             .core
             .net
             .get_stream(remote.as_str(), Some((0, initial_end)))?;
-        let cdn_hdr_ms = t_hdr.elapsed().as_millis() as u64;
         let total_from_range = if resp.status == 206 {
             Some(
                 range_total(&resp, 0, initial_end)
@@ -1449,7 +1429,6 @@ impl Resolver {
             resp.content_length
         };
 
-        let t_moov = Instant::now();
         let mut reader = resp.reader;
         let mut prefix = Vec::with_capacity(16 * 1024);
         let mut buf = [0u8; 8192];
@@ -1465,7 +1444,6 @@ impl Resolver {
                 break;
             }
         }
-        let moov_ms = t_moov.elapsed().as_millis() as u64;
 
         let total = total_from_range.or(hint_len).unwrap_or(prefix.len() as u64);
         ensure!(!prefix.is_empty() && total > 0, "Empty audio stream");
@@ -1508,7 +1486,7 @@ impl Resolver {
                 });
             }
         }
-        Ok((active, cdn_hdr_ms, moov_ms, cdn_host))
+        Ok(active)
     }
 
     fn register_stream(&self, active: Arc<ActiveStream>) -> Result<(u64, Url)> {
@@ -1525,7 +1503,6 @@ impl Resolver {
         Ok(Stream {
             active: entry.stream.clone(),
             url: entry.hls_url.clone(),
-            format: entry.format,
             alternate: entry.alternate.clone(),
             title: entry.title.clone(),
             artist: entry.artist.clone(),
@@ -1533,7 +1510,6 @@ impl Resolver {
             loudness_db: entry.loudness_db,
             token: None,
             from_cache,
-            timing: entry.timing.clone(),
         })
     }
 
@@ -1567,7 +1543,6 @@ impl Resolver {
 
     fn resolve_uncached(&self, id: &str, initial_fetch: usize) -> Result<CachedTrack> {
         let visitor = self.ensure_visitor_data()?;
-        let t_api = Instant::now();
         let mut reply = self.post_raw(
             "player",
             PLAYER_FIELDS,
@@ -1623,7 +1598,6 @@ impl Resolver {
                     .unwrap_or("YouTube could not play this track")
             );
         }
-        let api_ms = t_api.elapsed().as_millis() as u64;
         let details = &reply["videoDetails"];
         ensure!(
             details["videoId"] == id,
@@ -1684,25 +1658,17 @@ impl Resolver {
                     },
                 )
             });
-            let (active, cdn_hdr_ms, moov_ms, cdn_host) =
-                self.open_proxied(url, clen, initial_fetch, startup)?;
+            let active = self.open_proxied(url, clen, initial_fetch, startup)?;
             CachedTrack {
                 id: id.to_owned(),
                 stream: Some(active),
                 hls_url: None,
-                format: "audio/mp4 (AAC)",
                 alternate,
                 title,
                 artist,
                 duration,
                 loudness_db,
                 expires_at,
-                timing: Some(ResolveTiming {
-                    api_ms,
-                    cdn_hdr_ms,
-                    moov_ms,
-                    cdn_host,
-                }),
             }
         } else {
             let hls = self.audio_playlist(
@@ -1716,14 +1682,12 @@ impl Resolver {
                 id: id.to_owned(),
                 stream: None,
                 hls_url: Some(hls_url),
-                format: hls.format,
                 alternate,
                 title,
                 artist,
                 duration,
                 loudness_db,
                 expires_at,
-                timing: None,
             }
         };
         Ok(entry)
@@ -1736,7 +1700,6 @@ impl Resolver {
     }
 
     fn resolve_track_entry(&self, id: &str, initial_fetch: usize) -> Result<(CachedTrack, bool)> {
-        profile_scope!("resolve_track_entry");
         if let Some(cached) = self.cache_get(id) {
             return Ok((cached, true));
         }
@@ -1834,7 +1797,6 @@ impl Resolver {
     }
 
     pub fn download_aac(&self, id: &str, output: &mut impl Write) -> Result<()> {
-        profile_scope!("download_aac");
         let (entry, _) = self.resolve_track_entry(id, INITIAL_FETCH_SIZE)?;
         let stream = entry
             .stream
@@ -1874,7 +1836,6 @@ impl Resolver {
     }
 
     pub fn open_local_aac(&self, path: &Path) -> Result<Arc<ActiveStream>> {
-        profile_scope!("open_local_aac");
         let file = fs::File::open(path)?;
         let total = file.metadata()?.len();
         ensure!(total > 0, "The downloaded audio file is empty");
@@ -1978,14 +1939,12 @@ mod tests {
             id: "track1".into(),
             stream: None,
             hls_url: Some(u),
-            format: "audio-only HLS",
             alternate: None,
             title: Some("Title".into()),
             artist: Some("Artist".into()),
             duration: Some(120.0),
             loudness_db: None,
             expires_at: Some(9_999_999_999),
-            timing: None,
         };
         resolver.cache_put(entry);
         assert!(resolver.cache_get("track1").is_some());
@@ -1997,14 +1956,12 @@ mod tests {
             id: "track_old".into(),
             stream: None,
             hls_url: Some(Url::parse("https://example.com/a").unwrap()),
-            format: "audio-only HLS",
             alternate: None,
             title: None,
             artist: None,
             duration: None,
             loudness_db: None,
             expires_at: Some(1),
-            timing: None,
         };
         resolver.cache_put(expired_entry);
         assert!(resolver.cache_get("track_old").is_none());
@@ -2055,7 +2012,7 @@ mod tests {
 
         let resolver = Resolver::new();
         let remote = Url::parse(&format!("http://127.0.0.1:{port}/audio.m4a")).unwrap();
-        let (active, _, _, _) = resolver
+        let active = resolver
             .open_proxied(remote, Some(raw_mp4.len() as u64), INITIAL_FETCH_SIZE, None)
             .unwrap();
         let (tok1, local1) = resolver.register_stream(Arc::clone(&active)).unwrap();

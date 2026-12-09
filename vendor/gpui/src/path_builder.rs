@@ -243,7 +243,6 @@ impl PathBuilder {
     /// Builds into a [`Path`].
     #[inline]
     pub fn build(self) -> Result<Path<Pixels>, Error> {
-        let _perf_lyon = crate::perf::LYON_BUILD.enter();
         let path = if let Some(transform) = self.transform {
             self.raw.build().transformed(&transform)
         } else {

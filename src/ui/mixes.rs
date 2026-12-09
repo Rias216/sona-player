@@ -1,7 +1,7 @@
 use super::home::{CARD_GAP, CARD_HEIGHT, cover_artwork, emblem, shelf, surface};
 use super::*;
 
-pub(super) const STATION_NAMES: [&str; 3] = ["Night Drive Radio", "Your Radio", "Discovery Radio"];
+pub(super) const STATION_NAMES: [&str; 2] = ["Your Radio", "Discovery Radio"];
 
 impl Desk {
     pub(super) fn mix_cover(
@@ -180,19 +180,7 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let art = if index == 0 {
-            div()
-                .size(px(size))
-                .rounded(px(radius))
-                .overflow_hidden()
-                .flex_shrink_0()
-                .child(
-                    img(artwork::NIGHT_DRIVE.clone())
-                        .size_full()
-                        .rounded(px(radius))
-                        .object_fit(ObjectFit::Cover),
-                )
-        } else {
+        let art = {
             let (station, cover_cache) = (&self.stations[index], &mut self.covers);
             let mut seen_albums = HashSet::new();
             let mut loaded = Vec::with_capacity(4);
@@ -226,7 +214,7 @@ impl Desk {
                 playlist_mosaic(loaded, size, radius)
             } else {
                 cover_artwork(loaded.into_iter().next().flatten(), size, radius, || {
-                    let (light, dark) = if index == 1 {
+                    let (light, dark) = if index == 0 {
                         (palette().outline, palette().elevated)
                     } else {
                         (
@@ -269,11 +257,10 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> Div {
         let mut cards = Vec::with_capacity(4);
-        let count = if stations { 3 } else { 4 };
+        let count = if stations { STATION_NAMES.len() } else { 4 };
         for index in 0..count {
             let (page, title, subtitle, art) = if stations {
                 let subtitles = [
-                    "Synthwave and electronic",
                     "Music from your listening",
                     "Explore something different",
                 ];

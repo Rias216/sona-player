@@ -2136,7 +2136,6 @@ impl Window {
     }
 
     fn draw_frame(&mut self, cx: &mut App) -> ArenaClearNeeded {
-        let _perf_frame = crate::perf::DRAW_FRAME.enter();
         self.invalidate_entities();
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
@@ -2160,14 +2159,10 @@ impl Window {
 
         self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();
-        {
-            let _perf_sf = crate::perf::SCENE_FINISH.enter();
-            self.next_frame.finish(&mut self.rendered_frame);
-        }
+        self.next_frame.finish(&mut self.rendered_frame);
 
         #[cfg(target_os = "windows")]
         if !matches!(self.frame_damage.get(), crate::SceneDamage::Full) {
-            let _perf_sd = crate::perf::SCENE_DAMAGE.enter();
             let damage = self.next_frame.scene.damage_from(&self.rendered_frame.scene);
             self.frame_damage.set(self.frame_damage.get().union(damage));
         }
@@ -2248,7 +2243,6 @@ impl Window {
 
     #[profiling::function]
     fn present(&self) {
-        let _perf_p = crate::perf::PRESENT.enter();
         #[cfg(target_os = "windows")]
         self.platform_window
             .draw_with_damage(&self.rendered_frame.scene, self.frame_damage.take());
@@ -2259,7 +2253,6 @@ impl Window {
     }
 
     fn draw_roots(&mut self, cx: &mut App) {
-        let _perf_roots = crate::perf::DRAW_ROOTS.enter();
         self.invalidator.set_phase(DrawPhase::Prepaint);
         self.tooltip_bounds.take();
 
@@ -2283,7 +2276,6 @@ impl Window {
 
         // Layout all root elements.
         let mut root_element = {
-            let _perf_pp = crate::perf::PREPAINT.enter();
             let mut root_element = self.root.as_ref().unwrap().clone().into_any();
             root_element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
             root_element
@@ -2319,10 +2311,7 @@ impl Window {
 
         // Now actually paint the elements.
         self.invalidator.set_phase(DrawPhase::Paint);
-        {
-            let _perf_paint = crate::perf::PAINT.enter();
-            root_element.paint(self, cx);
-        }
+        root_element.paint(self, cx);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector(inspector_element, cx);
@@ -3319,7 +3308,6 @@ impl Window {
             self.glyph_cache_epoch = atlas_epoch;
         }
         let cached = if let Some(entry) = self.glyph_tile_cache.get(&params) {
-            crate::perf::ATLAS_GLYPH_HIT.inc();
             entry.as_ref().map(|(tile, origin)| (tile.clone(), *origin))
         } else {
             let entry = self
@@ -3383,7 +3371,6 @@ impl Window {
             self.glyph_cache_epoch = atlas_epoch;
         }
         let cached = if let Some(entry) = self.glyph_tile_cache.get(&params) {
-            crate::perf::ATLAS_GLYPH_HIT.inc();
             entry.as_ref().map(|(tile, origin)| (tile.clone(), *origin))
         } else {
             let entry = self

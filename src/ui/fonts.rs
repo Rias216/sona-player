@@ -103,7 +103,6 @@ fn roboto() -> Cow<'static, [u8]> {
 }
 
 pub(crate) fn load(text_system: &TextSystem, font: UiFont) -> anyhow::Result<()> {
-    profile_scope!("load");
     let mut fonts = vec![roboto()];
     fonts.extend(font.faces());
     text_system.add_fonts(fonts)
@@ -113,7 +112,6 @@ pub(crate) fn load_ui_fonts(
     text_system: &TextSystem,
     fonts: impl IntoIterator<Item = UiFont>,
 ) -> anyhow::Result<()> {
-    profile_scope!("load_ui_fonts");
     text_system.add_fonts(fonts.into_iter().flat_map(UiFont::faces).collect())
 }
 
@@ -121,7 +119,6 @@ pub(crate) fn load_ui_font_previews(
     text_system: &TextSystem,
     fonts: impl IntoIterator<Item = UiFont>,
 ) -> anyhow::Result<()> {
-    profile_scope!("load_ui_fonts");
     text_system.add_fonts(fonts.into_iter().map(UiFont::preview_face).collect())
 }
 

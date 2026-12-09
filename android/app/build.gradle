@@ -1,0 +1,116 @@
+plugins {
+    id 'com.android.application' version '8.13.2'
+}
+
+def rustAbis = providers.gradleProperty('sonaAbis').orElse('arm64-v8a,x86_64')
+        .map { it.split(',').collect { abi -> abi.trim() } }
+def minAndroid = 26
+def sonaNdk = '28.2.13676358'
+
+android {
+    namespace 'app.sona.player'
+    compileSdk 36
+    ndkVersion sonaNdk
+
+    defaultConfig {
+        applicationId 'app.sona.player'
+        minSdk minAndroid
+        targetSdk 36
+        versionCode 10004
+        versionName '1.0.4'
+        ndk { abiFilters.addAll(rustAbis.get()) }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildTypes {
+        benchmark {
+            initWith release
+            applicationIdSuffix '.benchmark'
+            signingConfig signingConfigs.debug
+            matchingFallbacks = ['release']
+        }
+    }
+}
+
+abstract class BuildSonaNative extends DefaultTask {
+    private static final Map<String, String> TARGETS = [
+            'arm64-v8a': 'aarch64-linux-android',
+            'x86_64': 'x86_64-linux-android'
+    ]
+
+    @Input abstract ListProperty<String> getAbis()
+    @Input abstract Property<Integer> getAndroidApi()
+    @Input abstract Property<Boolean> getReleaseBuild()
+    @Input abstract Property<Boolean> getBenchmarkBuild()
+    @InputDirectory @PathSensitive(PathSensitivity.NONE)
+    abstract DirectoryProperty getNdkDirectory()
+    @InputFiles @PathSensitive(PathSensitivity.RELATIVE)
+    abstract ConfigurableFileCollection getRustSources()
+    @Internal abstract DirectoryProperty getCargoProject()
+    @OutputDirectory abstract DirectoryProperty getNativeLibraries()
+    @Inject abstract ExecOperations getExecOperations()
+    @Inject abstract FileSystemOperations getFileSystemOperations()
+
+    @TaskAction void compile() {
+        def arguments = ['ndk', '-P', androidApi.get().toString()]
+        def targetDirectory = cargoProject.dir('target').get().asFile
+        def profile = releaseBuild.get() ? 'release' : 'debug'
+        abis.get().each { abi ->
+            if (!TARGETS.containsKey(abi)) throw new GradleException("Unsupported Sona ABI: $abi")
+            arguments.addAll(['-t', abi])
+        }
+        arguments.addAll(['build', '--locked', '--lib'])
+        if (releaseBuild.get()) arguments.add('--release')
+        if (benchmarkBuild.get()) arguments.addAll(['--features', 'benchmark'])
+        execOperations.exec {
+            workingDir cargoProject.get().asFile
+            environment 'ANDROID_NDK_HOME', ndkDirectory.get().asFile.path
+            environment 'CARGO_TARGET_DIR', targetDirectory.path
+            commandLine(['cargo'] + arguments)
+        }
+        fileSystemOperations.sync {
+            into nativeLibraries.get().asFile
+            abis.get().each { abi ->
+                from(new File(targetDirectory, "${TARGETS[abi]}/$profile/libsona_android.so")) {
+                    into abi
+                }
+            }
+        }
+    }
+}
+
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def benchmarkNative = providers.gradleProperty('sonaBenchmarkNativeDir')
+    if (variant.buildType == 'benchmark' && benchmarkNative.isPresent()) {
+        variant.sources.jniLibs.addStaticSourceDirectory(benchmarkNative.get())
+        return
+    }
+    def nativeTask = tasks.register("build${variant.name.capitalize()}Rust", BuildSonaNative) {
+        abis.set(rustAbis)
+        androidApi.set(minAndroid)
+        releaseBuild.set(variant.buildType != 'debug')
+        benchmarkBuild.set(variant.buildType == 'benchmark')
+        ndkDirectory.set(androidComponents.sdkComponents.ndkDirectory)
+        cargoProject.set(rootProject.layout.projectDirectory)
+        rustSources.from(rootProject.fileTree('.') {
+            include 'Cargo.toml', 'Cargo.lock', 'src/**/*.rs', 'vendor/**'
+        }, rootProject.fileTree('..') {
+            include 'src/**/*.rs', 'assets/logo.svg', 'assets/profile-banner.jpg', 'assets/fonts/**/*',
+                    'assets/covers/**/*', 'assets/home/**/*', 'assets/home-tracks.json'
+        })
+        nativeLibraries.set(layout.buildDirectory.dir("generated/sona/${variant.name}/jniLibs"))
+    }
+    variant.sources.jniLibs.addGeneratedSourceDirectory(nativeTask) { it.nativeLibraries }
+}
+
+dependencies {
+    def media3 = '1.10.0'
+    implementation "androidx.media3:media3-exoplayer:$media3"
+    implementation "androidx.media3:media3-exoplayer-hls:$media3"
+    implementation "androidx.media3:media3-session:$media3"
+}
+

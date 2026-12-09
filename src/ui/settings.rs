@@ -3,9 +3,10 @@ use super::fonts::UiFont;
 use super::*;
 use crate::library::{
     CustomTheme, EQ_FREQS, EQ_LABELS, EqPreset, EqualizerPreferences, SidebarItem,
-    SidebarPreferences, Theme,
+    SidebarPreferences, Theme, ThemeChoice, ThemeColors, ThemePreset,
 };
 use crate::playback::engine::eq_magnitude_db;
+use anyhow::Context as _;
 
 const RAIL_WIDTH: f32 = 61.;
 const COLLAPSE_AT: f32 = 138.;
@@ -14,7 +15,7 @@ const SIDEBAR_DURATION: Duration = Duration::from_millis(260);
 impl SidebarItem {
     pub(super) fn page(self) -> Page {
         match self {
-            Self::Home => Page::Home,
+            Self::Home | Self::NightDrive => Page::Home,
             Self::Search => Page::Search,
             Self::Queue => Page::Queue,
             Self::Liked => Page::Liked,
@@ -26,14 +27,13 @@ impl SidebarItem {
             Self::Downloads => Page::Downloads,
             Self::Recent => Page::Recent,
             Self::Profile => Page::Profile,
-            Self::NightDrive => Page::Featured,
             Self::Playlist(id) => Page::Playlist(id),
         }
     }
 
     fn icon(self) -> Icon {
         match self {
-            Self::Home => Icon::Home(false),
+            Self::Home | Self::NightDrive => Icon::Home(false),
             Self::Search => Icon::Search,
             Self::Queue => Icon::Queue,
             Self::Liked => Icon::Heart(true),
@@ -45,7 +45,7 @@ impl SidebarItem {
             Self::Downloads => Icon::Download,
             Self::Recent => Icon::Clock,
             Self::Profile => Icon::Person,
-            Self::NightDrive | Self::Playlist(_) => Icon::Note,
+            Self::Playlist(_) => Icon::Note,
         }
     }
 }
@@ -303,7 +303,6 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        profile_scope!("render_sidebar");
         use SidebarItem::*;
         let expanded_w = self.expanded_sidebar_width(window);
         let open_t = ((width - RAIL_WIDTH) / (expanded_w - RAIL_WIDTH).max(1.)).clamp(0., 1.);
@@ -353,21 +352,6 @@ impl Desk {
                     hidden,
                     cx,
                 ),
-                NightDrive => self.sidebar_playlist(
-                    "lib-night-drive",
-                    "Night Drive".into(),
-                    song_count(self.featured.len()),
-                    div().child(
-                        img(artwork::NIGHT_DRIVE.clone())
-                            .size(px(36.))
-                            .rounded(px(5.))
-                            .object_fit(ObjectFit::Cover),
-                    ),
-                    page,
-                    open_t,
-                    hidden,
-                    cx,
-                ),
                 Playlist(id) => {
                     let Some(playlist) = self
                         .library
@@ -402,8 +386,8 @@ impl Desk {
                         Mixes => ("lib-mixes", "Mixes", Icon::Grid),
                         Downloads => ("lib-downloads", "Downloads", Icon::Download),
                         Recent => ("lib-recent", "Recently played", Icon::Clock),
-                        Profile => continue,
-                        Liked | NightDrive | Playlist(_) => {
+                        Profile | NightDrive => continue,
+                        Liked | Playlist(_) => {
                             unreachable!("playlist rows handled above")
                         }
                     };
@@ -640,10 +624,13 @@ impl Desk {
         if self.settings_section == section {
             return;
         }
+        self.theme_preset_name = Input::default();
         self.theme_edit = None;
         self.theme_picker_motion = Default::default();
         self.settings_slider_drag = None;
         self.sidebar_settings_reorder.cancel();
+        self.theme_reorder.cancel();
+        self.theme_preset_arrival = None;
         self.settings_section = section;
         self.settings_tab_changed =
             (!self.library.data.lyrics.reduce_motion).then(std::time::Instant::now);
@@ -651,7 +638,6 @@ impl Desk {
     }
 
     pub(super) fn render_settings(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
-        profile_scope!("render_settings");
         let sections = [
             (
                 SettingsSection::Audio,
@@ -2044,61 +2030,337 @@ impl Desk {
             }))
     }
 
+    pub(crate) fn save_named_theme(&mut self, cx: &mut Context<Self>) {
+        let (custom, dark_accent) = self.displayed_theme_colors();
+        let theme = self.library.data.theme;
+        let colors = if theme == Theme::Custom {
+            ThemeColors::capture(theme, custom, dark_accent)
+        } else {
+            let swatch = theme.palette(custom, dark_accent);
+            ThemeColors::Custom {
+                accent: swatch.accent,
+                background: swatch.panel,
+            }
+        };
+        let preset = match ThemePreset::new(&self.theme_preset_name.value, colors) {
+            Ok(preset) => preset,
+            Err(error) => {
+                self.feedback = error.to_string();
+                return;
+            }
+        };
+        let key = preset.key();
+        if self
+            .edit(|lib| {
+                let index = lib.theme_presets.len();
+                colors.apply(lib);
+                lib.active_theme_preset = Some(index);
+                lib.theme_presets.push(preset);
+                Ok(())
+            })
+            .is_some()
+        {
+            self.theme_preset_arrival = Some((key, Tween::new(0.)));
+            self.close_theme_picker();
+            self.dialog = None;
+            self.show_action_notice("Theme created", cx);
+        }
+    }
+
+    pub(super) fn paste_theme_code(&mut self, cx: &mut Context<Self>) {
+        let code = cx.read_from_clipboard().and_then(|item| item.text());
+        let preset = match ThemePreset::from_share_code(code.as_deref().unwrap_or_default()) {
+            Ok(preset) => preset,
+            Err(error) => {
+                self.feedback = error.to_string();
+                return;
+            }
+        };
+        let key = preset.key();
+        if self
+            .edit(|lib| {
+                lib.theme_presets.push(preset);
+                Ok(())
+            })
+            .is_some()
+        {
+            self.theme_preset_arrival = Some((key, Tween::new(0.)));
+            self.dialog = None;
+            self.show_action_notice("Theme imported", cx);
+        }
+    }
+
+    fn theme_chip(selection: f32) -> Div {
+        div()
+            .h(px(34.))
+            .max_w(px(246.))
+            .min_w_0()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(rgb(mix_color(
+                palette().border,
+                palette().accent,
+                selection,
+            )))
+            .bg(rgb(mix_color(palette().pill, palette().active, selection)))
+            .flex()
+            .items_center()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+    }
+
+    pub(super) fn theme_swatch(colors: ThemeColors, size: f32) -> impl IntoElement {
+        let (accent, background) = match colors {
+            ThemeColors::Custom { accent, background } => (accent, background),
+            _ => {
+                let (theme, custom, dark_accent) = colors.selection();
+                let swatch = theme.palette(custom, dark_accent);
+                (dark_accent.unwrap_or(swatch.accent), swatch.panel)
+            }
+        };
+        super::theme::swatch(accent, background, px(size))
+    }
+
+    fn theme_chip_label(
+        colors: ThemeColors,
+        label: impl Into<SharedString>,
+        selection: f32,
+    ) -> Div {
+        div()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .child(Self::theme_swatch(colors, 14.))
+            .child(div().min_w_0().ml_2().truncate().child(label.into()))
+            .child(
+                div()
+                    .w(px(16.))
+                    .flex_shrink_0()
+                    .pl(px(4.))
+                    .opacity(selection)
+                    .child(draw_icon(Icon::Check, 12., rgb(palette().accent).into())),
+            )
+    }
+
+    fn open_theme_menu(&mut self, key: u64, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(index) = self.library.data.theme_preset_index(key) {
+            let preset = self.library.data.theme_presets[index].clone();
+            self.dialog = Some(Dialog::ThemePresetMenu(preset, position));
+            cx.notify();
+        }
+    }
+
+    fn theme_options(&mut self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let lib = &self.library.data;
+        let reduced = lib.lyrics.reduce_motion;
+        let arrival = self.theme_preset_arrival.as_mut().and_then(|(key, tween)| {
+            let amount = tween.update(1., motion::REORDER_DURATION, reduced);
+            if amount < 1. {
+                window.request_animation_frame();
+                Some((*key, amount))
+            } else {
+                None
+            }
+        });
+        if arrival.is_none() {
+            self.theme_preset_arrival = None;
+        }
+        let layout = self
+            .theme_reorder
+            .layout(lib.theme_order(), &self.scroll, reduced, window);
+        let presets: HashMap<_, _> = lib
+            .theme_presets
+            .iter()
+            .map(|preset| (preset.key(), preset))
+            .collect();
+        let (custom, dark_accent) = self.displayed_theme_colors();
+        let active = lib
+            .selected_theme_preset()
+            .map(|index| lib.theme_presets[index].key());
+        let start_drag = |choice| {
+            cx.listener(move |s, event: &gpui::MouseDownEvent, window, _| {
+                s.theme_reorder.start(
+                    choice,
+                    event.position,
+                    &s.scroll,
+                    motion::ReorderAnchor::Horizontal,
+                    window,
+                );
+            })
+        };
+        let built_in = |choice, theme: Theme| {
+            let selected = active.is_none() && lib.theme == theme;
+            let colors = ThemeColors::capture(theme, custom, dark_accent);
+            let start = start_drag(choice);
+            let lifted = layout.is_lifted(choice);
+            let select = cx.listener(move |s, event: &ClickEvent, _, cx| {
+                if matches!(event, ClickEvent::Mouse(_)) && s.theme_reorder.suppress_click() {
+                    return;
+                }
+                if !selected
+                    && s.edit(|lib| {
+                        lib.theme = theme;
+                        lib.active_theme_preset = None;
+                        Ok(())
+                    })
+                    .is_some()
+                {
+                    s.theme_edit = None;
+                    s.theme_picker_motion = Default::default();
+                    cx.notify();
+                }
+            });
+            layout.item(
+                theme.label(),
+                choice,
+                motion::animate_value(
+                    "selection",
+                    f32::from(selected),
+                    reduced,
+                    move |selection| {
+                        keyboard_control(
+                            Self::theme_chip(selection)
+                                .id("chip")
+                                .px_3()
+                                .cursor_move()
+                                .hover(|style| style.bg(rgb(palette().hover)))
+                                .when(lifted, |chip| {
+                                    chip.bg(rgb(palette().active))
+                                        .border_color(rgb(palette().accent))
+                                })
+                                .child(Self::theme_chip_label(colors, theme.label(), selection))
+                                .on_mouse_down(MouseButton::Left, start)
+                                .on_click(select),
+                        )
+                        .into_any_element()
+                    },
+                ),
+            )
+        };
+        let add_theme = keyboard_control(
+            Self::theme_chip(0.)
+                .id("add-theme")
+                .w(px(34.))
+                .justify_center()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(palette().hover)))
+                .child(draw_icon(Icon::Plus, 15., rgb(palette().accent).into()))
+                .on_click(cx.listener(|s, event: &ClickEvent, _, cx| {
+                    s.theme_preset_name = Input::default();
+                    s.feedback.clear();
+                    s.dialog = Some(Dialog::ThemePresetEditor(event.position()));
+                    cx.notify();
+                })),
+        )
+        .tooltip(control_tooltip("Add theme"));
+
+        div()
+            .id("theme-options")
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .children(layout.order.iter().map(|&choice| match choice {
+                ThemeChoice::Sona => built_in(choice, Theme::Sona),
+                ThemeChoice::Dark => built_in(choice, Theme::Dark),
+                ThemeChoice::Preset(key) => {
+                    let preset = presets[&key];
+                    let colors = preset.colors;
+                    let name = preset.name.clone();
+                    let selected = active == Some(key);
+                    let entrance = arrival
+                        .filter(|&(arriving, _)| arriving == key)
+                        .map(|(_, amount)| amount);
+                    let lifted = layout.is_lifted(choice);
+                    let start = start_drag(choice);
+                    let select = cx.listener(move |s, event: &ClickEvent, _, cx| {
+                        if matches!(event, ClickEvent::Mouse(_)) && s.theme_reorder.suppress_click()
+                        {
+                            return;
+                        }
+                        let applied = s
+                            .edit(|lib| {
+                                let index = lib
+                                    .theme_preset_index(key)
+                                    .context("Theme preset changed")?;
+                                lib.theme_presets[index].colors.apply(lib);
+                                lib.active_theme_preset = Some(index);
+                                Ok(())
+                            })
+                            .is_some();
+                        if applied {
+                            s.close_theme_picker();
+                            cx.notify();
+                        } else {
+                            s.show_action_notice("Could not apply theme", cx);
+                        }
+                    });
+                    let options = cx.listener(move |s, event: &ClickEvent, _, cx| {
+                        s.open_theme_menu(key, event.position(), cx);
+                    });
+                    let right_click = cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
+                        s.open_theme_menu(key, event.position, cx);
+                        cx.stop_propagation();
+                    });
+                    let chip = motion::animate_value(
+                        "selection",
+                        f32::from(selected),
+                        reduced,
+                        move |selection| {
+                            let chip = Self::theme_chip(selection)
+                                .id("chip")
+                                .when(lifted, |chip| {
+                                    chip.bg(rgb(palette().active))
+                                        .border_color(rgb(palette().accent))
+                                })
+                                .on_mouse_down(MouseButton::Right, right_click)
+                                .child(keyboard_control(
+                                    div()
+                                        .id("select")
+                                        .min_w_0()
+                                        .h_full()
+                                        .px_2()
+                                        .rounded(px(6.))
+                                        .flex()
+                                        .items_center()
+                                        .cursor_move()
+                                        .hover(|style| style.bg(rgb(palette().hover)))
+                                        .child(Self::theme_chip_label(colors, name, selection))
+                                        .on_mouse_down(MouseButton::Left, start)
+                                        .on_click(select),
+                                ))
+                                .child(
+                                    keyboard_control(icon_btn(
+                                        "options",
+                                        Icon::Dots,
+                                        14.,
+                                        palette().muted,
+                                        options,
+                                    ))
+                                    .flex_shrink_0()
+                                    .tooltip(control_tooltip("Theme options")),
+                                );
+                            let slot = div()
+                                .flex()
+                                .min_w_0()
+                                .max_w(px(246.))
+                                .when(entrance.is_some(), |slot| slot.overflow_hidden())
+                                .child(chip.when_some(entrance, |chip, amount| {
+                                    chip.relative().left(-px(16.) * (1. - amount))
+                                }));
+                            motion::panel_fade(slot, entrance.unwrap_or(1.))
+                        },
+                    );
+                    layout.item(("theme-preset", key), choice, chip)
+                }
+            }))
+            .child(layout.fixed_item("theme-add-position", add_theme))
+    }
+
     fn render_appearance_settings(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let current_theme = self.library.data.theme;
         let (custom, dark_accent) = self.displayed_theme_colors();
-        let theme_options = div().w_full().flex().flex_wrap().gap_2().children(
-            Theme::OPTIONS
-                .into_iter()
-                .enumerate()
-                .map(|(index, theme)| {
-                    let selected = current_theme == theme;
-                    let swatch = theme.palette(custom, dark_accent);
-                    div()
-                        .id(("settings-theme", index))
-                        .px_3()
-                        .py(px(7.))
-                        .rounded(px(7.))
-                        .border_1()
-                        .border_color(rgb(if selected {
-                            palette().accent
-                        } else {
-                            palette().border
-                        }))
-                        .bg(rgb(if selected {
-                            palette().active
-                        } else {
-                            palette().pill
-                        }))
-                        .hover(|style| style.bg(rgb(palette().hover)))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(div().size(px(14.)).rounded_full().bg(linear_gradient(
-                            135.,
-                            linear_color_stop(rgb(swatch.accent), 0.),
-                            linear_color_stop(rgb(swatch.home_line), 1.),
-                        )))
-                        .child(theme.label())
-                        .when(selected, |el| {
-                            el.child(draw_icon(Icon::Check, 12., rgb(palette().accent).into()))
-                        })
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            if s.library.data.theme != theme {
-                                s.theme_edit = None;
-                                s.theme_picker_motion = Default::default();
-                                s.edit(|lib| {
-                                    lib.theme = theme;
-                                    Ok(())
-                                });
-                                cx.notify();
-                            }
-                        }))
-                }),
-        );
+        let theme_options = self.theme_options(window, cx);
         let current_font = self.library.data.ui_font;
         let font_options = div().w_full().flex().flex_wrap().gap_2().children(
             UiFont::OPTIONS
@@ -2374,11 +2636,13 @@ impl Desk {
                         cx.listener(move |s, _, _, cx| {
                             s.close_theme_picker();
                             s.edit(|lib| {
-                                if current_theme == Theme::Dark {
-                                    lib.dark_accent = None;
-                                } else {
-                                    lib.custom_theme = CustomTheme::default();
-                                }
+                                lib.edit_theme_colors(|custom, dark_accent| {
+                                    if current_theme == Theme::Dark {
+                                        *dark_accent = None;
+                                    } else {
+                                        *custom = CustomTheme::default();
+                                    }
+                                });
                                 Ok(())
                             });
                             cx.notify();
@@ -2529,6 +2793,28 @@ impl Desk {
                         cx.listener(|s, _, _, cx| {
                             s.set_social_enabled(!s.library.data.social.enabled, cx);
                         }),
+                    ),
+                ).into_any_element()],
+            ))
+            .child(Self::settings_group(
+                "DEVICE SYNC",
+                vec![Self::group_row(
+                    "Sync phone and PC",
+                    self.device_status(),
+                    action_button(
+                        "link-phone",
+                        if self.library.data.social.device_confirmed() {
+                            "Link again"
+                        } else {
+                            "Link phone"
+                        },
+                        Some(Icon::QrCode),
+                        if self.library.data.social.device_confirmed() {
+                            ButtonTone::Secondary
+                        } else {
+                            ButtonTone::Primary
+                        },
+                        cx.listener(|desk, _, _, cx| desk.open_device_sync(cx)),
                     ),
                 ).into_any_element()],
             ))

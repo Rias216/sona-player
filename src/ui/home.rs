@@ -1,12 +1,13 @@
 use super::mixes::STATION_NAMES;
 use super::*;
+use crate::library::index::{ArtistEntry, index_albums, index_artists};
 use crate::{
     core::app::key_hash,
     library::{Library, catalog::ArtistRelease},
 };
 use std::{
     cell::Cell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     rc::Rc,
     sync::LazyLock,
     time::Instant,
@@ -130,14 +131,6 @@ impl LibraryIndex {
     }
 }
 
-struct ArtistEntry {
-    name: String,
-    browse_id: Option<String>,
-    avatar_url: String,
-    cover_track: Option<Track>,
-    followed: bool,
-}
-
 fn saved_tracks(library: &Library) -> impl Iterator<Item = &Track> {
     library.liked.iter().chain(
         library
@@ -147,64 +140,12 @@ fn saved_tracks(library: &Library) -> impl Iterator<Item = &Track> {
     )
 }
 
-fn index_artists(library: &Library) -> Rc<[ArtistEntry]> {
-    let mut entries = BTreeMap::new();
-    for followed in &library.followed_artists {
-        let key = followed.name.trim().to_ascii_lowercase();
-        if !key.is_empty() {
-            entries.insert(
-                key,
-                ArtistEntry {
-                    name: followed.name.clone(),
-                    browse_id: (!followed.browse_id.is_empty()).then(|| followed.browse_id.clone()),
-                    avatar_url: followed.thumbnail.clone(),
-                    cover_track: None,
-                    followed: true,
-                },
-            );
-        }
-    }
-    for track in saved_tracks(library).chain(&library.recent) {
-        for credit in track.credits_cow().iter() {
-            let key = crate::mixes::identity(&credit.name);
-            let entry = entries.entry(key).or_insert_with(|| ArtistEntry {
-                name: credit.name.clone(),
-                browse_id: None,
-                avatar_url: String::new(),
-                cover_track: None,
-                followed: false,
-            });
-            if entry.browse_id.is_none() && !credit.browse_id.is_empty() {
-                entry.browse_id = Some(credit.browse_id.clone());
-            }
-            if entry.cover_track.is_none() {
-                entry.cover_track = Some(track.clone());
-            }
-        }
-    }
-    entries.into_values().collect()
-}
-
-fn index_albums(library: &Library) -> Rc<[Track]> {
-    let mut groups = BTreeMap::new();
-    for track in saved_tracks(library).filter(|track| !track.album.is_empty()) {
-        groups
-            .entry((
-                crate::mixes::identity(&track.album),
-                crate::mixes::identity(&track.artist),
-            ))
-            .or_insert(track);
-    }
-    groups.into_values().cloned().collect()
-}
-
 #[derive(Clone)]
 pub(super) enum HomeTileKind {
     LikedShortcut {
         subtitle: String,
     },
     PlaylistShortcut(u64),
-    NightDriveShortcut,
     DownloadsShortcut,
     QuickTrack {
         page: Page,
@@ -461,20 +402,6 @@ pub(super) fn shelf(rows: impl IntoIterator<Item = AnyElement>, columns: usize, 
         grid = grid.child(row);
     }
     grid
-}
-
-pub(super) fn artwork_image(source: impl Into<gpui::ImageSource>, height: f32, radius: f32) -> Div {
-    div()
-        .w_full()
-        .h(px(height))
-        .rounded(px(radius))
-        .overflow_hidden()
-        .child(
-            img(source)
-                .size_full()
-                .rounded(px(radius))
-                .object_fit(ObjectFit::Cover),
-        )
 }
 
 pub(super) fn cover_artwork(
@@ -809,11 +736,6 @@ impl Desk {
             ));
         }
 
-        cards.push((
-            "shortcut-night-drive".to_owned(),
-            HomeTileKind::NightDriveShortcut,
-        ));
-
         if !self.offline_tracks.is_empty() {
             cards.push((
                 "shortcut-downloads".to_owned(),
@@ -822,7 +744,7 @@ impl Desk {
         }
 
         let limit: usize = if columns == 2 { 6 } else { 8 };
-        let sources = [Page::Recent, Page::Liked, Page::Home, Page::Featured];
+        let sources = [Page::Recent, Page::Liked, Page::Home];
         for (page, index, track) in self
             .home_tracks(&sources)
             .take(limit.saturating_sub(cards.len()))
@@ -930,11 +852,7 @@ impl Desk {
                 MouseButton::Right,
                 cx.listener(move |s, event: &gpui::MouseDownEvent, _, cx| {
                     if let Some(track) = s.list(page).get(index).cloned() {
-                        s.dialog = Some(Dialog::Track(
-                            track,
-                            Some((page, index)),
-                            event.position,
-                        ));
+                        s.dialog = Some(Dialog::Track(track, Some((page, index)), event.position));
                         cx.notify();
                     }
                 }),
@@ -954,7 +872,7 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let specs = (0..6)
+        let specs = (0..3 + STATION_NAMES.len())
             .map(|slot| (format!("col:{slot}"), HomeTileKind::Collection { slot }))
             .collect();
         self.animated_shelf(
@@ -977,7 +895,7 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let index = slot % 3;
+        let index = if slot < 3 { slot } else { slot - 3 };
         let (page, title, subtitle, art) = if slot < 3 {
             (
                 Page::Mix(index),
@@ -986,11 +904,7 @@ impl Desk {
                 self.mix_cover(index, size, 7., window, cx),
             )
         } else {
-            let subtitles = [
-                "Synthwave & electronic",
-                "From your listening",
-                "Explore new music",
-            ];
+            let subtitles = ["From your listening", "Explore new music"];
             (
                 Page::Station(index),
                 STATION_NAMES[index].into(),
@@ -1063,14 +977,6 @@ impl Desk {
                     div().into_any_element()
                 }
             }
-            HomeTileKind::NightDriveShortcut => self.home_shortcut(
-                "shortcut-night-drive",
-                "Night Drive",
-                song_count(self.featured.len()),
-                artwork_image(artwork::NIGHT_DRIVE.clone(), QUICK_ART, 7.),
-                Page::Featured,
-                cx,
-            ),
             HomeTileKind::DownloadsShortcut => self.home_shortcut(
                 "shortcut-downloads",
                 "Downloads",
@@ -1435,13 +1341,12 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> Div {
         let mut shelves = div().flex().flex_col().gap(px(22.));
-        let displayed_ids: Vec<String> = if self.library.data.recent.is_empty() {
+        if self.library.data.recent.is_empty() {
             let starters: Vec<_> = self
-                .home_tracks(&[Page::Home, Page::Featured])
+                .home_tracks(&[Page::Home])
                 .take(columns)
                 .map(|(page, index, track)| (page, index, track.clone()))
                 .collect();
-            let ids: Vec<String> = starters.iter().map(|(_, _, t)| t.id.clone()).collect();
             if !starters.is_empty() {
                 let cards =
                     self.home_track_shelf("home-start", width, starters, columns, size, window, cx);
@@ -1453,16 +1358,7 @@ impl Desk {
                     cx,
                 ));
             }
-            ids
         } else {
-            let ids: Vec<String> = self
-                .library
-                .data
-                .recent
-                .iter()
-                .take(columns)
-                .map(|t| t.id.clone())
-                .collect();
             let cards = self.keep_listening(width, columns, size, window, cx);
             shelves = shelves.when_some(cards, |shelves, cards| {
                 shelves.child(self.home_section(
@@ -1473,35 +1369,8 @@ impl Desk {
                     cx,
                 ))
             });
-            ids
-        };
-
-        let featured: Vec<_> = self
-            .home_tracks(&[Page::Featured])
-            .filter(|(_, _, track)| !displayed_ids.iter().any(|shown_id| shown_id == &track.id))
-            .take(columns)
-            .map(|(page, index, track)| (page, index, track.clone()))
-            .collect();
-        if featured.is_empty() {
-            shelves
-        } else {
-            let cards = self.home_track_shelf(
-                "home-night-drive",
-                width,
-                featured,
-                columns,
-                size,
-                window,
-                cx,
-            );
-            shelves.child(self.home_section(
-                "From Night Drive",
-                "featured-all",
-                ("View playlist", Page::Featured),
-                cards,
-                cx,
-            ))
         }
+        shelves
     }
 
     fn keep_listening(
@@ -1563,8 +1432,7 @@ impl Desk {
         let geometry = self.home_motion.wave_bounds.clone();
         let pending = self.home_motion.wave_frame_pending.clone();
         let clock = self.panes.home_backdrop_id();
-        let animated = !self.library.data.lyrics.reduce_motion
-            && (!self.benchmark || self.benchmark_foreground);
+        let animated = !self.library.data.lyrics.reduce_motion;
         canvas(
             |_, _, _| {},
             move |_, _, window, cx| {
@@ -1588,11 +1456,14 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        profile_scope!("render_home");
         let inset = if narrow { 15. } else { 24. };
         let width = f32::from(window.viewport_size().width) / UI_SCALE - side_width - inset * 2.;
         let quick_columns = if width >= 880. { 4 } else { 2 };
-        let collection_columns = if width >= 1040. { 6 } else { 3 };
+        let collection_columns = if width >= 1040. {
+            3 + STATION_NAMES.len()
+        } else {
+            3
+        };
         let track_columns = ((width / 205.) as usize).clamp(3, 8);
         let card_size = |columns: usize| {
             let cell = (width + CARD_GAP) / columns as f32 - CARD_GAP;
@@ -1714,7 +1585,6 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        profile_scope!("render_library_index");
         let empty_shelf = |desk: &Desk, message: &'static str| {
             surface()
                 .p_6()
@@ -1735,28 +1605,17 @@ impl Desk {
         );
         match self.page {
             Page::Browse | Page::Playlists => {
-                let mut cards = vec![self.shortcut(
-                    "index-featured",
-                    "Night Drive",
-                    song_count(self.featured.len()),
-                    Icon::Note,
-                    Page::Featured,
-                    compact,
-                    cx,
-                )];
+                let mut cards = Vec::new();
                 if self.page == Page::Playlists {
-                    cards.insert(
-                        0,
-                        self.shortcut(
-                            "index-liked",
-                            "Liked Songs",
-                            song_count(self.library.data.liked.len()),
-                            Icon::Heart(false),
-                            Page::Liked,
-                            compact,
-                            cx,
-                        ),
-                    );
+                    cards.push(self.shortcut(
+                        "index-liked",
+                        "Liked Songs",
+                        song_count(self.library.data.liked.len()),
+                        Icon::Heart(false),
+                        Page::Liked,
+                        compact,
+                        cx,
+                    ));
                     for playlist in &self.library.data.playlists {
                         let art = playlist_artwork(playlist, 44., 6., &mut self.covers, window, cx);
                         cards.push(
@@ -1879,11 +1738,13 @@ impl Desk {
                 body = body.child(self.mix_cards(compact, self.page == Page::Radio, window, cx))
             }
             Page::Artists => {
-                let entries = Rc::clone(
-                    self.library_index
-                        .artists
-                        .get_or_insert_with(|| index_artists(&self.library.data)),
-                );
+                let entries = Rc::clone(self.library_index.artists.get_or_insert_with(|| {
+                    index_artists(
+                        &self.library.data.followed_artists,
+                        saved_tracks(&self.library.data).chain(&self.library.data.recent),
+                    )
+                    .into()
+                }));
                 if entries.is_empty() {
                     body = body.child(empty_shelf(
                         self,
@@ -1963,11 +1824,10 @@ impl Desk {
                 }
             }
             Page::Albums => {
-                let groups = Rc::clone(
-                    self.library_index
-                        .albums
-                        .get_or_insert_with(|| index_albums(&self.library.data)),
-                );
+                let groups =
+                    Rc::clone(self.library_index.albums.get_or_insert_with(|| {
+                        index_albums(saved_tracks(&self.library.data)).into()
+                    }));
                 if groups.is_empty() {
                     body = body.child(empty_shelf(
                         self,
