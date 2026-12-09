@@ -93,7 +93,6 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/fonts");
     println!("cargo:rerun-if-changed=assets/covers");
     println!("cargo:rerun-if-changed=assets/home");
-    println!("cargo:rerun-if-changed=assets/night-drive.jpg");
     println!("cargo:rerun-if-changed=assets/night-drive.json");
     println!("cargo:rerun-if-changed=assets/home-tracks.json");
     println!("cargo:rerun-if-changed=assets/logo.svg");

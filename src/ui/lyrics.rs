@@ -167,7 +167,6 @@ impl TheaterWords {
         weight: FontWeight,
         window: &Window,
     ) -> ShapedLyric {
-        profile_scope!("shape_lyric");
         let text = normalize_lyric_whitespace(text);
         let mut font = gpui::font("Roboto");
         font.weight = weight;
@@ -306,7 +305,6 @@ impl TheaterWords {
         canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
-                profile_scope!("paint_lyric");
                 let mask = window.content_mask().bounds;
                 if bounds.bottom() + gpui::px(10.) < mask.top()
                     || bounds.top() - gpui::px(10.) > mask.bottom()
@@ -2089,7 +2087,6 @@ fn backdrop(
     pulse: f32,
     preview: bool,
 ) -> Div {
-    profile_scope!("build_backdrop");
     let theme = palette();
     let designed = [
         mix_color(theme.home_glow, theme.home_line, 0.55),
@@ -2694,7 +2691,6 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        profile_scope!("render_theater");
         let now = Instant::now();
         let look = self.library.data.lyrics.look;
         let reduced = self.library.data.lyrics.reduce_motion;
@@ -3159,7 +3155,6 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        profile_scope!("theater_lines");
         let synced = version.synced();
         let correction = self.theater.timing && synced;
         let timing_offset = f64::from(self.library.data.lyrics.offset(&track.id)) / 1000.;
@@ -3265,7 +3260,6 @@ impl Desk {
         };
         let row_height = |lines: &ShapedLyric| line_height * lines.line_count + row_padding * 2.;
         let render_line = |index: usize, fade: f32, lines: ShapedLyric| {
-            profile_scope!("lyric_row");
             let line = &version.lines[index];
             let active = current == Some(index);
             let selected = correction && selected_line == Some(index);

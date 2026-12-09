@@ -70,7 +70,6 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        profile_scope!("render_player_bar");
         let track = self
             .state
             .track
@@ -84,9 +83,32 @@ impl Desk {
         let liked = track.as_ref().is_some_and(|t| self.is_liked(&t.id));
         let show_status =
             self.state.track.is_some() && !self.state.playing && self.state.status != "Paused";
-        let title = track
+        let title_text = track
             .as_ref()
             .map_or_else(|| "Nothing playing".into(), |track| track.title.clone());
+        let album = track.as_ref().and_then(|track| {
+            self.album_for_track(track)
+                .map(|release| (release, track.artist.clone()))
+        });
+        let title = div()
+            .id("bar-track-title")
+            .w_full()
+            .text_size(text_px(14.5))
+            .line_height(text_px(20.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(palette().text))
+            .truncate()
+            .child(title_text)
+            .when_some(album, |el, (release, artist)| {
+                el.tab_index(0)
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgb(palette().accent)).underline())
+                    .focus_visible(|style| style.text_color(rgb(palette().accent)).underline())
+                    .tooltip(control_tooltip("Go to album"))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.open_album(release.clone(), artist.clone(), cx);
+                    }))
+            });
         let subtitle = match track
             .as_ref()
             .filter(|track| !show_status && !track.artist.is_empty())
@@ -160,14 +182,7 @@ impl Desk {
                     .gap(px(1.))
                     .child(motion::reveal(
                         ("transport-track-title", track_motion_key),
-                        div()
-                            .w_full()
-                            .text_size(text_px(14.5))
-                            .line_height(text_px(20.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette().text))
-                            .truncate()
-                            .child(title),
+                        title,
                         reduced,
                     ))
                     .child(
@@ -320,8 +335,7 @@ impl Desk {
             self.transport_tick.take();
             window.request_animation_frame();
         } else if self.state.playing && !window.is_minimized() {
-            let smooth =
-                (!self.benchmark || self.benchmark_foreground) && window.is_window_active();
+            let smooth = window.is_window_active();
             let delay = self.transport_redraw_delay(smooth.then_some(device_width));
             Self::schedule_playback_tick(
                 &mut self.transport_tick,

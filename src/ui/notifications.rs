@@ -1,5 +1,6 @@
 use super::dialogs::{DialogScroll, register_dialog_key};
 use super::*;
+use crate::social::ReceivedTheme;
 
 const NOTIFICATION_ROW_HEIGHT: f32 = 76.;
 const NOTIFICATION_ROW_GAP: f32 = 7.;
@@ -8,6 +9,7 @@ const NOTIFICATION_ROW_GAP: f32 = 7.;
 enum NotificationRow {
     Activity(Notification),
     Song(Arc<ReceivedShare>),
+    Theme(Arc<ReceivedTheme>),
     Empty,
 }
 
@@ -16,6 +18,7 @@ impl NotificationRow {
         match self {
             Self::Activity(notice) => notice.at,
             Self::Song(share) => share.at,
+            Self::Theme(share) => share.at,
             Self::Empty => 0,
         }
     }
@@ -27,6 +30,7 @@ impl NotificationRow {
             Self::Activity(notice) => hash.hash_one((0, notice.id)),
             Self::Song(share) => hash.hash_one((1, share.peer, share.id)),
             Self::Empty => hash.hash_one(2),
+            Self::Theme(share) => hash.hash_one((3, share.peer, share.id)),
         }
     }
 }
@@ -90,6 +94,97 @@ pub(super) fn notification_time(at: u64) -> Div {
 }
 
 impl Desk {
+    fn theme_notification_row(
+        &self,
+        share: Arc<ReceivedTheme>,
+        cx: &Context<Self>,
+        register: &impl Fn(ElementId, Stateful<Div>, &Context<Self>) -> Stateful<Div>,
+    ) -> AnyElement {
+        let peer = share.peer;
+        let id = share.id;
+        let key = format!("{}-{id}", peer.to_hex());
+        let add_id = ElementId::Name(format!("add-shared-theme-{key}").into());
+        let dismiss_id = ElementId::Name(format!("dismiss-shared-theme-{key}").into());
+        let focus_id = dismiss_id.clone();
+        let preset = share.theme.clone();
+        let already_added = self.library.data.theme_presets.contains(&preset);
+        let dismiss = icon_btn(
+            dismiss_id.clone(),
+            Icon::Close,
+            13.,
+            palette().muted,
+            cx.listener(move |s, _, window, cx| {
+                if s.dismiss_share_notification(peer, id, cx) {
+                    s.dialog_keys.focus_after_dismiss(&focus_id, window);
+                }
+            }),
+        )
+        .rounded(px(7.))
+        .flex_shrink_0()
+        .tooltip(control_tooltip("Dismiss theme notification"));
+        notification_card()
+            .pl(px(10.))
+            .border_color(rgb(mix_color(palette().border, palette().accent, 0.18)))
+            .bg(rgb(mix_color(palette().elevated, palette().accent, 0.065)))
+            .child(Self::theme_swatch(preset.colors, 30.))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(text_px(11.))
+                            .text_color(rgb(palette().accent))
+                            .truncate()
+                            .child(format!("{} sent a theme", share.sender)),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(preset.name.clone()),
+                    )
+                    .child(notification_time(share.at)),
+            )
+            .child(if already_added {
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette().muted))
+                    .child("Added")
+                    .into_any_element()
+            } else {
+                let focus_id = add_id.clone();
+                let add = pill_btn(
+                    add_id.clone(),
+                    "Add theme",
+                    true,
+                    cx.listener(move |s, _, window, cx| {
+                        if s.edit(|lib| {
+                            if !lib.theme_presets.contains(&preset) {
+                                lib.theme_presets.push(preset.clone());
+                            }
+                            Ok(())
+                        })
+                        .is_some()
+                        {
+                            s.dialog_keys.focus_after_dismiss(&focus_id, window);
+                            s.show_action_notice("Theme added", cx);
+                        } else {
+                            s.show_action_notice("Could not add theme", cx);
+                        }
+                    }),
+                )
+                .flex_shrink_0();
+                register(add_id, add, cx).into_any_element()
+            })
+            .child(register(dismiss_id, dismiss, cx))
+            .into_any_element()
+    }
+
     pub(super) fn render_notifications_dropdown(
         &mut self,
         interactive: bool,
@@ -113,6 +208,16 @@ impl Desk {
                     .filter(|share| share.song.track.playable().is_some())
                     .cloned()
                     .map(NotificationRow::Song),
+            )
+            .chain(
+                self.library
+                    .data
+                    .social
+                    .shares
+                    .themes
+                    .iter()
+                    .cloned()
+                    .map(NotificationRow::Theme),
             )
             .collect();
         rows.sort_by_key(|row| std::cmp::Reverse(row.time()));
@@ -323,6 +428,7 @@ impl Desk {
                 NotificationRow::Song(share) => {
                     self.song_notification_row(share, window, cx, &register)
                 }
+                NotificationRow::Theme(share) => self.theme_notification_row(share, cx, &register),
             }
         });
         if interactive {

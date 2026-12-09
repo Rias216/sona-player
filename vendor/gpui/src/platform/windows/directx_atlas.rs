@@ -104,10 +104,8 @@ impl PlatformAtlas for DirectXAtlas {
         let key = AtlasKey::Glyph(params.clone());
         let mut lock = self.state.lock();
         if let Some(entry) = lock.tiles_by_key.get(&key) {
-            crate::perf::ATLAS_GLYPH_HIT.inc();
             return Ok(entry.clone());
         }
-        let _perf_miss = crate::perf::ATLAS_GLYPH_MISS.enter();
         let bounds = text_system.raster_bounds(params)?;
         let entry = if bounds.is_empty() {
             None

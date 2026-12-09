@@ -1,214 +1,18 @@
+pub(super) use super::palette::mix_color;
+use super::palette::{Palette, SONA};
 use crate::library::{CustomTheme, Theme};
-use gpui::Window;
+use gpui::{Bounds, IntoElement, Pixels, RenderImage, Styled, Window, canvas, px, size};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::cell::Cell;
-use std::time::Instant;
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    sync::Arc,
+    time::Instant,
+};
 use windows::Win32::{
     Foundation::{COLORREF, HWND},
     Graphics::Dwm::{DWMWA_BORDER_COLOR, DwmSetWindowAttribute},
 };
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Palette {
-    pub shell: u32,
-    pub panel: u32,
-    pub sidebar: u32,
-    pub chrome: u32,
-    pub elevated: u32,
-    pub hover: u32,
-    pub active: u32,
-    pub pill: u32,
-    pub modal: u32,
-    pub card: [u32; 2],
-    pub border: u32,
-    pub outline: u32,
-    pub accent: u32,
-    pub accent_hover: u32,
-    pub on_accent: u32,
-    pub text: u32,
-    pub muted: u32,
-    pub dim: u32,
-    pub heading: u32,
-    pub home_glow: u32,
-    pub home_line: u32,
-}
-
-impl Palette {
-    fn blend(self, to: Self, amount: f32) -> Self {
-        let mix = |from, to| mix_color(from, to, amount);
-        Self {
-            shell: mix(self.shell, to.shell),
-            panel: mix(self.panel, to.panel),
-            sidebar: mix(self.sidebar, to.sidebar),
-            chrome: mix(self.chrome, to.chrome),
-            elevated: mix(self.elevated, to.elevated),
-            hover: mix(self.hover, to.hover),
-            active: mix(self.active, to.active),
-            pill: mix(self.pill, to.pill),
-            modal: mix(self.modal, to.modal),
-            card: std::array::from_fn(|index| mix(self.card[index], to.card[index])),
-            border: mix(self.border, to.border),
-            outline: mix(self.outline, to.outline),
-            accent: mix(self.accent, to.accent),
-            accent_hover: mix(self.accent_hover, to.accent_hover),
-            on_accent: mix(self.on_accent, to.on_accent),
-            text: mix(self.text, to.text),
-            muted: mix(self.muted, to.muted),
-            dim: mix(self.dim, to.dim),
-            heading: mix(self.heading, to.heading),
-            home_glow: mix(self.home_glow, to.home_glow),
-            home_line: mix(self.home_line, to.home_line),
-        }
-    }
-}
-
-const SONA: Palette = Palette {
-    shell: 0x0e0e15,
-    panel: 0x0d0e14,
-    sidebar: 0x11111a,
-    chrome: 0x13131e,
-    elevated: 0x16161e,
-    hover: 0x1c1c29,
-    active: 0x252532,
-    pill: 0x15151d,
-    modal: 0x191922,
-    card: [0x171720, 0x14141c],
-    border: 0x252530,
-    outline: 0x3c3848,
-    accent: 0xd8d0ff,
-    accent_hover: 0xe9e3ff,
-    on_accent: 0x15111d,
-    text: 0xf0eef7,
-    muted: 0xaeacbd,
-    dim: 0x878596,
-    heading: 0xd8d6e8,
-    home_glow: 0x262038,
-    home_line: 0x9c7df2,
-};
-
-const DARK: Palette = Palette {
-    shell: 0x121212,
-    panel: 0x101010,
-    sidebar: 0x171717,
-    chrome: 0x1c1c1c,
-    elevated: 0x202020,
-    hover: 0x292929,
-    active: 0x333333,
-    pill: 0x1e1e1e,
-    modal: 0x252525,
-    card: [0x212121, 0x181818],
-    border: 0x303030,
-    outline: 0x454545,
-    accent: 0xdadada,
-    accent_hover: 0xf2f2f2,
-    on_accent: 0x141414,
-    text: 0xf1f1f1,
-    muted: 0xbcbcbc,
-    dim: 0xa3a3a3,
-    heading: 0xe1e1e1,
-    home_glow: 0x242424,
-    home_line: 0xb3b3b3,
-};
-
-pub(super) fn mix_color(from: u32, to: u32, amount: f32) -> u32 {
-    let channel = |shift: u32| {
-        let start = ((from >> shift) & 255) as f32;
-        let end = ((to >> shift) & 255) as f32;
-        ((start + (end - start) * amount).round() as u32) << shift
-    };
-    channel(16) | channel(8) | channel(0)
-}
-
-fn luminance(color: u32) -> f32 {
-    let linear = |shift: u32| {
-        let value = ((color >> shift) & 255) as f32 / 255.;
-        if value <= 0.04045 {
-            value / 12.92
-        } else {
-            ((value + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    linear(16) * 0.2126 + linear(8) * 0.7152 + linear(0) * 0.0722
-}
-
-fn readable_accent(color: u32, surface: u32) -> u32 {
-    let minimum = 4.5 * (luminance(surface) + 0.05) - 0.05;
-    if luminance(color) >= minimum {
-        return color & 0xffffff;
-    }
-    let (mut low, mut high) = (0., 1.);
-    for _ in 0..9 {
-        let amount = (low + high) * 0.5;
-        if luminance(mix_color(color, 0xffffff, amount)) >= minimum {
-            high = amount;
-        } else {
-            low = amount;
-        }
-    }
-    mix_color(color, 0xffffff, high)
-}
-
-impl Theme {
-    pub(super) const OPTIONS: [Self; 3] = [Self::Sona, Self::Dark, Self::Custom];
-
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Sona => "Sona",
-            Self::Dark => "Dark",
-            Self::Custom => "Custom",
-        }
-    }
-
-    pub(super) fn palette(self, custom: CustomTheme, dark_accent: Option<u32>) -> Palette {
-        match self {
-            Self::Sona => SONA,
-            Self::Dark => dark_accent.map_or(DARK, |color| {
-                let accent = readable_accent(color, DARK.active);
-                Palette {
-                    accent,
-                    accent_hover: mix_color(accent, 0xffffff, 0.34),
-                    home_line: accent,
-                    ..DARK
-                }
-            }),
-            Self::Custom => {
-                let peak = |color: u32| {
-                    ((color >> 16) & 255)
-                        .max((color >> 8) & 255)
-                        .max(color & 255)
-                };
-                // Custom still uses dark surfaces; preserve the tint while keeping text readable.
-                let panel = mix_color(
-                    0,
-                    custom.background,
-                    26. / peak(custom.background).max(26) as f32,
-                );
-                let surface = |amount| mix_color(panel, 0xffffff, amount);
-                let accent = readable_accent(custom.accent, surface(0.117));
-                Palette {
-                    shell: surface(0.012),
-                    panel,
-                    sidebar: surface(0.026),
-                    chrome: surface(0.040),
-                    elevated: surface(0.057),
-                    hover: surface(0.085),
-                    active: surface(0.117),
-                    pill: surface(0.044),
-                    modal: surface(0.067),
-                    card: [surface(0.052), surface(0.032)],
-                    border: surface(0.10),
-                    outline: surface(0.19),
-                    accent,
-                    accent_hover: mix_color(accent, 0xffffff, 0.34),
-                    on_accent: 0x111111,
-                    home_glow: mix_color(panel, accent, 0.105),
-                    home_line: accent,
-                    ..DARK
-                }
-            }
-        }
-    }
-}
 
 thread_local! {
     // The player and its popovers share one UI window and one theme preference.
@@ -319,4 +123,109 @@ pub(super) fn sync_window_border(window: &Window, last_color: &mut Option<u32>) 
 
 pub(super) fn accent_rgba(alpha: u8) -> u32 {
     (palette().accent << 8) | u32::from(alpha)
+}
+
+struct SwatchSprite {
+    colors: [u32; 2],
+    diameter: u32,
+    image: Arc<RenderImage>,
+}
+
+thread_local! {
+    static SWATCH_SPRITES: RefCell<VecDeque<SwatchSprite>> = const { RefCell::new(VecDeque::new()) };
+}
+
+pub(super) fn swatch(accent: u32, background: u32, diameter: Pixels) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            if !bounds.intersects(&window.content_mask().bounds) {
+                return;
+            }
+            let scale = window.scale_factor();
+            let diameter = (f32::from(bounds.size.width) * scale).round().max(1.) as u32;
+            let image = swatch_sprite([accent, background], diameter, window);
+            let side = px(image.size(0).width.0 as f32 / scale);
+            let bounds = Bounds::centered_at(bounds.center(), size(side, side));
+            let _ = window.paint_image(bounds, Default::default(), image, 0, false);
+        },
+    )
+    .size(diameter)
+    .flex_shrink_0()
+}
+
+fn swatch_sprite(colors: [u32; 2], diameter: u32, window: &mut Window) -> Arc<RenderImage> {
+    const CACHE_LIMIT: usize = 128;
+    SWATCH_SPRITES.with_borrow_mut(|cache| {
+        let cached = cache
+            .iter()
+            .position(|sprite| sprite.colors == colors && sprite.diameter == diameter)
+            .and_then(|index| cache.remove(index));
+        let sprite = cached.unwrap_or_else(|| {
+            let radius = diameter as f32 * 0.5;
+            let side = diameter + 2;
+            let center = side as f32 * 0.5;
+            let pixels = image::RgbaImage::from_fn(side, side, |x, y| {
+                image::Rgba(swatch_pixel(
+                    colors,
+                    radius,
+                    x as f32 + 0.5 - center,
+                    y as f32 + 0.5 - center,
+                ))
+            });
+            SwatchSprite {
+                colors,
+                diameter,
+                image: Arc::new(RenderImage::new([image::Frame::new(pixels)])),
+            }
+        });
+        let image = sprite.image.clone();
+        cache.push_back(sprite);
+        if cache.len() > CACHE_LIMIT
+            && let Some(expired) = cache.pop_front()
+        {
+            let _ = window.drop_image(expired.image);
+        }
+        image
+    })
+}
+
+fn swatch_pixel([accent, background]: [u32; 2], radius: f32, x: f32, y: f32) -> [u8; 4] {
+    let smooth = |t: f32| {
+        let t = t.clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    };
+    let distance = x.hypot(y);
+    // Only pixels within half a pixel diagonal of the rim need subpixel samples.
+    let coverage = if distance <= radius - 0.71 {
+        1.
+    } else if distance >= radius + 0.71 {
+        0.
+    } else {
+        let offsets = [-0.375, -0.125, 0.125, 0.375];
+        let mut covered = 0;
+        for dx in offsets {
+            for dy in offsets {
+                covered += u8::from((x + dx).powi(2) + (y + dy).powi(2) <= radius * radius);
+            }
+        }
+        f32::from(covered) / 16.
+    };
+
+    let x = x / radius;
+    let y = y / radius;
+    let depth = (1. - x * x - y * y).max(0.).sqrt();
+    let light = (-0.43 * x - 0.50 * y + 0.75 * depth).clamp(0., 1.);
+    let blend = smooth(0.5 + 0.68 * (0.78 * x + 0.62 * y));
+    let color = mix_color(accent, background, blend);
+    let shade = mix_color(0, color, 0.53 + 0.47 * light);
+    let shade = mix_color(shade, 0xffffff, 0.34 * light.powi(5));
+
+    // GPUI's Windows image atlas uses straight-alpha BGRA.
+    [
+        shade as u8,
+        (shade >> 8) as u8,
+        (shade >> 16) as u8,
+        (255. * coverage).round() as u8,
+    ]
 }

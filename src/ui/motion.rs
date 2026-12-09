@@ -68,6 +68,7 @@ type ReorderSlots<K> = Rc<RefCell<HashMap<K, (Bounds<Pixels>, Point<Pixels>)>>>;
 #[derive(Clone, Copy)]
 pub(super) enum ReorderAnchor {
     Row,
+    Horizontal,
     Pointer,
 }
 
@@ -115,15 +116,27 @@ fn scroll_origin(scroll: &ScrollHandle) -> Point<Pixels> {
 }
 
 impl<K> TileDrag<K> {
+    fn move_to(&mut self, position: Point<Pixels>) {
+        let position = if matches!(self.anchor, ReorderAnchor::Horizontal) {
+            point(position.x, self.pointer.start.y)
+        } else {
+            position
+        };
+        self.pointer.move_to(position);
+    }
+
     fn viewport_matches(&self, scroll: &ScrollHandle, window: &Window) -> bool {
         self.viewport == (window.viewport_size(), scroll.bounds().size)
     }
 
     fn origin(&self, scroll: &ScrollHandle) -> Point<Pixels> {
         let bounds = scroll.bounds();
-        let size = self.slots[self.source].size;
+        let source = self.slots[self.source];
+        let size = source.size;
         let position = self.pointer.position - self.grab_offset;
-        let y = if size.height > bounds.size.height {
+        let y = if matches!(self.anchor, ReorderAnchor::Horizontal) {
+            source.top() + scroll_origin(scroll).y
+        } else if size.height > bounds.size.height {
             position.y
         } else {
             position
@@ -136,7 +149,7 @@ impl<K> TileDrag<K> {
                 (bounds.right() - size.width).max(bounds.left()),
             )
         } else {
-            self.slots[self.source].left() + scroll_origin(scroll).x
+            source.left() + scroll_origin(scroll).x
         };
         point(x, y)
     }
@@ -145,7 +158,7 @@ impl<K> TileDrag<K> {
         let source = self.slots[self.source];
         let position = self.pointer.position - scroll_origin(scroll);
         let target = match self.anchor {
-            ReorderAnchor::Row => {
+            ReorderAnchor::Row | ReorderAnchor::Horizontal => {
                 position - self.grab_offset
                     + point(source.size.width * 0.5, source.size.height * 0.5)
             }
@@ -158,6 +171,9 @@ impl<K> TileDrag<K> {
         self.slots
             .iter()
             .enumerate()
+            .filter(|(_, slot)| {
+                !matches!(self.anchor, ReorderAnchor::Horizontal) || slot.top() == source.top()
+            })
             .min_by_key(|(_, slot)| {
                 (
                     distance(target.y, slot.top(), slot.bottom()),
@@ -200,7 +216,8 @@ impl<K: Copy + Eq + Hash> ReorderList<K> {
         else {
             return;
         };
-        let horizontal = slots.windows(2).any(|pair| pair[0].top() == pair[1].top());
+        let horizontal = matches!(anchor, ReorderAnchor::Horizontal)
+            || slots.windows(2).any(|pair| pair[0].top() == pair[1].top());
         let grab_offset = position - (measured[&item].1 + scroll_origin(scroll));
         let card = matches!(anchor, ReorderAnchor::Pointer).then(|| {
             Rc::new(RefCell::new(CardLift {
@@ -230,7 +247,7 @@ impl<K: Copy + Eq + Hash> ReorderList<K> {
             self.cancel();
             return Some(true);
         }
-        drag.pointer.move_to(event.position);
+        drag.move_to(event.position);
         Some(drag.pointer.active)
     }
 
@@ -265,7 +282,7 @@ impl<K: Copy + Eq + Hash> ReorderList<K> {
         if !scroll.bounds().contains(&position) || !drag.viewport_matches(scroll, window) {
             return (true, None);
         }
-        drag.pointer.position = position;
+        drag.move_to(position);
         let target = drag.target(scroll);
         (
             true,
@@ -356,7 +373,9 @@ impl<K: Copy + Eq + Hash> ReorderList<K> {
                     let target = if card.as_ref().is_some_and(CardTransition::is_capturing) {
                         drag.source
                     } else {
-                        drag.pointer.scroll_at_edge(scroll, window);
+                        if !matches!(drag.anchor, ReorderAnchor::Horizontal) {
+                            drag.pointer.scroll_at_edge(scroll, window);
+                        }
                         drag.target(scroll)
                     };
                     let item = order.remove(drag.source);
@@ -431,9 +450,22 @@ impl<K: Copy + Eq + Hash + 'static> ReorderLayout<K> {
         };
         ReorderTile {
             id: id.into(),
-            key,
+            key: Some(key),
             lifted,
             content,
+            scroll: self.scroll.clone(),
+            slots: self.slots.clone(),
+            reduced: self.reduced,
+        }
+        .into_any_element()
+    }
+
+    pub fn fixed_item(&self, id: impl Into<ElementId>, content: impl IntoElement) -> AnyElement {
+        ReorderTile {
+            id: id.into(),
+            key: None::<K>,
+            lifted: None,
+            content: content.into_any_element(),
             scroll: self.scroll.clone(),
             slots: self.slots.clone(),
             reduced: self.reduced,
@@ -736,7 +768,7 @@ impl Element for CardCapture {
 
 struct ReorderTile<K> {
     id: ElementId,
-    key: K,
+    key: Option<K>,
     lifted: Option<Point<Pixels>>,
     content: AnyElement,
     scroll: ScrollHandle,
@@ -810,7 +842,9 @@ impl<K: Copy + Eq + Hash + 'static> Element for ReorderTile<K> {
             );
             (shown, state)
         });
-        self.slots.borrow_mut().insert(self.key, (natural, shown));
+        if let Some(key) = self.key {
+            self.slots.borrow_mut().insert(key, (natural, shown));
+        }
         let offset = shown - natural.origin;
         let clip = window.content_mask().bounds;
         if shown != target && (bounds.intersects(&clip) || (bounds + offset).intersects(&clip)) {

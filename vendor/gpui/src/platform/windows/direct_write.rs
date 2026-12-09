@@ -276,7 +276,6 @@ impl PlatformTextSystem for DirectWriteTextSystem {
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
-        let _perf_dwl = crate::perf::DWRITE_LAYOUT.enter();
         self.0
             .write()
             .layout_line(text, font_size, runs)
@@ -831,7 +830,6 @@ impl DirectWriteState {
         params: &RenderGlyphParams,
         glyph_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
-        let _perf_dwr = crate::perf::DWRITE_RASTER.enter();
         if glyph_bounds.size.width.0 == 0 || glyph_bounds.size.height.0 == 0 {
             anyhow::bail!("glyph bounds are empty");
         }

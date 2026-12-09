@@ -369,7 +369,6 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        profile_scope!("render_friends");
         let prefs = self.library.data.social.clone();
         let reduced = self.library.data.lyrics.reduce_motion;
         let has_key = self.social.key.is_some();
@@ -2355,7 +2354,6 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        profile_scope!("render_friend_profile");
         let width = f32::from(window.viewport_size().width) / UI_SCALE - side_width;
         let inset = profile::profile_page_inset(width);
         let narrow = width < 610.;

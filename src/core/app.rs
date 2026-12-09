@@ -1,17 +1,13 @@
 pub(super) mod startup;
 
-#[cfg(feature = "profiling")]
-use super::profiling;
 use super::{compatibility, network, update};
-#[cfg(feature = "profiling")]
-use crate::playback::engine;
 use crate::{
     library::{
         self, Collection, FollowedArtist, Library, PlaybackPreferences, Repeat, ResumePoint,
         SearchHistoryEntry, ShuffleMode,
         catalog::{
             self, AlbumDetails, AlbumHit, ArtistProfile, ArtistRelease, Catalog, RelatedArtist,
-            SearchResults, Track, TrackData,
+            SearchResults, Track,
         },
         downloads, playlist_import,
     },
@@ -25,9 +21,6 @@ use crate::{
 };
 use anyhow::Result;
 use gpui::{prelude::*, *};
-use serde_json::json;
-#[cfg(feature = "profiling")]
-use std::path::Path;
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
@@ -55,7 +48,6 @@ pub(crate) enum Page {
     Home,
     Browse,
     Radio,
-    Featured,
     Search,
     Liked,
     Playlists,
@@ -82,14 +74,7 @@ pub(crate) struct NavigationEntry {
     scroll: Point<Pixels>,
 }
 
-pub(crate) fn key_hash(value: &str) -> u64 {
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in value.trim().bytes() {
-        hash ^= u64::from(byte.to_ascii_lowercase());
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
-}
+pub(crate) use catalog::key_hash;
 
 #[derive(Default)]
 pub(crate) struct ArtistPageState {
@@ -208,10 +193,14 @@ pub(crate) enum Dialog {
     OverviewCardSize(library::OverviewPanel, Point<Pixels>),
     AddTo(Track, Point<Pixels>),
     PlaylistEditor(PlaylistEditor, Point<Pixels>),
+    ThemePresetEditor(Point<Pixels>),
+    ThemePresetMenu(library::ThemePreset, Point<Pixels>),
     Confirm(Confirmation),
+    DeviceSync,
     Notifications,
     ListeningSession,
     SendSong(Track, Rc<RefCell<ui::ShareDraft>>),
+    SendTheme(library::ThemePreset, Rc<RefCell<ui::ThemeShareDraft>>),
     ReceivedSong(Arc<social::ReceivedShare>),
 }
 
@@ -251,6 +240,9 @@ pub(crate) struct Desk {
     pub(crate) playlist_input: Input,
     pub(crate) listener_name: Option<Input>,
     pub(crate) listener_view: ui::ListenerView,
+    pub(crate) theme_preset_name: Input,
+    pub(crate) theme_preset_arrival: Option<(u64, ui::Tween)>,
+    pub(crate) theme_reorder: ui::ReorderList<library::ThemeChoice>,
     pub(crate) theme_edit: Option<ui::ThemePicker>,
     pub(crate) theme_picker_motion: [ui::ThemePickerMotion; 3],
     pub(crate) theme_row_motion: [ui::MeasuredReveal; 3],
@@ -267,7 +259,7 @@ pub(crate) struct Desk {
     pub(crate) mix_discovery: mixes::MixDiscovery,
     pub(crate) mix_jobs: async_channel::Sender<mixes::MixJob>,
     audience_jobs: async_channel::Sender<Track>,
-    pub(crate) stations: [Vec<Track>; 3],
+    pub(crate) stations: [Vec<Track>; 2],
     pub(crate) downloads: downloads::Downloads,
     pub(crate) offline_tracks: Vec<Track>,
     pub(crate) pending_downloads: Vec<Track>,
@@ -366,8 +358,6 @@ pub(crate) struct Desk {
     last_preload: Option<String>,
     pub(crate) last_warm: Option<String>,
     pub(crate) hover_warm: Option<(String, Task<()>)>,
-    pub(crate) benchmark: bool,
-    pub(crate) benchmark_foreground: bool,
 }
 
 pub(crate) fn timestamp(v: f64) -> String {
@@ -640,12 +630,7 @@ impl Desk {
     }
 
     fn remember_position(&mut self) {
-        let Some(track) = self
-            .state
-            .track
-            .as_ref()
-            .filter(|track| track.id != "fixture")
-        else {
+        let Some(track) = self.state.track.as_ref() else {
             return;
         };
         if self.state.duration == 0. || self.last_listened.as_ref() != Some(&track.id) {
@@ -667,7 +652,7 @@ impl Desk {
     }
 
     fn record_recent(&mut self, track: Track) {
-        if self.last_listened.as_ref() == Some(&track.id) || track.id == "fixture" {
+        if self.last_listened.as_ref() == Some(&track.id) {
             return;
         }
         self.last_listened = Some(track.id.clone());
@@ -759,6 +744,7 @@ impl Desk {
             self.enter_page(entry.page);
             self.scroll.set_offset(entry.scroll);
             self.dialog = None;
+            self.stop_device_qr();
             self.feedback.clear();
         }
     }
@@ -781,12 +767,15 @@ impl Desk {
         }
         self.theater_settings_motion = Default::default();
         self.theater_versions_motion = Default::default();
+        self.theme_preset_name = Input::default();
         self.theme_edit = None;
         self.theme_picker_motion = Default::default();
         self.listener_name = None;
         self.settings_slider_drag = None;
         if page != Page::Settings {
             self.sidebar_settings_reorder.cancel();
+            self.theme_reorder.cancel();
+            self.theme_preset_arrival = None;
         }
         self.theater.number_edit = None;
         if page != Page::Profile {
@@ -1319,7 +1308,6 @@ impl Desk {
                 .map(Vec::as_slice)
                 .unwrap_or_default(),
             Page::Downloads => &self.offline_tracks,
-            Page::Featured => &self.featured,
             Page::Search => &self.found,
             Page::Liked => &self.library.data.liked,
             Page::Playlist(id) => self
@@ -1406,7 +1394,7 @@ impl Desk {
         self.sync_preload_for(current.as_ref());
     }
     pub(crate) fn warm_track(&mut self, t: Track) {
-        if t.id != "fixture" && self.last_warm.as_deref() != Some(t.id.as_str()) {
+        if self.last_warm.as_deref() != Some(t.id.as_str()) {
             self.last_warm = Some(t.id.clone());
             let _ = self.player.send(Message::WarmTrack(t));
         }
@@ -1430,8 +1418,7 @@ impl Desk {
     }
 
     fn request_endless_seed(&mut self, track: &Track) {
-        if track.id != "fixture"
-            && !track.id.is_empty()
+        if !track.id.is_empty()
             && !self.mix_discovery.requested.contains(&track.id)
             && self
                 .mix_jobs
@@ -1440,8 +1427,7 @@ impl Desk {
         {
             self.mix_discovery.requested.insert(track.id.clone());
         }
-        if track.id != "fixture"
-            && !track.id.is_empty()
+        if !track.id.is_empty()
             && !track.artist.is_empty()
             && !track.title.is_empty()
             && !self.mix_discovery.audience_requests.contains(&track.id)
@@ -1939,7 +1925,6 @@ impl Desk {
         let page = self.page;
         self.edit(|lib| {
             match page {
-                Page::Featured => lib.night_drive_saved = !lib.night_drive_saved,
                 Page::Playlist(id) => {
                     let p = lib.playlist_mut(id)?;
                     p.favorite = !p.favorite;
@@ -1952,6 +1937,7 @@ impl Desk {
     pub(crate) fn close_playlist_editor(&mut self) {
         if matches!(self.dialog, Some(Dialog::PlaylistEditor(..))) {
             self.dialog = None;
+            self.stop_device_qr();
             self.feedback.clear();
         }
     }
@@ -2143,6 +2129,7 @@ impl Desk {
             Ok(true)
         }) {
             self.dialog = None;
+            self.stop_device_qr();
             self.show_action_notice(
                 if added {
                     "Added to playlist"
@@ -2479,16 +2466,6 @@ impl Desk {
         if self.page == Page::Search {
             self.scroll.set_offset(point(px(0.), px(0.)));
         }
-        if self.benchmark {
-            println!(
-                "{}",
-                json!({"event":"search","query":self.search_query,
-                "count":self.found.len(),"first":self.found.first(),"second":self.found.get(1),
-                "artists":self.found_artists.iter().map(|artist| json!({"name":artist.name,"id":artist.browse_id})).collect::<Vec<_>>(),
-                "albums":self.found_albums.iter().map(|hit| json!({"title":hit.release.title,"artist":hit.artist,"id":hit.release.browse_id})).collect::<Vec<_>>(),
-                "message":self.notice})
-            );
-        }
     }
     fn move_search_selection(&mut self, down: bool, window: &Window, cx: &Context<Self>) {
         let (artists, albums, songs) = self.dropdown_result_counts();
@@ -2552,7 +2529,7 @@ impl Desk {
         if e.is_held && matches!(k.key.as_str(), "escape" | "f11") {
             return;
         }
-        if self.handle_song_share_key(k, window, cx) {
+        if self.handle_share_key(k, window, cx) {
             return;
         }
         if matches!(self.dialog, Some(Dialog::ProfileBannerCrop(_))) {
@@ -2646,14 +2623,22 @@ impl Desk {
             return;
         }
         if k.key == "escape" {
+            if self.editing_search && self.dialog.take().is_some() {
+                self.stop_device_qr();
+                self.feedback.clear();
+                cx.notify();
+                return;
+            }
             let stopped_drag = self.cancel_queue_drag()
                 | self.listener_view.overview_reorder.cancel()
                 | self.sidebar_reorder.cancel()
                 | self.sidebar_settings_reorder.cancel()
+                | self.theme_reorder.cancel()
                 | self.session_panel_motion.suggestion_reorder.cancel();
             let closed_overlay =
                 self.dialog.is_some() || self.editing_search || self.drag.is_some() || stopped_drag;
             self.dialog = None;
+            self.stop_device_qr();
             if self.editing_search {
                 self.focus.focus(window);
             }
@@ -2687,8 +2672,23 @@ impl Desk {
             }
         } else if k.key == "f11" && !e.is_held {
             window.toggle_fullscreen();
+        } else if matches!(self.dialog, Some(Dialog::ThemePresetEditor(_))) {
+            if k.key == "tab" || !self.dialog_keys.text_focused("theme-preset-name", window) {
+                if self.dialog_keys.handle(k, window) {
+                    cx.notify();
+                }
+                return;
+            }
+            if k.key == "enter" {
+                if !e.is_held {
+                    self.save_named_theme(cx);
+                }
+            } else {
+                self.theme_preset_name.key(k, cx);
+                self.feedback.clear();
+            }
         } else if let Some(Dialog::PlaylistEditor(editor, _)) = &self.dialog {
-            if k.key == "tab" || !self.dialog_keys.playlist_text_focused(window) {
+            if k.key == "tab" || !self.dialog_keys.text_focused("playlist-text", window) {
                 if self.dialog_keys.handle(k, window) {
                     cx.notify();
                 }
@@ -2746,6 +2746,7 @@ impl Desk {
         {
             self.close_search();
             self.dialog = None;
+            self.stop_device_qr();
             if k.modifiers.shift {
                 window.focus_prev();
             } else {
@@ -2800,461 +2801,6 @@ impl Desk {
             self.seek_to(self.elapsed() + if k.key == "left" { -10. } else { 10. });
         } else {
             return;
-        }
-        cx.notify();
-    }
-    fn bench(&mut self, line: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let (cmd, arg) = line.split_once(' ').unwrap_or((line, ""));
-        match cmd {
-            #[cfg(feature = "profiling")]
-            "profile" => {
-                let detail = match self.page {
-                    Page::Artist(id) => self.artists.get(&id).map(|state| state.profile.is_some()),
-                    Page::Album(id) => self.albums.get(&id).map(|state| {
-                        !state.loading && state.error.is_none() && !state.tracks.is_empty()
-                    }),
-                    _ => None,
-                };
-                let gpui_perf: serde_json::Map<String, serde_json::Value> =
-                    gpui::gpui_perf_snapshot()
-                        .into_iter()
-                        .map(|(name, calls, ns)| (name.into(), json!({"calls": calls, "ns": ns})))
-                        .collect();
-                println!(
-                    "{}",
-                    json!({"event":"profile","scopes":profiling::snapshot(),
-                    "gpui": gpui_perf,
-                    "draw_intervals_us":profiling::take_draw_intervals(),
-                    "page":self.page_title(self.page), "scroll":f32::from(self.scroll.offset().y),
-                    "width":f32::from(window.viewport_size().width), "height":f32::from(window.viewport_size().height),
-                    "scale":window.scale_factor(),"fullscreen":window.is_fullscreen(),"detail":detail,
-                    "downloads":self.offline_tracks.len(),"pending":self.pending_downloads.len(),
-                    "liked":self.library.data.liked.len(),"position":self.elapsed(),
-                    "artwork":self.theater.artwork.is_some(),"lyric_line":self.theater.active,
-                    "lyric_timing":self.theater.timing,"lyric_rows_cached":self.theater.shaped_lines.len(),
-                    "track":self.state.track.as_ref().map(|track| &track.id),"status":self.state.status,
-                    "queue":self.queue.len(),"upcoming":self.upcoming.len(),"playing":self.state.playing})
-                );
-                return;
-            }
-            "frame" => {
-                window.on_next_frame(|_, cx| {
-                    // GPUI invokes the frame callback before drawing on Windows.
-                    // The foreground task runs when the frame handler returns.
-                    cx.spawn(async |_| println!("{}", json!({"event":"frame"})))
-                        .detach();
-                });
-            }
-            "settings-tab" => {
-                let section = match arg {
-                    "appearance" => SettingsSection::Appearance,
-                    "lyrics" => SettingsSection::Lyrics,
-                    "integrations" => SettingsSection::Integrations,
-                    "shortcuts" => SettingsSection::Shortcuts,
-                    _ => SettingsSection::Audio,
-                };
-                self.navigate(Page::Settings);
-                self.select_settings_section(section);
-            }
-            "seed-lyrics" => {
-                if let Some(track) = self.state.track.clone() {
-                    self.lyrics.seed_profile(track);
-                }
-            }
-            #[cfg(feature = "profiling")]
-            "friends" => self.benchmark_friends(arg, cx),
-            #[cfg(feature = "profiling")]
-            "resize" => {
-                if let Some((w, h)) = arg.split_once('x')
-                    && let (Ok(w), Ok(h)) = (w.parse::<u16>(), h.parse::<u16>())
-                {
-                    window.resize(size(px(w as f32), px(h as f32)));
-                }
-            }
-            "download-first" => {
-                if let Some(track) = self.found.first().cloned() {
-                    self.download(track, cx);
-                }
-            }
-            #[cfg(feature = "profiling")]
-            "remove-download" => {
-                if let Some(track) = self
-                    .offline_tracks
-                    .iter()
-                    .find(|track| track.id == arg)
-                    .cloned()
-                {
-                    self.remove_download(&track, cx);
-                }
-            }
-            #[cfg(feature = "profiling")]
-            "like-first" => {
-                if let Some(track) = self.found.first().cloned() {
-                    self.like(track);
-                }
-            }
-            #[cfg(feature = "profiling")]
-            "shuffle" => self.set_shuffle(if arg == "endless" {
-                ShuffleMode::Endless
-            } else {
-                ShuffleMode::Off
-            }),
-            #[cfg(feature = "profiling")]
-            "mini-lyrics" => {
-                self.edit(|library| {
-                    library.lyrics.mini = arg == "on";
-                    Ok(())
-                });
-            }
-            "seed-views" => {
-                self.found = self.library.data.liked.iter().take(60).cloned().collect();
-                self.albums.insert(
-                    0,
-                    AlbumPageState {
-                        title: "Benchmark album".into(),
-                        artist: "Benchmark artist".into(),
-                        tracks: self.library.data.liked.to_vec(),
-                        ..Default::default()
-                    },
-                );
-                self.artists.insert(
-                    0,
-                    ArtistPageState {
-                        name: "Benchmark artist".into(),
-                        tracks: self.found.clone(),
-                        profile: Some(ArtistProfile {
-                            name: "Benchmark artist".into(),
-                            bio: "Benchmark biography".into(),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
-                );
-                let half = self.library.data.liked.len() / 2;
-                self.queue = self.library.data.liked[..half].to_vec();
-                self.upcoming = self.library.data.liked[half..].to_vec();
-            }
-            "search" => {
-                self.open_search(window);
-                self.search_input.set(arg.into(), false);
-                self.update_search(false, cx);
-            }
-            "play" => {
-                if let Some(t) = Track::from_link(arg).or_else(|| self.found.first().cloned()) {
-                    self.play(t);
-                }
-            }
-            #[cfg(feature = "profiling")]
-            "bench-pipelines" => {
-                let covers_t0 = Instant::now();
-                let cover_ids = [
-                    "hJQjWKq7vrc",
-                    "kiUsJJboQNM",
-                    "HYaNTTOn41w",
-                    "eH7tI8RiF5s",
-                    "LfgNorryffc",
-                    "K8v_DaCcORQ",
-                    "khnokW3Mw24",
-                    "X2NmCohQcHw",
-                    "Qzp6Xigrts0",
-                    "2Hwp0tA7IAM",
-                    "uSDWUx7S8dw",
-                    "PvM79DJ2PmM",
-                    "SoH0BWBmVZY",
-                    "P0Nryn0YZ-A",
-                ];
-                let decoded_covers: Vec<_> = (0..3)
-                    .flat_map(|_| {
-                        cover_ids.iter().filter_map(|id| {
-                            network::NetClient::shared()
-                                .ok()?
-                                .block_on_bench(artwork::Cover::load_image(id))
-                        })
-                    })
-                    .collect();
-                let cover_decode_ms = covers_t0.elapsed().as_secs_f64() * 1000.0;
-
-                let blur_t0 = Instant::now();
-                let mut blur_count = 0usize;
-                for cover in decoded_covers.iter().take(14) {
-                    for blur in [
-                        lyrics::Blur::Gaussian,
-                        lyrics::Blur::Directional,
-                        lyrics::Blur::Liquid,
-                        lyrics::Blur::Bloom,
-                    ] {
-                        if artwork::TheaterArtwork::new(cover, blur, 45, None).is_some() {
-                            blur_count += 1;
-                        }
-                    }
-                }
-                let theater_blur_ms = blur_t0.elapsed().as_secs_f64() * 1000.0;
-
-                let audio_t0 = Instant::now();
-                let mut audio_samples = 0usize;
-                if let Some(wav_path) = std::env::var_os("SONA_FIXTURE") {
-                    for _ in 0..3 {
-                        if let Ok((samples, _, _)) = engine::bench_audio_pipeline(
-                            Path::new(&wav_path),
-                            &self.library.data.playback.equalizer,
-                        ) {
-                            audio_samples += samples;
-                        }
-                    }
-                }
-                let audio_ms = audio_t0.elapsed().as_secs_f64() * 1000.0;
-
-                let stats_t0 = Instant::now();
-                let now = library::unix_time();
-                let mut stats_acc = 0usize;
-                for _ in 0..10 {
-                    stats_acc += ui::bench_stats(&self.library.data, now);
-                }
-                let stats_ms = stats_t0.elapsed().as_secs_f64() * 1000.0;
-
-                let mix_t0 = Instant::now();
-                let day = mixes::current_day();
-                let mut mix_acc = 0usize;
-                for _ in 0..10 {
-                    let m = mixes::recommend(
-                        &self.library.data,
-                        &self.starters,
-                        &self.featured,
-                        &self.mix_discovery,
-                    );
-                    let s = mixes::build_stations(
-                        &self.library.data,
-                        &self.starters,
-                        &self.featured,
-                        &self.mix_discovery,
-                        day,
-                    );
-                    let q = mixes::build_endless_queue(
-                        &self.session_taste,
-                        &self.library.data,
-                        &self.mix_discovery,
-                        &self.playback_cycle,
-                        &self.starters,
-                        &self.featured,
-                        &m,
-                        &s,
-                        self.state.track.as_ref(),
-                        &self.queue,
-                        30,
-                    );
-                    mix_acc += m[0].tracks.len() + s[1].len() + q.len();
-                }
-                let mixes_ms = mix_t0.elapsed().as_secs_f64() * 1000.0;
-
-                let serde_t0 = Instant::now();
-                let mut serde_bytes = 0usize;
-                for _ in 0..5 {
-                    let json_bytes = serde_json::to_vec(&self.library.data).unwrap_or_default();
-                    serde_bytes += json_bytes.len();
-                    let _: library::Library =
-                        Track::with_shared_metadata(|| serde_json::from_slice(&json_bytes))
-                            .unwrap_or_default();
-                }
-                let serde_ms = serde_t0.elapsed().as_secs_f64() * 1000.0;
-
-                println!(
-                    "{}",
-                    json!({
-                        "event": "bench-pipelines",
-                        "covers": decoded_covers.len(),
-                        "cover_decode_ms": cover_decode_ms,
-                        "blurs": blur_count,
-                        "theater_blur_ms": theater_blur_ms,
-                        "audio_samples": audio_samples,
-                        "audio_ms": audio_ms,
-                        "stats_acc": stats_acc,
-                        "stats_ms": stats_ms,
-                        "mix_acc": mix_acc,
-                        "mixes_ms": mixes_ms,
-                        "serde_bytes": serde_bytes,
-                        "serde_ms": serde_ms,
-                    })
-                );
-                return;
-            }
-            "fixture" => self.play(
-                TrackData {
-                    id: "fixture".into(),
-                    title: "Local audio control".into(),
-                    thumbnail: if arg.is_empty() {
-                        String::new()
-                    } else {
-                        arg.into()
-                    },
-                    ..Default::default()
-                }
-                .into(),
-            ),
-            "toggle" => self.toggle(),
-            "lyrics" => self.navigate(Page::Lyrics),
-            "view" => match arg {
-                "browse" => self.navigate(Page::Browse),
-                "radio" => self.navigate(Page::Radio),
-                "featured" => self.navigate(Page::Featured),
-                "playlists" => self.navigate(Page::Playlists),
-                "albums" => self.navigate(Page::Albums),
-                "artists" => self.navigate(Page::Artists),
-                "queue" => self.navigate(Page::Queue),
-                "recent" => self.navigate(Page::Recent),
-                "profile" => self.navigate(Page::Profile),
-                "friends" => self.open_friends_tab(),
-                "mixes" => self.navigate(Page::Mixes),
-                "downloads" => self.navigate(Page::Downloads),
-                "playlist" => {
-                    if let Some(p) = self.library.data.playlists.first() {
-                        self.navigate(Page::Playlist(p.id));
-                    }
-                }
-                "seed-artist" => self.navigate(Page::Artist(0)),
-                "seed-album" => self.navigate(Page::Album(0)),
-                "station" => self.navigate(Page::Station(0)),
-                "home" => self.navigate(Page::Home),
-                "search" => self.navigate(Page::Search),
-                "liked" => self.navigate(Page::Liked),
-                "settings" => self.navigate(Page::Settings),
-                "lyrics" => self.navigate(Page::Lyrics),
-                "appearance" => {
-                    self.navigate(Page::Lyrics);
-                    self.toggle_lyrics_settings();
-                }
-                #[cfg(feature = "profiling")]
-                "timing" => self.toggle_lyric_timing(),
-                "mix" => self.navigate(Page::Mix(0)),
-                "transition-mix" => self.navigate(Page::TransitionMix),
-                "sidebar" => self.toggle_sidebar(window),
-                "fullscreen" => window.toggle_fullscreen(),
-                "artist" => {
-                    if let Some(artist) = self.found_artists.first().cloned() {
-                        self.open_artist(
-                            artist.name,
-                            Some(artist.browse_id),
-                            Some(artist.thumbnail),
-                            cx,
-                        );
-                    }
-                }
-                #[cfg(feature = "profiling")]
-                "album" => {
-                    if let Page::Artist(id) = self.page
-                        && let Some(profile) = self
-                            .artists
-                            .get(&id)
-                            .and_then(|state| state.profile.as_ref())
-                        && let Some(release) =
-                            profile.albums.first().or(profile.singles.first()).cloned()
-                    {
-                        self.open_album(release, profile.name.clone(), cx);
-                    }
-                }
-                "track-menu" => {
-                    if let Some(track) = self.found.get(1).cloned() {
-                        self.dialog = Some(Dialog::Track(
-                            track,
-                            Some((Page::Search, 1)),
-                            point(
-                                window.viewport_size().width * 0.93,
-                                window.viewport_size().height * 0.68,
-                            ),
-                        ));
-                    }
-                }
-                _ => {}
-            },
-            "inspect-view" => {
-                let sidebar = &self.library.data.sidebar;
-                let synced = self
-                    .state
-                    .track
-                    .as_ref()
-                    .and_then(|track| self.lyrics_version(track))
-                    .is_none_or(|version| version.synced());
-                println!(
-                    "{}",
-                    json!({
-                        "event": "view",
-                        "page": self.page_title(self.page),
-                        "width": f32::from(window.viewport_size().width),
-                        "height": f32::from(window.viewport_size().height),
-                        "sidebar": self.sidebar_width(window),
-                        "collapsed": sidebar.collapsed,
-                        "sidebarItems": self.library.data.sidebar_items(),
-                        "hiddenItems": sidebar.hidden_items,
-                        "appearanceOpen": self.theater.settings_open,
-                        "activeLine": self.theater.active,
-                        "fullscreen": window.is_fullscreen(),
-                        "active": window.is_window_active(),
-                        "scrollY": f32::from(self.scroll.offset().y),
-                        "lyricFontSize": self.theater_text_metrics(window, synced).0,
-                        "theaterPreset": self.library.data.lyrics.look.preset_name(),
-                        "menu": matches!(self.dialog, Some(Dialog::Track(..) | Dialog::Sidebar(..) | Dialog::Friend(..))),
-                    })
-                );
-            }
-            "play-result" => {
-                if let Ok(index) = arg.parse() {
-                    self.play_from(Page::Search, index);
-                }
-            }
-            "sample" => {
-                let _ = self.player.send(Message::Sample);
-                return;
-            }
-            "seek" => {
-                if let Ok(v) = arg.parse() {
-                    let _ = self.player.send(Message::Seek(v));
-                }
-            }
-            #[cfg(feature = "profiling")]
-            "seek-to" => {
-                if let Ok(position) = arg.parse::<f64>()
-                    && position.is_finite()
-                {
-                    let _ = self.player.send(Message::SeekTo(position));
-                    gpui::App::notify(cx, self.panes.transport_id());
-                    if self.page == Page::Lyrics {
-                        gpui::App::notify(cx, self.panes.lyrics_id());
-                    } else if self.library.data.lyrics.mini {
-                        gpui::App::notify(cx, self.panes.mini_lyrics_id());
-                    }
-                    return;
-                }
-            }
-            "scroll" => {
-                if let Ok(y) = arg.parse::<f32>()
-                    && y.is_finite()
-                {
-                    self.scroll.set_offset(point(px(0.), gpui::px(-y.max(0.))));
-                    gpui::App::notify(
-                        cx,
-                        if self.page == Page::Lyrics {
-                            self.panes.lyrics_id()
-                        } else {
-                            self.panes.main_id()
-                        },
-                    );
-                    if self.page == Page::Home {
-                        gpui::App::notify(cx, self.panes.home_backdrop_id());
-                    }
-                    return;
-                }
-            }
-            "queue" => {
-                if let Some(t) = arg.parse::<usize>().ok().and_then(|i| self.found.get(i)) {
-                    self.queue.push(t.clone());
-                    self.sync_preload();
-                }
-            }
-            "minimize" => window.minimize_window(),
-            "quit" => {
-                self.remember_position();
-                cx.quit();
-            }
-            _ => {}
         }
         cx.notify();
     }

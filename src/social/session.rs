@@ -27,7 +27,7 @@ pub(crate) fn time_ms() -> u64 {
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
-pub(super) struct ClockEcho {
+pub(crate) struct ClockEcho {
     sent: u64,
     received: u64,
 }
@@ -88,7 +88,7 @@ impl PeerClock {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Ticket([u8; 32]);
+pub(crate) struct Ticket([u8; 32]);
 
 impl Ticket {
     fn generate() -> Self {
@@ -190,7 +190,7 @@ struct SubmittedSong {
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Suggestions {
+pub(crate) struct Suggestions {
     revision: u64,
     songs: Vec<SubmittedSong>,
 }
@@ -330,7 +330,7 @@ impl Stage {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(super) struct DjUpdate {
+pub(crate) struct DjUpdate {
     pub turn: u64,
     pub playback: Live,
     pub pass_to: Option<PublicKey>,
@@ -360,7 +360,7 @@ fn valid_playback(live: &Live) -> bool {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(super) enum Message {
+pub(crate) enum Message {
     Guest {
         id: u64,
         ticket: Ticket,

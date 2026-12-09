@@ -159,7 +159,6 @@ fn parse_esds(payload: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub fn try_parse_moov(buf: &[u8]) -> Result<Option<MoovInfo>> {
-    profile_scope!("try_parse_moov");
     let mut off = 0usize;
     while off + 8 <= buf.len() {
         let Some((hdr, sz)) = parse_box_header(&buf[off..]) else {
@@ -359,7 +358,6 @@ fn parse_moov_box(moov: &[u8], moov_end: usize) -> Result<MoovInfo> {
 }
 
 pub fn parse_sidx(box_payload: &[u8], sidx_end_offset: u64) -> Option<(Vec<SidxEntry>, f64)> {
-    profile_scope!("parse_sidx");
     if box_payload.len() < 24 {
         return None;
     }
@@ -426,7 +424,6 @@ pub fn parse_moof_and_mdat(
     default_dur: u32,
     default_size: u32,
 ) -> Result<MoofInfo> {
-    profile_scope!("parse_moof_and_mdat");
     let mut samples = Vec::new();
     let mut found_traf = false;
 

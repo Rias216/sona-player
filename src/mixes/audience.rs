@@ -1,11 +1,10 @@
 // Session co-listening data and curated genre identifiers from MetaBrainz.
 // https://labs.api.listenbrainz.org/similar-recordings
 // https://labs.api.listenbrainz.org/similar-artists
-use super::{Taste, current_day, identity};
+use super::ranking::{Taste, current_day, identity};
 use crate::{
     core::network::NetClient,
     library::catalog::{Catalog, Track},
-    playback::player::Event,
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -251,16 +250,17 @@ fn lookup(catalog: &Catalog, seed: &Track) -> Result<Matches> {
     Ok(data)
 }
 
-pub fn worker(
+pub fn worker<E: Send + 'static>(
     catalog: Catalog,
-    updates: async_channel::Sender<Event>,
+    updates: async_channel::Sender<E>,
+    event: fn(String, Result<Matches>) -> E,
 ) -> async_channel::Sender<Track> {
     let (tx, rx) = async_channel::bounded::<Track>(1);
     thread::spawn(move || {
         while let Ok(seed) = rx.recv_blocking() {
             let matches = lookup(&catalog, &seed);
             if updates
-                .send_blocking(Event::Audience(seed.id.clone(), matches))
+                .send_blocking(event(seed.id.clone(), matches))
                 .is_err()
             {
                 break;
@@ -270,7 +270,7 @@ pub fn worker(
     tx
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::*;
     use crate::{

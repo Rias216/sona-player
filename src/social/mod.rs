@@ -1,20 +1,29 @@
+mod device;
+pub(crate) use device::QrPairingStage;
+#[path = "profile.rs"]
+mod profile;
 mod relay;
+use profile::ProfileConsent;
+use profile::{Approval, ProfileUpdate};
+pub(crate) use profile::{
+    Contact, MAX_DURATION_MS, Profile, Ranking, SharedTrack, image_preview, label, listener_name,
+};
 mod session;
 mod share;
+mod share_data;
+mod wire;
 pub(crate) use session::time_ms as room_time_ms;
 pub(crate) use session::{MAX_SUGGESTIONS, Magnet, Member, Stage, SuggestionKey};
 pub(crate) use share::{
-    NOTE_LIMIT, ReceivedShare, SongHighlight, SongNote, prepare_share_attachment,
+    NOTE_LIMIT, ReceivedShare, ReceivedTheme, SongHighlight, SongNote, prepare_share_attachment,
     read_share_attachment,
 };
+use wire::{Body, ROOM_TTL, is_zero};
+pub(crate) use wire::{Live, NetworkEvent, Packet, Presence, RoomSignal};
 
 use crate::{
     core::app::{Desk, Dialog, Drag, NotificationKind, Page},
-    library::{
-        ListenerProfile,
-        catalog::{Track, TrackData},
-        unix_time_ms,
-    },
+    library::{ListenerProfile, catalog::Track, unix_time_ms},
     playback::player::{Message, RoomPlayback},
 };
 use anyhow::{Result, ensure};
@@ -33,29 +42,33 @@ const MAX_REQUESTS: usize = 16;
 const PROFILE_REFRESH: Duration = Duration::from_secs(120);
 const CONTACT_REFRESH: u64 = 12 * 60 * 60 * 1000;
 const PROFILE_RENEW: u64 = 6 * 60 * 60 * 1000;
-const LIVE_TTL: u64 = 80_000;
-const ROOM_TTL: u64 = 28_000;
 const RELAY_WARNING_AFTER: Duration = Duration::from_secs(10);
 const DJ_RECOVERED: &str =
     "The guest DJ left or stopped confirming updates. DJ control returned to you.";
-pub(crate) const MAX_DURATION_MS: u64 = 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Preferences {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device: Option<crate::device_sync::Settings>,
     pub enabled: bool,
     identity: Vec<u8>,
     pub contacts: BTreeMap<PublicKey, Contact>,
-    #[serde(skip_serializing_if = "share::SongShares::is_empty")]
-    pub shares: share::SongShares,
+    #[serde(skip_serializing_if = "share::Shares::is_empty")]
+    pub shares: share::Shares,
 }
 
 impl Preferences {
+    pub(crate) fn device_confirmed(&self) -> bool {
+        self.device.as_ref().is_some_and(|state| state.confirmed)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         !self.enabled
             && self.identity.is_empty()
             && self.contacts.is_empty()
             && self.shares.is_empty()
+            && self.device.is_none()
     }
 
     fn make_contact(&mut self, peer: PublicKey) -> Option<&mut Contact> {
@@ -119,242 +132,6 @@ enum ApprovalChange {
     Request(String),
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub(crate) struct Contact {
-    local: Option<Approval>,
-    remote: Option<Approval>,
-    dismissed: bool,
-    pub profile: Option<(u64, Arc<Profile>)>,
-    #[serde(skip_serializing_if = "session::is_false")]
-    scoped_profile: bool,
-}
-
-impl Contact {
-    pub fn approved(&self) -> bool {
-        self.local.as_ref().is_some_and(|action| action.approved)
-    }
-
-    pub fn requested(&self) -> bool {
-        !self.dismissed && self.remote.as_ref().is_some_and(|action| action.approved)
-    }
-
-    pub fn mutual(&self) -> bool {
-        self.approved() && self.requested()
-    }
-
-    pub fn visible(&self) -> bool {
-        self.approved() || self.requested()
-    }
-
-    pub fn name(&self) -> &str {
-        self.profile
-            .as_ref()
-            .map(|(_, profile)| profile.name.as_str())
-            .or_else(|| self.remote.as_ref().map(|action| action.name.as_str()))
-            .filter(|name| !name.is_empty())
-            .unwrap_or("Sona listener")
-    }
-
-    fn profile_request(&self, now: u64) -> u64 {
-        if self
-            .profile
-            .as_ref()
-            .is_none_or(|(at, _)| now.saturating_sub(*at) >= PROFILE_RENEW)
-        {
-            now / 120_000 + 1
-        } else {
-            0
-        }
-    }
-
-    fn profile_consent(&self) -> Option<ProfileConsent> {
-        let local = self.local.as_ref().filter(|approval| approval.approved)?;
-        let remote = self
-            .remote
-            .as_ref()
-            .filter(|approval| approval.approved && !self.dismissed)?;
-        Some(ProfileConsent {
-            sender: local.at,
-            recipient: remote.at,
-        })
-    }
-
-    fn accepts_profile(&self, at: u64, update: &ProfileUpdate) -> bool {
-        let Some(consent) = self.profile_consent() else {
-            return false;
-        };
-        at >= consent.recipient
-            && update.consent.map_or(!self.scoped_profile, |pair| {
-                pair.sender == consent.recipient && pair.recipient == consent.sender
-            })
-            && self.profile.as_ref().is_none_or(|(newest, _)| at > *newest)
-    }
-
-    fn receive_profile(&mut self, at: u64, update: ProfileUpdate) {
-        if self.accepts_profile(at, &update) {
-            self.scoped_profile |= update.consent.is_some();
-            self.profile = Some((at, update.profile));
-        }
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Approval {
-    at: u64,
-    approved: bool,
-    name: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct SharedTrack {
-    pub video: Option<String>,
-    pub title: String,
-    pub artist: String,
-    pub duration: u32,
-}
-
-impl SharedTrack {
-    pub fn new(track: &Track) -> Self {
-        Self {
-            video: video_id(&track.id).then(|| track.id.clone()),
-            title: label(&track.title, 144),
-            artist: label(&track.artist, 112),
-            duration: track.duration.min((MAX_DURATION_MS / 1000) as u32),
-        }
-    }
-
-    pub fn playable(&self) -> Option<Track> {
-        let id = self.video.as_ref().filter(|id| video_id(id))?.clone();
-        Some(
-            TrackData {
-                thumbnail: format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"),
-                title: if self.title.is_empty() {
-                    id.clone()
-                } else {
-                    self.title.clone()
-                },
-                artist: self.artist.clone(),
-                duration: self.duration,
-                id,
-                ..Default::default()
-            }
-            .into(),
-        )
-    }
-
-    fn valid(&self) -> bool {
-        self.video.as_deref().is_none_or(video_id)
-            && self.title.len() <= 144
-            && self.artist.len() <= 112
-            && u64::from(self.duration) * 1000 <= MAX_DURATION_MS
-    }
-}
-
-fn video_id(id: &str) -> bool {
-    id.len() == 11
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-}
-
-pub(crate) fn label(text: &str, max_bytes: usize) -> String {
-    let mut remaining = max_bytes;
-    text.trim()
-        .chars()
-        .filter(|c| !c.is_control())
-        .map_while(|c| {
-            let escaped = c.len_utf8() + usize::from(matches!(c, '"' | '\\'));
-            remaining = remaining.checked_sub(escaped)?;
-            Some(c)
-        })
-        .collect()
-}
-
-pub(crate) fn listener_name(name: &str) -> String {
-    let name = label(name, 128);
-    if name.is_empty() {
-        "Sona listener".into()
-    } else {
-        name
-    }
-}
-
-#[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Ranking {
-    pub echoes: usize,
-    pub unique_tracks: usize,
-    pub unique_artists: usize,
-    pub seconds: u64,
-    pub tracks: Vec<(SharedTrack, usize)>,
-    pub artists: Vec<(String, usize)>,
-    pub genres: Vec<(String, usize)>,
-    pub activity: [usize; 12],
-}
-
-#[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Profile {
-    pub name: String,
-    pub avatar: String,
-    pub banner: String,
-    pub periods: [Ranking; 3],
-    pub last: Option<SharedTrack>,
-    pub history: Vec<(SharedTrack, u64)>,
-    pub liked: usize,
-    pub followed: usize,
-    pub playlist_count: usize,
-    pub playlists: Vec<(String, usize)>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-struct ProfileConsent {
-    sender: u64,
-    recipient: u64,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct ProfileUpdate {
-    #[serde(flatten)]
-    profile: Arc<Profile>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    consent: Option<ProfileConsent>,
-}
-
-impl Profile {
-    fn fit(mut self) -> Self {
-        let fits = |profile: &Self| {
-            serde_json::to_vec(profile).is_ok_and(|bytes| bytes.len() < relay::MAX_PAYLOAD - 160)
-        };
-        if !fits(&self) {
-            self.history.truncate(8);
-            self.playlists.truncate(8);
-        }
-        if !fits(&self) {
-            self.banner.clear();
-        }
-        self
-    }
-
-    fn valid(&self) -> bool {
-        self.name.len() <= 128
-            && self.avatar.len() <= 2400
-            && self.banner.len() <= 5600
-            && self.last.as_ref().is_none_or(SharedTrack::valid)
-            && self.history.len() <= 12
-            && self.history.iter().all(|(track, _)| track.valid())
-            && self.playlists.len() <= 12
-            && self.playlists.iter().all(|(name, _)| name.len() <= 96)
-            && self.periods.iter().all(|rank| {
-                rank.tracks.len() <= 6
-                    && rank.tracks.iter().all(|(track, _)| track.valid())
-                    && rank.artists.len() <= 6
-                    && rank.artists.iter().all(|(name, _)| name.len() <= 96)
-                    && rank.genres.len() <= 6
-                    && rank.genres.iter().all(|(name, _)| name.len() <= 70)
-            })
-    }
-}
-
 fn profile_appearance_changed(
     previous: &Arc<ListenerProfile>,
     current: &Arc<ListenerProfile>,
@@ -369,212 +146,6 @@ fn profile_appearance_changed(
                 &previous.banner_collage.bytes(),
                 &current.banner_collage.bytes(),
             ))
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum RoomSignal {
-    #[default]
-    None,
-    Host(u64),
-    Guest(u64),
-    Declined(u64),
-}
-
-#[derive(Clone, Default, Serialize, Deserialize)]
-pub(crate) struct Live {
-    pub track: Option<SharedTrack>,
-    pub last: Option<SharedTrack>,
-    pub playing: bool,
-    position_ms: u64,
-    duration_ms: u64,
-    pub room: RoomSignal,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    profile_request: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    invite_ticket: Option<session::Ticket>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    playback_valid_ms: Option<u64>,
-}
-
-fn is_zero(value: &u64) -> bool {
-    *value == 0
-}
-
-impl Live {
-    fn valid(&self) -> bool {
-        self.track.as_ref().is_none_or(SharedTrack::valid)
-            && self.last.as_ref().is_none_or(SharedTrack::valid)
-            && self.position_ms <= self.duration_ms
-            && self.duration_ms <= MAX_DURATION_MS
-            && (!self.playing || self.track.is_some())
-            && (self.invite_ticket.is_none() || matches!(self.room, RoomSignal::Host(_)))
-            && self.playback_valid_ms.is_none_or(|ms| ms <= ROOM_TTL)
-    }
-
-    fn position(&self, age_ms: u64) -> u64 {
-        (self.position_ms + if self.playing { age_ms } else { 0 }).min(self.duration_ms)
-    }
-
-    fn changed(&self, old: &Self, age: u64, sync_position: bool) -> bool {
-        self.room != old.room
-            || self.playing != old.playing
-            || self.track != old.track
-            || self.last != old.last
-            || self.profile_request != old.profile_request
-            || self.invite_ticket != old.invite_ticket
-            || self.duration_ms != old.duration_ms
-            || (sync_position && self.position_ms.abs_diff(old.position(age)) > 200)
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-enum Body {
-    Contact(Approval),
-    Profile(ProfileUpdate),
-    Live(Live),
-    Session(session::Message),
-    Share(share::SharePart),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Topic {
-    Contact,
-    Profile,
-    Live,
-    Session,
-    Share,
-}
-
-impl Topic {
-    fn tag(self) -> &'static str {
-        match self {
-            Self::Contact => "sona-friends-v1",
-            Self::Profile => "sona-profile-v1",
-            Self::Live | Self::Session => "sona-listening-v1",
-            Self::Share => "sona-song-share-v1",
-        }
-    }
-
-    fn is_live(self) -> bool {
-        matches!(self, Self::Live | Self::Session)
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct Packet {
-    at: u64,
-    body: Body,
-}
-
-impl Packet {
-    fn at(&self) -> u64 {
-        self.at
-    }
-
-    fn topic(&self) -> Topic {
-        match self.body {
-            Body::Contact(_) => Topic::Contact,
-            Body::Profile(_) => Topic::Profile,
-            Body::Live(_) => Topic::Live,
-            Body::Session(_) => Topic::Session,
-            Body::Share(_) => Topic::Share,
-        }
-    }
-
-    fn valid(&self) -> bool {
-        if let Body::Session(message) = &self.body {
-            return message.timely(self.at, session::time_ms()) && message.valid();
-        }
-        let now = unix_time_ms();
-        if self.at > now.saturating_add(60_000) {
-            return false;
-        }
-        let age = now.saturating_sub(self.at);
-        match &self.body {
-            Body::Contact(action) => {
-                age <= 31 * 86_400_000 && action.at <= self.at && action.name.len() <= 128
-            }
-            Body::Profile(update) => age <= 31 * 86_400_000 && update.profile.valid(),
-            Body::Live(live) => age < LIVE_TTL && live.valid(),
-            Body::Share(part) => age < share::SHARE_TTL && part.valid(),
-            Body::Session(_) => unreachable!(),
-        }
-    }
-}
-
-pub(crate) enum NetworkEvent {
-    Connected(bool),
-    Incoming(PublicKey, Packet),
-    ShareAccepted(PublicKey, u64),
-}
-
-pub(crate) struct Presence {
-    pub at: u64,
-    pub live: Live,
-    received: Instant,
-    age_at_receive: u64,
-    timed: bool,
-}
-
-impl Presence {
-    pub fn online(&self) -> bool {
-        unix_time_ms().saturating_sub(self.at) < LIVE_TTL
-            && self.received.elapsed() < Duration::from_millis(LIVE_TTL)
-    }
-
-    pub fn room_fresh(&self) -> bool {
-        self.age() < ROOM_TTL
-    }
-
-    fn age(&self) -> u64 {
-        self.age_at(Instant::now())
-    }
-
-    fn age_at(&self, now: Instant) -> u64 {
-        self.age_at_receive
-            .saturating_add(now.saturating_duration_since(self.received).as_millis() as u64)
-    }
-
-    fn position_at(&self, now: Instant) -> u64 {
-        self.live.position(self.age_at(now))
-    }
-
-    fn relayed_at(&self, now: Instant) -> Live {
-        Live {
-            position_ms: self.position_at(now),
-            playback_valid_ms: Some(
-                self.playback_deadline()
-                    .saturating_duration_since(now)
-                    .as_millis() as u64,
-            ),
-            ..self.live.clone()
-        }
-    }
-
-    fn playback_timeout(&self) -> Duration {
-        if self.timed {
-            session::PLAYBACK_TIMEOUT
-        } else {
-            session::LEGACY_PLAYBACK_TIMEOUT
-        }
-    }
-
-    pub(crate) fn playback_fresh(&self) -> bool {
-        Instant::now() < self.playback_deadline()
-    }
-
-    fn playback_deadline(&self) -> Instant {
-        let window = self
-            .live
-            .playback_valid_ms
-            .map_or_else(|| self.playback_timeout(), Duration::from_millis)
-            .min(self.playback_timeout());
-        self.received + window.saturating_sub(Duration::from_millis(self.age_at_receive))
-    }
-
-    pub fn listening_in(&self, id: u64) -> bool {
-        self.room_fresh() && self.live.room == RoomSignal::Guest(id)
-    }
 }
 
 pub(crate) enum Room {
@@ -599,6 +170,7 @@ struct ProfileFrame {
 
 #[derive(Default)]
 pub(crate) struct Social {
+    device: device::Device,
     service: Option<relay::Service>,
     tick: Option<Task<()>>,
     generation: u64,
@@ -616,7 +188,7 @@ pub(crate) struct Social {
     live: BTreeMap<PublicKey, Arc<Packet>>,
     session_frames: BTreeMap<PublicKey, Arc<Packet>>,
     session_departures: BTreeMap<PublicKey, Arc<Packet>>,
-    share_parts: share::ShareParts,
+    share_parts: share_data::ShareParts,
     closed_links: VecDeque<(Instant, Magnet)>,
     profile: Option<(u64, Arc<Profile>)>,
     profile_frames: HashMap<PublicKey, ProfileFrame>,
@@ -1653,7 +1225,7 @@ impl Desk {
             .flatten()
         {
             Some(ApprovalChange::Withdrawn) => self.drop_friend_session(peer),
-            Some(ApprovalChange::Paired) => self.complete_song_shares(peer, cx),
+            Some(ApprovalChange::Paired) => self.complete_shares(peer, cx),
             Some(ApprovalChange::Request(name)) => self.add_notification_as(
                 NotificationKind::Friends,
                 format!("{name} sent a friend request. Open Profile → Friends to review it."),
@@ -1675,7 +1247,8 @@ impl Desk {
             NetworkEvent::Connected(connected) => self.social.connected = connected,
             NetworkEvent::ShareAccepted(peer, id) => self.share_accepted(peer, id, cx),
             NetworkEvent::Incoming(peer, Packet { at, body }) => match body {
-                Body::Share(part) => self.receive_song_part(peer, at, part, cx),
+                Body::Share(part) => self.receive_share_part(peer, at, part, cx),
+                Body::Device(message) => self.receive_device(peer, at, message, cx),
                 Body::Session(message) => self.receive_session(peer, at, message),
                 Body::Contact(action) => self.received_approval(peer, action, cx),
                 Body::Profile(update) => {
@@ -1843,7 +1416,7 @@ impl Desk {
             .social
             .service
             .as_ref()
-            .is_some_and(relay::Service::stopped)
+            .is_some_and(|service| service.stopped())
         {
             self.social.service.take();
             self.social.connected = false;
@@ -1919,10 +1492,12 @@ impl Desk {
                 });
             }));
         }
+        self.refresh_device(cx);
         self.publish_social();
         self.show_room_notice(cx);
         if self.social.prompt != previous_prompt
             || matches!(self.page, Page::Friend(_))
+            || matches!(self.dialog, Some(Dialog::DeviceSync))
             || (self.page == Page::Profile && self.listener_view.friends_selected())
             || room_state != (self.social.room.is_some(), self.social.playback_locked())
         {
@@ -2056,6 +1631,7 @@ impl Desk {
             self.report_room_event(DJ_RECOVERED);
         }
         let mut outbox: relay::Outbox = Vec::new();
+        self.publish_device(&mut outbox, now);
         let current = self.state.track.as_ref().map(SharedTrack::new);
         let duration_ms = ((self.state.duration.max(0.) * 1000.) as u64).min(MAX_DURATION_MS);
         let position_ms = ((self.elapsed().max(0.) * 1000.) as u64).min(duration_ms);
@@ -2235,102 +1811,6 @@ impl Desk {
     }
 }
 
-#[cfg(feature = "profiling")]
-impl Desk {
-    pub(crate) fn benchmark_friends(&mut self, command: &str, cx: &mut Context<Self>) {
-        let (command, value) = command.split_once(' ').unwrap_or((command, ""));
-        match command {
-            "enable" => self.set_social_enabled(true, cx),
-            "disable" => self.set_social_enabled(false, cx),
-            "code" => println!(
-                "{}",
-                serde_json::json!({"event": "friend-code", "code": self.social.code()})
-            ),
-            "approve" | "remove" => {
-                if let Some(peer) = friend_code(value) {
-                    self.set_friend_approval(peer, command == "approve", cx);
-                }
-            }
-            "host" => {
-                println!(
-                    "{}",
-                    serde_json::json!({"event": "session-link", "link": self.room_magnet().map(Magnet::uri)})
-                );
-                self.publish_social();
-                self.open_listening_room();
-            }
-            "preview" => {
-                if let Some(magnet) = Magnet::parse(value) {
-                    self.preview_magnet(magnet);
-                }
-            }
-            "join" => self.join_pending_magnet(),
-            "invite" | "join-friend" => {
-                if let Some(peer) = friend_code(value) {
-                    if command == "invite" {
-                        self.invite_to_room(peer);
-                    } else {
-                        self.join_social_room(peer);
-                    }
-                }
-            }
-            "end" => self.end_social_room(),
-            "pass" => {
-                if let Some(peer) = friend_code(value) {
-                    self.pass_session_baton(peer, cx);
-                }
-            }
-            "seek" => {
-                if let Ok(position) = value.parse::<f64>() {
-                    self.seek_to(position);
-                }
-            }
-            "status" => {
-                let contacts = &self.library.data.social.contacts;
-                let room = match &self.social.room {
-                    Some(Room::Hosting { .. }) => "host",
-                    Some(Room::Following { link, .. })
-                        if link.as_ref().is_none_or(|link| link.playback.is_some()) =>
-                    {
-                        "guest"
-                    }
-                    Some(Room::Following { .. }) => "joining",
-                    None => "none",
-                };
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "event": "friends",
-                        "enabled": self.library.data.social.enabled,
-                        "view": self.page == Page::Profile && self.listener_view.friends_selected(),
-                        "connected": self.social.connected,
-                        "contacts": contacts.values().filter(|contact| contact.visible()).count(),
-                        "requests": contacts.values().filter(|contact| contact.requested() && !contact.approved()).count(),
-                        "friends": contacts.values().filter(|contact| contact.mutual()).count(),
-                        "profile": contacts.values().find(|contact| contact.mutual()).and_then(|contact| {
-                            let (_, profile) = contact.profile.as_ref()?;
-                            Some(serde_json::json!({
-                                "name": profile.name, "last": profile.last,
-                                "history": profile.history.len(), "top_tracks": profile.periods[2].tracks.len(),
-                                "top_artists": profile.periods[2].artists.len(),
-                            }))
-                        }),
-                        "online_friends": self.social.presence.values().filter(|presence| presence.online()).count(),
-                        "has_magnet": self.social.pending_magnet.is_some(),
-                        "room": room,
-                        "controls_playback": self.social.room.is_some() && !self.social.playback_locked(),
-                        "playing": self.state.playing,
-                        "track": self.state.track.as_ref().map(|track| &track.id),
-                        "position": self.elapsed(),
-                        "hint": self.social.hint,
-                    })
-                );
-            }
-            _ => (),
-        }
-    }
-}
-
 fn friend_code(text: &str) -> Option<PublicKey> {
     let code = text.trim().strip_prefix(CODE_PREFIX)?;
     let key = (code.len() == 63)
@@ -2342,6 +1822,7 @@ fn friend_code(text: &str) -> Option<PublicKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::catalog::TrackData;
 
     fn approval(at: u64, approved: bool) -> Approval {
         Approval {

@@ -6,14 +6,13 @@ use super::{
     player::Message,
     stream::ActiveStream,
 };
-use crate::library::{EQ_FREQS, EqualizerPreferences};
+use super::dsp::{EqProcessor, blend_smooth};
+pub use super::dsp::eq_magnitude_db;
+use crate::library::EqualizerPreferences;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::VecDeque,
-    fs::File,
-    io::{Read, Seek, SeekFrom},
     mem::ManuallyDrop,
-    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -21,6 +20,12 @@ use std::{
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
+};
+#[cfg(test)]
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
 };
 use windows::{
     Win32::{
@@ -63,324 +68,9 @@ use windows::{
     core::{Interface, w},
 };
 
+#[cfg(test)]
 const WAVE_FORMAT_PCM: u16 = 1;
 const OUTPUT_KEEPALIVE: Duration = Duration::from_secs(1);
-const MAX_EQ_CHANNELS: usize = 8;
-
-#[derive(Clone, Copy, Debug)]
-struct BiquadCoeffs {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
-}
-
-impl Default for BiquadCoeffs {
-    fn default() -> Self {
-        Self {
-            b0: 1.0,
-            b1: 0.0,
-            b2: 0.0,
-            a1: 0.0,
-            a2: 0.0,
-        }
-    }
-}
-
-impl BiquadCoeffs {
-    fn for_band(band: usize, gain_db: f32, sample_rate: f32) -> Self {
-        let gain_db = gain_db.clamp(-12.0, 12.0);
-        if gain_db.abs() < 0.01 || sample_rate <= 0.0 {
-            return Self::default();
-        }
-        let freq = EQ_FREQS[band].min(sample_rate * 0.45).max(10.0);
-        let a = 10.0_f32.powf(gain_db / 40.0);
-        let w0 = std::f32::consts::TAU * freq / sample_rate;
-        let (sin_w0, cos_w0) = w0.sin_cos();
-
-        if band == 0 {
-            let alpha = sin_w0 * std::f32::consts::FRAC_1_SQRT_2;
-            let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
-            let a0 = (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
-            Self {
-                b0: (a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha)) / a0,
-                b1: (2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0)) / a0,
-                b2: (a * ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha)) / a0,
-                a1: (-2.0 * ((a - 1.0) + (a + 1.0) * cos_w0)) / a0,
-                a2: ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha) / a0,
-            }
-        } else if band == 5 {
-            let alpha = sin_w0 * std::f32::consts::FRAC_1_SQRT_2;
-            let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
-            let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
-            Self {
-                b0: (a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha)) / a0,
-                b1: (-2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0)) / a0,
-                b2: (a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha)) / a0,
-                a1: (2.0 * ((a - 1.0) - (a + 1.0) * cos_w0)) / a0,
-                a2: ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha) / a0,
-            }
-        } else {
-            const Q: f32 = 1.0;
-            let alpha = sin_w0 / (2.0 * Q);
-            let a0 = 1.0 + alpha / a;
-            Self {
-                b0: (1.0 + alpha * a) / a0,
-                b1: (-2.0 * cos_w0) / a0,
-                b2: (1.0 - alpha * a) / a0,
-                a1: (-2.0 * cos_w0) / a0,
-                a2: (1.0 - alpha / a) / a0,
-            }
-        }
-    }
-
-    fn mag_sq_at(self, cos_w: f32, cos_2w: f32, sin_w: f32, sin_2w: f32) -> f32 {
-        let num_re = self.b0 + self.b1 * cos_w + self.b2 * cos_2w;
-        let num_im = -self.b1 * sin_w - self.b2 * sin_2w;
-        let den_re = 1.0 + self.a1 * cos_w + self.a2 * cos_2w;
-        let den_im = -self.a1 * sin_w - self.a2 * sin_2w;
-        let den = (den_re * den_re + den_im * den_im).max(1e-12);
-        (num_re * num_re + num_im * num_im) / den
-    }
-}
-
-/// Evaluates the combined equalizer frequency response (in dB) at `freq_hz`.
-pub fn eq_magnitude_db(eq: &EqualizerPreferences, freq_hz: f32, sample_rate: f32) -> f32 {
-    if !eq.enabled {
-        return 0.0;
-    }
-    let w = std::f32::consts::TAU * freq_hz.clamp(10.0, sample_rate * 0.49) / sample_rate;
-    let (sin_w, cos_w) = w.sin_cos();
-    let (sin_2w, cos_2w) = (2.0 * w).sin_cos();
-    let mut mag_sq = 1.0_f32;
-    for (band, &gain) in eq.bands.iter().enumerate() {
-        let coeffs = BiquadCoeffs::for_band(band, gain, sample_rate);
-        mag_sq *= coeffs.mag_sq_at(cos_w, cos_2w, sin_w, sin_2w);
-    }
-    10.0 * mag_sq.max(1e-12).log10() + eq.preamp_db.clamp(-12.0, 6.0)
-}
-
-#[derive(Default)]
-struct EqProcessor {
-    version: u64,
-    active: bool,
-    preamp: f32,
-    coeffs: [BiquadCoeffs; 6],
-    state: [[[f32; 2]; 6]; MAX_EQ_CHANNELS],
-}
-
-impl EqProcessor {
-    fn reset(&mut self) {
-        self.state = [[[0.0; 2]; 6]; MAX_EQ_CHANNELS];
-    }
-
-    fn update(&mut self, eq: &EqualizerPreferences, sample_rate: f32, version: u64) {
-        self.version = version;
-        let has_bands = eq.bands.iter().any(|&g| g.abs() >= 0.01);
-        let preamp_db = eq.preamp_db.clamp(-12.0, 6.0);
-        self.active = eq.enabled && (has_bands || preamp_db.abs() >= 0.01);
-        if !self.active {
-            self.preamp = 1.0;
-            self.coeffs = [BiquadCoeffs::default(); 6];
-            return;
-        }
-        for (band, &gain) in eq.bands.iter().enumerate() {
-            self.coeffs[band] = BiquadCoeffs::for_band(band, gain, sample_rate);
-        }
-        let max_boost = eq.bands.iter().copied().fold(0.0_f32, f32::max);
-        let auto_trim = if eq.auto_headroom {
-            max_boost * 0.75
-        } else {
-            0.0
-        };
-        self.preamp = 10.0_f32.powf((preamp_db - auto_trim) / 20.0);
-    }
-
-    #[inline]
-    fn process_sample(&mut self, channel: usize, sample: f32) -> f32 {
-        if !self.active || channel >= MAX_EQ_CHANNELS {
-            return sample;
-        }
-        let mut x = sample * self.preamp;
-        let ch_state = &mut self.state[channel];
-        for (band, coeffs) in self.coeffs.iter().enumerate() {
-            let z = &mut ch_state[band];
-            let y = coeffs.b0 * x + z[0];
-            z[0] = coeffs.b1 * x - coeffs.a1 * y + z[1];
-            z[1] = coeffs.b2 * x - coeffs.a2 * y;
-            x = y;
-        }
-        // Soft-knee limiter above 0.96 keeps boosted peaks clean instead of hard-clipping.
-        let ax = x.abs();
-        if ax > 0.96 {
-            let excess = ax - 0.96;
-            x = x.signum() * (0.96 + 0.04 * (excess / (0.04 + excess)));
-        }
-        x
-    }
-
-    pub(crate) fn process_slice(&mut self, channels: usize, samples: &mut [f32]) {
-        if !self.active || channels == 0 || samples.is_empty() {
-            return;
-        }
-        let mut active = [0usize; 6];
-        let mut active_len = 0usize;
-        for (i, c) in self.coeffs.iter().enumerate() {
-            if c.b0 != 1.0 || c.b1 != 0.0 || c.b2 != 0.0 || c.a1 != 0.0 || c.a2 != 0.0 {
-                active[active_len] = i;
-                active_len += 1;
-            }
-        }
-        if channels == 2 && active_len == 6 {
-            #[cfg(target_arch = "x86_64")]
-            {
-                self.process_stereo_all6_sse2(samples);
-                return;
-            }
-        }
-        if channels == 2 {
-            let preamp = self.preamp;
-            let bands = &active[..active_len];
-            for pair in samples.chunks_exact_mut(2) {
-                let mut xl = pair[0] * preamp;
-                let mut xr = pair[1] * preamp;
-                for &band in bands {
-                    let c = self.coeffs[band];
-                    let zl = &mut self.state[0][band];
-                    let yl = c.b0 * xl + zl[0];
-                    zl[0] = c.b1 * xl - c.a1 * yl + zl[1];
-                    zl[1] = c.b2 * xl - c.a2 * yl;
-                    xl = yl;
-
-                    let zr = &mut self.state[1][band];
-                    let yr = c.b0 * xr + zr[0];
-                    zr[0] = c.b1 * xr - c.a1 * yr + zr[1];
-                    zr[1] = c.b2 * xr - c.a2 * yr;
-                    xr = yr;
-                }
-                let al = xl.abs();
-                if al > 0.96 {
-                    let excess = al - 0.96;
-                    xl = xl.signum() * (0.96 + 0.04 * (excess / (0.04 + excess)));
-                }
-                pair[0] = xl;
-
-                let ar = xr.abs();
-                if ar > 0.96 {
-                    let excess = ar - 0.96;
-                    xr = xr.signum() * (0.96 + 0.04 * (excess / (0.04 + excess)));
-                }
-                pair[1] = xr;
-            }
-            return;
-        }
-        for (i, s) in samples.iter_mut().enumerate() {
-            *s = self.process_sample(i % channels, *s);
-        }
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    fn process_stereo_all6_sse2(&mut self, samples: &mut [f32]) {
-        #[inline]
-        unsafe fn step(
-            x: std::arch::x86_64::__m128,
-            b0: std::arch::x86_64::__m128,
-            b1: std::arch::x86_64::__m128,
-            b2: std::arch::x86_64::__m128,
-            a1: std::arch::x86_64::__m128,
-            a2: std::arch::x86_64::__m128,
-            z0: &mut std::arch::x86_64::__m128,
-            z1: &mut std::arch::x86_64::__m128,
-        ) -> std::arch::x86_64::__m128 {
-            unsafe {
-                use std::arch::x86_64::*;
-                let y = _mm_add_ps(_mm_mul_ps(b0, x), *z0);
-                *z0 = _mm_add_ps(_mm_sub_ps(_mm_mul_ps(b1, x), _mm_mul_ps(a1, y)), *z1);
-                *z1 = _mm_sub_ps(_mm_mul_ps(b2, x), _mm_mul_ps(a2, y));
-                y
-            }
-        }
-        unsafe {
-            use std::arch::x86_64::*;
-            let preamp = _mm_set1_ps(self.preamp);
-            let thresh = _mm_set1_ps(0.96);
-            let sign_mask = _mm_set1_ps(-0.0);
-            let c0 = self.coeffs[0];
-            let c1 = self.coeffs[1];
-            let c2 = self.coeffs[2];
-            let c3 = self.coeffs[3];
-            let c4 = self.coeffs[4];
-            let c5 = self.coeffs[5];
-            let (b0_0, b1_0, b2_0, a1_0, a2_0) = (_mm_set1_ps(c0.b0), _mm_set1_ps(c0.b1), _mm_set1_ps(c0.b2), _mm_set1_ps(c0.a1), _mm_set1_ps(c0.a2));
-            let (b0_1, b1_1, b2_1, a1_1, a2_1) = (_mm_set1_ps(c1.b0), _mm_set1_ps(c1.b1), _mm_set1_ps(c1.b2), _mm_set1_ps(c1.a1), _mm_set1_ps(c1.a2));
-            let (b0_2, b1_2, b2_2, a1_2, a2_2) = (_mm_set1_ps(c2.b0), _mm_set1_ps(c2.b1), _mm_set1_ps(c2.b2), _mm_set1_ps(c2.a1), _mm_set1_ps(c2.a2));
-            let (b0_3, b1_3, b2_3, a1_3, a2_3) = (_mm_set1_ps(c3.b0), _mm_set1_ps(c3.b1), _mm_set1_ps(c3.b2), _mm_set1_ps(c3.a1), _mm_set1_ps(c3.a2));
-            let (b0_4, b1_4, b2_4, a1_4, a2_4) = (_mm_set1_ps(c4.b0), _mm_set1_ps(c4.b1), _mm_set1_ps(c4.b2), _mm_set1_ps(c4.a1), _mm_set1_ps(c4.a2));
-            let (b0_5, b1_5, b2_5, a1_5, a2_5) = (_mm_set1_ps(c5.b0), _mm_set1_ps(c5.b1), _mm_set1_ps(c5.b2), _mm_set1_ps(c5.a1), _mm_set1_ps(c5.a2));
-
-            let mut z0_0 = _mm_set_ps(0., 0., self.state[1][0][0], self.state[0][0][0]);
-            let mut z1_0 = _mm_set_ps(0., 0., self.state[1][0][1], self.state[0][0][1]);
-            let mut z0_1 = _mm_set_ps(0., 0., self.state[1][1][0], self.state[0][1][0]);
-            let mut z1_1 = _mm_set_ps(0., 0., self.state[1][1][1], self.state[0][1][1]);
-            let mut z0_2 = _mm_set_ps(0., 0., self.state[1][2][0], self.state[0][2][0]);
-            let mut z1_2 = _mm_set_ps(0., 0., self.state[1][2][1], self.state[0][2][1]);
-            let mut z0_3 = _mm_set_ps(0., 0., self.state[1][3][0], self.state[0][3][0]);
-            let mut z1_3 = _mm_set_ps(0., 0., self.state[1][3][1], self.state[0][3][1]);
-            let mut z0_4 = _mm_set_ps(0., 0., self.state[1][4][0], self.state[0][4][0]);
-            let mut z1_4 = _mm_set_ps(0., 0., self.state[1][4][1], self.state[0][4][1]);
-            let mut z0_5 = _mm_set_ps(0., 0., self.state[1][5][0], self.state[0][5][0]);
-            let mut z1_5 = _mm_set_ps(0., 0., self.state[1][5][1], self.state[0][5][1]);
-
-            for pair in samples.chunks_exact_mut(2) {
-                let mut x = _mm_mul_ps(_mm_set_ps(0., 0., pair[1], pair[0]), preamp);
-                x = step(x, b0_0, b1_0, b2_0, a1_0, a2_0, &mut z0_0, &mut z1_0);
-                x = step(x, b0_1, b1_1, b2_1, a1_1, a2_1, &mut z0_1, &mut z1_1);
-                x = step(x, b0_2, b1_2, b2_2, a1_2, a2_2, &mut z0_2, &mut z1_2);
-                x = step(x, b0_3, b1_3, b2_3, a1_3, a2_3, &mut z0_3, &mut z1_3);
-                x = step(x, b0_4, b1_4, b2_4, a1_4, a2_4, &mut z0_4, &mut z1_4);
-                x = step(x, b0_5, b1_5, b2_5, a1_5, a2_5, &mut z0_5, &mut z1_5);
-
-                let abs_x = _mm_andnot_ps(sign_mask, x);
-                let over = _mm_movemask_ps(_mm_cmpgt_ps(abs_x, thresh));
-                let mut out = [0f32; 4];
-                _mm_storeu_ps(out.as_mut_ptr(), x);
-                if (over & 3) == 0 {
-                    pair[0] = out[0];
-                    pair[1] = out[1];
-                } else {
-                    let mut xl = out[0];
-                    let al = xl.abs();
-                    if al > 0.96 {
-                        let excess = al - 0.96;
-                        xl = xl.signum() * (0.96 + 0.04 * (excess / (0.04 + excess)));
-                    }
-                    let mut xr = out[1];
-                    let ar = xr.abs();
-                    if ar > 0.96 {
-                        let excess = ar - 0.96;
-                        xr = xr.signum() * (0.96 + 0.04 * (excess / (0.04 + excess)));
-                    }
-                    pair[0] = xl;
-                    pair[1] = xr;
-                }
-            }
-            let z0 = [z0_0, z0_1, z0_2, z0_3, z0_4, z0_5];
-            let z1 = [z1_0, z1_1, z1_2, z1_3, z1_4, z1_5];
-            for b in 0..6 {
-                let mut s0 = [0f32; 4];
-                let mut s1 = [0f32; 4];
-                _mm_storeu_ps(s0.as_mut_ptr(), z0[b]);
-                _mm_storeu_ps(s1.as_mut_ptr(), z1[b]);
-                self.state[0][b][0] = s0[0];
-                self.state[1][b][0] = s0[1];
-                self.state[0][b][1] = s1[0];
-                self.state[1][b][1] = s1[1];
-            }
-        }
-    }
-}
-
 #[derive(Clone)]
 pub enum EngineEvent {
     Opened { duration: Option<f64> },
@@ -959,6 +649,7 @@ impl Resampler {
     }
 }
 
+#[cfg(test)]
 pub struct WavReader {
     file: std::io::BufReader<File>,
     raw: Vec<u8>,
@@ -973,6 +664,7 @@ pub struct WavReader {
     pub duration_secs: f64,
 }
 
+#[cfg(test)]
 impl WavReader {
     pub fn open(path: &Path) -> Result<Self> {
         let mut file = File::open(path)?;
@@ -1157,6 +849,7 @@ impl StreamCache {
 }
 
 pub enum TrackDecoder {
+    #[cfg(test)]
     Wav {
         reader: WavReader,
         resampler: Resampler,
@@ -1182,13 +875,14 @@ pub enum TrackDecoder {
 impl TrackDecoder {
     pub fn duration(&self) -> f64 {
         match self {
+            #[cfg(test)]
             TrackDecoder::Wav { reader, .. } => reader.duration_secs,
             TrackDecoder::Mp4 { duration_secs, .. } => *duration_secs,
         }
     }
 
+    #[cfg(test)]
     pub fn open_wav(path: &Path, mix: MixFormat) -> Result<Self> {
-        profile_scope!("open_wav");
         let reader = WavReader::open(path)?;
         let resampler = Resampler::new(reader.sample_rate, reader.channels, mix);
         let raw_pcm = Vec::with_capacity(1024 * usize::from(reader.channels));
@@ -1205,7 +899,6 @@ impl TrackDecoder {
         mix: MixFormat,
         aborted: Arc<AtomicBool>,
     ) -> Result<Self> {
-        profile_scope!("open_mp4");
         // Read initial bytes until moov + sidx (if present right after moov) are parsed.
         let mut header_buf = Vec::with_capacity(8192);
         let mut cursor = 0u64;
@@ -1297,6 +990,7 @@ impl TrackDecoder {
 
     pub fn seek(&mut self, target_secs: f64) -> Result<f64> {
         match self {
+            #[cfg(test)]
             TrackDecoder::Wav {
                 reader, resampler, ..
             } => {
@@ -1344,8 +1038,8 @@ impl TrackDecoder {
 
     /// Decode the next small batch of mix-format f32 PCM samples. Returns `Ok(false)` at EOF.
     pub fn decode_next(&mut self, out_mix_pcm: &mut Vec<f32>) -> Result<bool> {
-        profile_scope!("decode_next");
         match self {
+            #[cfg(test)]
             TrackDecoder::Wav {
                 reader,
                 resampler,
@@ -1464,13 +1158,7 @@ impl TrackDecoder {
     }
 }
 
-pub(crate) const WAVEFORM_BARS: usize = 96;
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Waveform {
-    pub duration_ms: u32,
-    pub peaks: Vec<u8>,
-}
+pub(crate) use super::waveform::Waveform;
 
 impl Waveform {
     pub(crate) const MIX: MixFormat = MixFormat {
@@ -1481,17 +1169,7 @@ impl Waveform {
     };
 
     pub(crate) fn decode(mut decoder: TrackDecoder, aborted: &AtomicBool) -> Result<Self> {
-        // Measure 20 ms windows of centered, vocal-band energy with a little
-        // full-band stereo energy to keep instrumental passages visible.
-        let rate = Self::MIX.sample_rate as usize;
-        let channels = Self::MIX.channels as usize;
-        let bucket_frames = rate / 50;
-        let pole = |hz: f32| 1. - (-std::f32::consts::TAU * hz / rate as f32).exp();
-        let bass_pole = pole(240.);
-        let vocal_pole = pole(2_800.);
-        let (mut bass, mut vocal, mut energy) = (0_f32, 0_f32, 0_f32);
-        let (mut frames, mut buffered) = (0_usize, 0_usize);
-        let mut buckets = Vec::new();
+        let mut measure = super::waveform::WaveformMeasure::new(Self::MIX.sample_rate);
         let mut pcm = Vec::new();
         loop {
             ensure!(!aborted.load(Ordering::Relaxed), "Waveform cancelled");
@@ -1499,80 +1177,9 @@ impl Waveform {
             if !decoder.decode_next(&mut pcm)? {
                 break;
             }
-            let mut remaining = pcm.as_slice();
-            while remaining.len() >= channels {
-                let count = (remaining.len() / channels).min(bucket_frames - buffered);
-                let (window, rest) = remaining.split_at(count * channels);
-                for frame in window.chunks_exact(channels) {
-                    let (left, right) = (frame[0], frame[1]);
-                    let mid = (left + right) * 0.5;
-                    bass += bass_pole * (mid - bass);
-                    vocal += vocal_pole * (mid - bass - vocal);
-                    energy += vocal * vocal + 0.04 * (left * left + right * right);
-                }
-                remaining = rest;
-                frames += count;
-                buffered += count;
-                if buffered == bucket_frames {
-                    buckets.push(energy / bucket_frames as f32);
-                    energy = 0.;
-                    buffered = 0;
-                }
-            }
+            measure.add(pcm.chunks_exact(2).map(|frame| (frame[0], frame[1])));
         }
-        ensure!(frames > 0, "The song contained no decoded audio");
-        if buffered > 0 {
-            buckets.push(energy / buffered as f32);
-        }
-        let duration_ms = (frames as u64 * 1_000 / rate as u64).max(1);
-        ensure!(
-            duration_ms <= crate::social::MAX_DURATION_MS,
-            "Audio is too long"
-        );
-        let levels: Vec<_> = (0..WAVEFORM_BARS)
-            .map(|index| {
-                let first = index * buckets.len() / WAVEFORM_BARS;
-                let last = ((index + 1) * buckets.len() / WAVEFORM_BARS).max(first + 1);
-                let windows = &buckets[first..last];
-                let (sum, strongest) = windows
-                    .iter()
-                    .fold((0., 0_f32), |(sum, strongest), &energy| {
-                        (sum + energy, strongest.max(energy))
-                    });
-                (0.82 * sum / windows.len() as f32 + 0.18 * strongest).sqrt()
-            })
-            .collect();
-        // Use the song's typical quiet and loud passages as references so
-        // heavily mastered tracks still show changes in the arrangement.
-        let mut active: Vec<_> = levels
-            .iter()
-            .copied()
-            .filter(|&level| level > 0.004)
-            .collect();
-        active.sort_unstable_by(f32::total_cmp);
-        let loud = active
-            .get(active.len() * 94 / 100)
-            .copied()
-            .unwrap_or(0.)
-            .max(0.08);
-        let soft = active.get(active.len() / 5).copied().unwrap_or(0.);
-        let contrast = ((loud - soft) / (loud * 0.20)).clamp(0., 1.);
-        let floor = (0.78 * soft * contrast).min(0.74 * loud);
-        let headroom = active.last().copied().unwrap_or(loud) - loud;
-        let reserve = (headroom / loud).clamp(0., 0.05);
-        let peaks = levels
-            .into_iter()
-            .map(|level| {
-                let quiet = 0.10 * (level / floor.max(0.004)).min(1.);
-                let body = ((level - floor) / (loud - floor)).clamp(0., 1.).powf(0.88);
-                let peak = ((level - loud) / headroom.max(0.01)).clamp(0., 1.);
-                ((quiet + (1. - reserve - quiet) * body + reserve * peak) * 255.).round() as u8
-            })
-            .collect();
-        Ok(Self {
-            duration_ms: duration_ms as u32,
-            peaks,
-        })
+        measure.finish(crate::social::MAX_DURATION_MS)
     }
 }
 
@@ -1594,7 +1201,6 @@ fn read_at_least(
 
 pub struct PreparedAudio {
     pub track_id: String,
-    pub format: &'static str,
     pub title: Option<String>,
     pub artist: Option<String>,
     pub duration: f64,
@@ -1609,10 +1215,12 @@ impl PreparedAudio {
     pub fn is_usable(&self) -> bool {
         match &self.decoder {
             TrackDecoder::Mp4 { stream, .. } => stream.is_usable(),
+            #[cfg(test)]
             TrackDecoder::Wav { .. } => true,
         }
     }
 
+    #[cfg(test)]
     pub fn from_wav(
         track_id: String,
         path: &Path,
@@ -1636,7 +1244,6 @@ impl PreparedAudio {
         }
         Ok(Self {
             track_id,
-            format: "local audio",
             title: None,
             artist: None,
             duration,
@@ -1682,7 +1289,6 @@ impl PreparedAudio {
         }
         Ok(Self {
             track_id,
-            format: "audio/mp4 (AAC)",
             title,
             artist,
             duration,
@@ -1736,6 +1342,7 @@ enum DecodeJob {
         meta_duration: Option<f64>,
         abort: Arc<AtomicBool>,
     },
+    #[cfg(test)]
     ColdWav {
         path: PathBuf,
         generation: u64,
@@ -1994,6 +1601,7 @@ impl AudioEngine {
                                 mix,
                             );
                         }
+                        #[cfg(test)]
                         DecodeJob::ColdWav {
                             path,
                             generation,
@@ -2218,12 +1826,15 @@ impl AudioEngine {
         self.active_gen.store(generation, Ordering::Release);
 
         let abort = Arc::new(AtomicBool::new(false));
-        if let TrackDecoder::Mp4 {
-            aborted, stream, ..
-        } = &mut prepared.decoder
-        {
-            *aborted = Arc::clone(&abort);
-            *self.feeder_stream.lock().unwrap() = Some(Arc::clone(stream));
+        match &mut prepared.decoder {
+            TrackDecoder::Mp4 {
+                aborted, stream, ..
+            } => {
+                *aborted = Arc::clone(&abort);
+                *self.feeder_stream.lock().unwrap() = Some(Arc::clone(stream));
+            }
+            #[cfg(test)]
+            TrackDecoder::Wav { .. } => {}
         }
         *self.feeder_abort.lock().unwrap() = Some(Arc::clone(&abort));
 
@@ -2273,7 +1884,7 @@ impl AudioEngine {
         });
     }
 
-    /// Cold-start streaming directly from `ActiveStream` or WAV path, pushing the very first
+    /// Cold-start streaming directly from `ActiveStream`, pushing the very first
     /// decoded PCM chunk into WASAPI immediately without waiting for a full lead-in buffer.
     pub fn start_cold_mp4(
         &self,
@@ -2319,6 +1930,7 @@ impl AudioEngine {
         });
     }
 
+    #[cfg(test)]
     pub fn start_cold_wav(&self, path: PathBuf, generation: u64, volume: f64, start_secs: f64) {
         self.stop_and_clear();
         self.active_gen.store(generation, Ordering::Release);
@@ -2526,10 +2138,6 @@ fn blend_pcm(
     }
     let relative_gain = old_volume / new_volume;
     let low_pass = 1. - (-std::f32::consts::TAU * 165. / rate).exp();
-    let smooth = |t: f32| {
-        let t = t.clamp(0., 1.);
-        t * t * (3. - 2. * t)
-    };
 
     // Find a quiet pocket in the bass across both songs to trade the low end.
     // Sample the envelope at a lower rate so longer blends stay cheap.
@@ -2568,9 +2176,9 @@ fn blend_pcm(
         .enumerate()
     {
         let progress = frame as f32 / (frames - 1) as f32;
-        let fade = smooth(progress);
+        let fade = blend_smooth(progress);
         let (out_gain, in_gain) = ((1. - fade).sqrt(), fade.sqrt());
-        let bass_in = smooth((progress - exchange + 0.19) / 0.38);
+        let bass_in = blend_smooth((progress - exchange + 0.19) / 0.38);
         let mut peak: f32 = 0.;
         for (ch, sample) in samples.iter_mut().enumerate() {
             let old = outgoing[frame * channels + ch] * relative_gain;
@@ -2599,7 +2207,6 @@ fn fill_wasapi_buffer(
     sh: &Arc<(Mutex<RingState>, Condvar)>,
     tx: &Sender<Message>,
 ) {
-    profile_scope!("fill_wasapi_buffer");
     let padding = sess.padding();
     let avail_frames = sess.buffer_frames.saturating_sub(padding);
     if avail_frames == 0 {
@@ -2740,36 +2347,6 @@ fn fill_wasapi_buffer(
     if let Some((generation, event)) = notify_event {
         let _ = tx.send(Message::Engine(generation, event));
     }
-}
-
-#[cfg(feature = "profiling")]
-pub(crate) fn bench_audio_pipeline(
-    wav_path: &Path,
-    eq_prefs: &EqualizerPreferences,
-) -> Result<(usize, f32, usize)> {
-    let mix = MixFormat::default();
-    let mut decoder = TrackDecoder::open_wav(wav_path, mix)?;
-    let mut eq = EqProcessor::default();
-    eq.update(eq_prefs, mix.sample_rate as f32, 1);
-    let mut tempo = crate::mixes::TempoAnalysis::new(mix.sample_rate, mix.channels);
-    let mut pcm = Vec::with_capacity(8192);
-    let mut total_samples = 0usize;
-    let mut bpm = 0.0f32;
-    let ch = mix.channels as usize;
-    while {
-        pcm.clear();
-        decoder.decode_next(&mut pcm)?
-    } {
-        if let Some(detected) = tempo.observe(&pcm) {
-            bpm = detected;
-        }
-        eq.process_slice(ch, &mut pcm);
-        total_samples += pcm.len();
-    }
-    let wf_decoder = TrackDecoder::open_wav(wav_path, Waveform::MIX)?;
-    let aborted = AtomicBool::new(false);
-    let wf = Waveform::decode(wf_decoder, &aborted)?;
-    Ok((total_samples, bpm, wf.peaks.len()))
 }
 
 #[cfg(test)]

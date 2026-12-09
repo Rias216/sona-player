@@ -38,10 +38,6 @@ impl VSyncProvider {
     }
 
     pub(crate) fn wait_for_vsync(&self) {
-        static SKIP_VSYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *SKIP_VSYNC.get_or_init(|| std::env::var_os("SONA_BENCH_NO_VSYNC").is_some()) {
-            return;
-        }
         let vsync_start = Instant::now();
         let wait_succeeded = (self.f)();
         let elapsed = vsync_start.elapsed();

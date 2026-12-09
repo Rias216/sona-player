@@ -1,7 +1,10 @@
 mod audio;
 pub(crate) mod discord;
+mod dsp;
 pub(crate) mod engine;
 pub(crate) mod lyrics;
+mod lyrics_data;
 mod mp4;
 pub(crate) mod player;
 pub(crate) mod stream;
+pub(crate) mod waveform;

@@ -5,7 +5,7 @@
 <h1 align="center">Sona</h1>
 
 <p align="center">
-  <strong>A native Windows music player with personal mixes, synced lyrics, and shared rooms.</strong><br>
+  <strong>A native music player for Windows and Android with personal mixes, synced lyrics, and shared rooms.</strong><br>
   Stream, build a library you can take offline, and see how you listen.
 </p>
 
@@ -20,8 +20,6 @@
 
 ## Home and discovery
 
-![Sona Home with pinned playlists, personal mixes, radio stations, and recent albums.](assets/screenshots/home.webp)
-
 **Home** puts your playlists, recent albums, and radio stations within
 reach. **Daily Mixes** draw on your likes and listening history. Start
 **Endless Shuffle** to keep the queue going as you listen and skip, or
@@ -32,9 +30,11 @@ to create a playlist or import a public Spotify or YouTube Music playlist.
 The track menu lets you queue a song or save it in **Downloads** for offline
 playback.
 
-## Lyrics Theater
+On Android, use the Search and Library tabs to find music, follow artists, or
+review and save an imported playlist. Open Now Playing to manage the queue or
+cycle into Endless Shuffle.
 
-![Lyrics Theater midway through Hozier’s The Parting Glass with synced lyrics over the Aurora backdrop.](assets/screenshots/lyrics-theater.webp)
+## Lyrics Theater
 
 Press **Ctrl+Shift+L** during playback to open Theater. When synced lyrics
 are available, the current line follows the song against a backdrop drawn
@@ -43,17 +43,33 @@ track, or go full screen.
 
 ## Listening profiles
 
-![Profile Overview with weekly activity, an hourly listening heatmap, and a genre breakdown.](assets/screenshots/profiles.webp)
-
 Open your profile from the top bar to see what you listen to and when.
 **Overview** brings together listening time, a habit heatmap, genre
 breakdowns, rankings, and recent plays. Each card can be reordered or
 resized. Switch between 7 days, 30 days, and all time to see how your
 listening changes.
 
-## Listen Together
+## Sync phone and PC
 
-![A Listen Together session showing the current song, three listeners, and a queue of suggested tracks.](assets/screenshots/listen-together.webp)
+On Windows, open **Settings → Integrations → Sync phone and PC** and
+select **Link phone** to display a pairing QR code. On Android, open
+**Profile → Sync devices** and tap **Scan QR code** to scan the screen.
+You can also copy or paste a manual pairing code if needed. Pairing codes
+expire after five minutes.
+
+Linked devices share listening history and time, your display name, Windows
+profile artwork, and Friends approvals. Android also lets you choose local
+profile artwork through the system image picker. Both apps use your existing
+Friends identity to update profiles for approved friends. Open both apps online
+to complete the first sync.
+
+On Android, open **Now Playing** or **Lyrics Theater** and use the device
+picker to switch between **This phone** and **Windows PC**. The player
+shows the selected device’s track and controls. When both devices play
+independently, each qualified play counts and the profile adds the listening
+time from both.
+
+## Listen Together
 
 Start a room from **Profile → Friends** and invite friends or share the
 session link. Sona syncs playback across the room. Listeners can suggest
@@ -65,9 +81,12 @@ on each device. Exchange a friend code and accept the
 request. Friends uses a local identity and encrypted updates over Nostr
 relays.
 
-## Send a song
+On Android, open **Profile → Friends** to enable Friends and find
+**Listen Together**. Start a room, invite an approved friend, or paste a room
+link. Use a song’s menu to suggest it to the room or send it to a friend with
+a note, highlight, and optional image.
 
-![Send to a friend with a selected highlight from Kavinsky’s Nightcall, a recipient, and a message.](assets/screenshots/send-a-song.webp)
+## Send a song
 
 Right-click a track and choose **Send to a friend**. Drag across the
 waveform to pick the part you want them to hear, then add a note, image,
@@ -76,22 +95,25 @@ or GIF. The recipient can open the song and jump to the highlight from
 
 ## Settings and themes
 
-![Appearance settings showing the Sona, Dark, and Custom themes, with a saved red accent and violet tint selected.](assets/screenshots/settings-themes.webp)
-
 **Appearance** lets you choose Sona, Dark, or Custom, set your colors,
 change the interface font, and arrange the sidebar. **Lyrics Theater**
 settings cover typography, backdrop, and motion. In **Audio & EQ**, you
 can tune six parametric bands, normalize loudness, or add short transitions
 with **Song Blend**.
 
-*Captured at 1404 × 690 using saved appearance and theater settings.
-The gallery uses a sample library and demo listeners.*
+On Android, the gear opens **Audio & EQ**, **Appearance**, and
+**Lyrics Theater** settings. Theme presets and share codes work across both
+platforms.
 
 ## Quick start
 
-1. Get the [latest Windows release](https://github.com/Rias216/sona-player/releases/latest).
-   Run the installer, or extract the portable ZIP and open `sona.exe`.
-2. Press **Ctrl+K** to find a song and start listening.
+Get the [latest Sona release](https://github.com/Rias216/sona-player/releases/latest).
+
+- **Windows x64.** Run the installer, or extract the portable ZIP and open
+  `sona.exe`. Press **Ctrl+K** to find a song and start listening.
+- **Android.** Download and install the `arm64-v8a.apk` on an ARM64 device
+  running Android 8.0 or later. Open **Search** to find music.
+
 <details>
 <summary>Windows requirements and troubleshooting</summary>
 
@@ -130,7 +152,8 @@ On first run, Sona can migrate the library JSON from
 Sona contacts YouTube Music and YouTube media and artwork hosts for
 catalog and playback, LRCLIB for lyrics, and MusicBrainz and ListenBrainz
 for discovery metadata. Discord Rich Presence uses local Discord IPC.
-Friends is opt-in. The local library and audio files stay on your device.
+Friends is opt-in. Paired devices exchange encrypted profile, listening and Friends data.
+Offline audio files stay on your device.
 Public Nostr relays can see connection and recipient metadata.
 
 </details>
@@ -195,3 +218,31 @@ URL and `SONA_UPDATE_KEY_NAME` to its signing key name. Local test feeds can
 use `http://127.0.0.1`.
 
 </details>
+
+## Android device benchmarks
+
+Connect an authorized ADB device and install Python 3.11 or later. The
+runner uses the Android Gradle wrapper, SDK and NDK, and `cargo-ndk`. It
+selects the physical device when exactly one is connected. Use `--serial`
+to select a particular device.
+
+```powershell
+python scripts/benchmark-android.py --trace
+python scripts/benchmark-android.py --suite library --workload extreme --trace
+python scripts/benchmark-android.py --baseline-apk .bench/baseline.apk --iterations 3 --trace
+```
+
+The optimized APK installs as **Sona Benchmark** with its own library and
+playback fixtures. The runner keeps the device awake, sets portrait
+orientation for measurements, and restores the device settings afterward.
+`--refresh max` requests and verifies the panel's highest refresh rate.
+`--backend` and `--present` let you compare rendering configurations.
+
+Use the `core`, `library`, `playback`, or `full` suite with a stock,
+realistic, or extreme library. The full suite drives screen transitions,
+touch scrolling and flings, IME edits, settings, and offline playback.
+Runs save raw SurfaceFlinger presentations, input and UI state timestamps,
+and per-scenario distributions under `.bench/`. `--trace-processor`
+adds native phase timings from Perfetto. `--screenshots` captures the app
+surface for comparison. `--cold-launch` records Android's uninstrumented
+Activity launch time.

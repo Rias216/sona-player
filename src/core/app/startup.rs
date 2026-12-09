@@ -1,6 +1,4 @@
 use super::{Desk, Drag, NotificationKind, Page, PreloadJob, SettingsSection, UI_SCALE};
-#[cfg(feature = "profiling")]
-use crate::core::profiling;
 use crate::{
     core::{compatibility, network},
     library::{
@@ -17,14 +15,12 @@ use crate::{
     social,
     ui::{self, artwork, fonts, input::Input},
 };
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use gpui::{prelude::*, *};
-use serde_json::json;
 use std::{
     cell::Cell,
     collections::{HashMap, VecDeque},
-    io::BufRead,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::atomic::Ordering,
     thread,
     time::Instant,
@@ -139,42 +135,25 @@ pub(crate) fn launch() {
 }
 
 fn run() -> Result<()> {
-    let benchmark = std::env::args().any(|s| s == "--benchmark");
-    let launch_room = (!benchmark)
-        .then(|| {
-            std::env::args_os()
-                .skip(1)
-                .find_map(|arg| social::Magnet::parse(arg.to_str()?))
-        })
-        .flatten();
-    #[cfg(feature = "profiling")]
-    if benchmark && std::env::var_os("SONA_BENCH_OFFLINE").is_some() {
-        profiling::set_offline();
+    let launch_room = std::env::args_os()
+        .skip(1)
+        .find_map(|arg| social::Magnet::parse(arg.to_str()?));
+    let data = compatibility::data_dir()?;
+    let legacy = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|local| local.join("MusicDesk"));
+    if let Some(legacy) = legacy
+        && !data.join("library.json").exists()
+        && legacy.join("library.json").exists()
+    {
+        let _ = std::fs::create_dir_all(&data);
+        let _ = std::fs::copy(legacy.join("library.json"), data.join("library.json"));
     }
-    let benchmark_foreground = benchmark && std::env::var_os("SONA_BENCH_FOREGROUND").is_some();
-    let data = if benchmark {
-        PathBuf::from(std::env::var_os("SONA_BENCH_DIR").context("Set SONA_BENCH_DIR")?)
-    } else {
-        let sona = compatibility::data_dir()?;
-        let legacy = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .map(|local| local.join("MusicDesk"));
-        if let Some(legacy) = legacy
-            && !sona.join("library.json").exists()
-            && legacy.join("library.json").exists()
-        {
-            let _ = std::fs::create_dir_all(&sona);
-            let _ = std::fs::copy(legacy.join("library.json"), sona.join("library.json"));
-        }
-        sona
-    };
     std::fs::create_dir_all(&data)?;
     let mut library = Collection::open(data.join("library.json"))?;
     let playback = library.data.playback;
-    let featured: Vec<Track> =
-        serde_json::from_slice(include_bytes!("../../../assets/night-drive.json"))?;
-    let starters: Vec<Track> =
-        serde_json::from_slice(include_bytes!("../../../assets/home-tracks.json"))?;
+    let featured: Vec<Track> = mixes::featured_tracks()?;
+    let starters: Vec<Track> = mixes::starter_tracks()?;
     let mix_discovery = mixes::MixDiscovery::default();
     let today = mixes::current_day();
     let daily_valid = library.data.daily.day == today
@@ -215,18 +194,13 @@ fn run() -> Result<()> {
     let downloads = downloads::Downloads::new(&data);
     let offline_tracks = downloads.tracks();
     let (ui, events) = async_channel::unbounded();
-    let fixture = if benchmark {
-        std::env::var_os("SONA_FIXTURE").and_then(|p| url::Url::from_file_path(Path::new(&p)).ok())
-    } else {
-        None
-    };
     let net = network::NetClient::new(stream::USER_AGENT)?;
     network::NetClient::init_shared(&net);
     let playback_log = player::PlaybackLog::default();
     let (player, worker) = player::start(
         ui.clone(),
-        benchmark,
-        fixture,
+        #[cfg(test)]
+        None,
         net.clone(),
         Some(data.clone()),
         playback_log.clone(),
@@ -247,9 +221,6 @@ fn run() -> Result<()> {
     let _ = player.send(Message::SongBlend(playback.song_blend_seconds));
     if playback.equalizer.enabled {
         let _ = player.send(Message::Equalizer(playback.equalizer));
-    }
-    if let Some(first) = featured.first().cloned() {
-        let _ = player.send(Message::WarmTrack(first));
     }
     let finish = player.clone();
     let (search, requests) = async_channel::bounded::<Option<(u64, String)>>(1);
@@ -312,178 +283,159 @@ fn run() -> Result<()> {
             }
         });
     }
-    if benchmark {
-        thread::spawn(move || {
-            for l in std::io::stdin().lock().lines().map_while(Result::ok) {
-                if ui.send_blocking(Event::Bench(l)).is_err() {
-                    break;
-                }
-            }
-        });
-    }
     let profile_playback = playback_log.clone();
     Application::new()
         .with_assets(artwork::EmbeddedAssets)
         .run(move |cx: &mut App| {
-        let ui_font = library.data.ui_font;
-        if let Err(error) = fonts::load(cx.text_system(), ui_font) {
-            eprintln!("Failed to load bundled fonts: {error}");
-        }
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
+            let ui_font = library.data.ui_font;
+            if let Err(error) = fonts::load(cx.text_system(), ui_font) {
+                eprintln!("Failed to load bundled fonts: {error}");
             }
-        })
-        .detach();
-        let screen = cx.primary_display().map(|display| display.bounds().size);
-        let window_size = screen.map_or(size(px(1405.), px(690.)), |screen| {
-            size(
-                px(1672. * UI_SCALE).min(screen.width - px(40.)),
-                px(822. * UI_SCALE).min(screen.height - px(90.)),
-            )
-        });
-        let bounds = Bounds::centered(None, window_size, cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(720.), px(490.))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Sona".into()),
-                appears_transparent: true,
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            let screen = cx.primary_display().map(|display| display.bounds().size);
+            let window_size = screen.map_or(size(px(1405.), px(690.)), |screen| {
+                size(
+                    px(1672. * UI_SCALE).min(screen.width - px(40.)),
+                    px(822. * UI_SCALE).min(screen.height - px(90.)),
+                )
+            });
+            let bounds = Bounds::centered(None, window_size, cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(720.), px(490.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Sona".into()),
+                    appears_transparent: true,
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        };
-        cx.open_window(options, move |window, app| {
-            set_window_icon(window);
-            let desk = app.new(|cx| {
-                window.set_rem_size(px(15.));
-                let focus = cx.focus_handle();
-                focus.focus(window);
-                cx.on_focus_lost(window, |desk: &mut Desk, window, _| {
-                    desk.focus.focus(window);
-                })
-                .detach();
-                cx.spawn_in(window, async move |view, cx| {
-                    while let Ok(event) = events.recv().await {
-                        if view
-                            .update_in(cx, |desk: &mut Desk, window, cx| {
-                                match event {
-                                    Event::Player(state) => {
-                                        let paused = desk.state.playing && state.status == "Paused";
-                                        if desk.state.track.as_ref().map(|t| &t.id)
-                                            != state.track.as_ref().map(|t| &t.id)
-                                        {
-                                            if matches!(desk.drag, Some(Drag::Seek)) {
-                                                desk.drag = None;
-                                                desk.drag_seek = None;
+            };
+            cx.open_window(options, move |window, app| {
+                set_window_icon(window);
+                let desk = app.new(|cx| {
+                    window.set_rem_size(px(15.));
+                    let focus = cx.focus_handle();
+                    focus.focus(window);
+                    cx.on_focus_lost(window, |desk: &mut Desk, window, _| {
+                        desk.focus.focus(window);
+                    })
+                    .detach();
+                    cx.spawn_in(window, async move |view, cx| {
+                        while let Ok(event) = events.recv().await {
+                            if view
+                                .update_in(cx, |desk: &mut Desk, window, cx| {
+                                    match event {
+                                        Event::Player(state) => {
+                                            let paused =
+                                                desk.state.playing && state.status == "Paused";
+                                            if desk.state.track.as_ref().map(|t| &t.id)
+                                                != state.track.as_ref().map(|t| &t.id)
+                                            {
+                                                if matches!(desk.drag, Some(Drag::Seek)) {
+                                                    desk.drag = None;
+                                                    desk.drag_seek = None;
+                                                }
+                                                desk.seek_preview = None;
                                             }
-                                            desk.seek_preview = None;
-                                        }
-                                        if let Some(track) = state.track.clone() {
-                                            if state.playing {
-                                                desk.record_recent(track.clone());
-                                            }
-                                            if !track.artist.is_empty() && track.id != "fixture" {
-                                                let bid = (!track.artist_id.is_empty())
-                                                    .then(|| track.artist_id.clone());
-                                                desk.preload_artist(
-                                                    track.artist.clone(),
-                                                    bid,
-                                                    None,
-                                                );
-                                            }
-                                        }
-                                        desk.state = state;
-                                        desk.updated = desk.state.sampled_at;
-                                        desk.update_dj_song();
-                                        if paused {
-                                            desk.remember_position();
-                                        }
-                                        desk.sync_discord(cx);
-                                        desk.publish_social();
-                                    }
-                                    Event::Ended => desk.next(true),
-                                    Event::Listen(track) => desk.record_listen(track),
-                                    Event::ListeningTime => {
-                                        match profile_playback.save(&mut desk.library) {
-                                            Ok(true) => desk.listener_view.invalidate(),
-                                            Ok(false) => return,
-                                            Err(error) => {
-                                                eprintln!("Could not save listening time: {error:#}");
-                                                return;
-                                            }
-                                        }
-                                    }
-                                    Event::Blended(old, next) => desk.on_song_blended(old, next),
-                                    Event::Search(id, result) if id == desk.request => {
-                                        desk.apply_search_results(result)
-                                    }
-                                    Event::Artist(key, result) => {
-                                        desk.apply_artist_profile(key, result)
-                                    }
-                                    Event::Album(key, result) => {
-                                        desk.apply_album_details(key, result, window, cx)
-                                    }
-                                    Event::Lyrics(request, source, result) => {
-                                        if desk.benchmark {
-                                            println!("{}", json!({"event":"lyrics", "source":format!("{source:?}"),
-                                                "versions":result.as_ref().ok().map(Vec::len),
-                                                "synced":result.as_ref().ok().and_then(|versions| versions.first()).is_some_and(|version| version.synced()),
-                                                "lines":result.as_ref().ok().and_then(|versions| versions.first()).map(|version| version.lines.len()),
-                                                "error":result.as_ref().err().map(ToString::to_string)}));
-                                        }
-                                        desk.lyrics.receive(request, source, result);
-                                        desk.sync_discord(cx);
-                                    }
-                                    Event::Discord(status) => desk.discord_status = status,
-                                    Event::Social(generation, event) => {
-                                        desk.receive_social(generation, event, cx);
-                                    }
-                                    Event::Tempo(id, bpm) if id != "fixture" => {
-                                        if !desk.library.data.taste.tempos.contains_key(&id) {
-                                            let saved_id = id.clone();
-                                            desk.edit(move |library| {
-                                                library.taste.tempos.entry(saved_id).or_insert(bpm);
-                                                Ok(())
-                                            });
-                                        }
-                                        if desk.shuffle == ShuffleMode::Endless {
-                                            desk.refresh_endless_queue(None);
-                                            desk.sync_preload();
-                                        }
-                                    }
-                                    Event::MixRadio(seed, Ok(tracks)) => {
-                                        let cached: Vec<Track> =
-                                            tracks.iter().take(24).cloned().collect();
-                                        desk.mix_discovery.radio.insert(seed.clone(), tracks);
-                                        desk.edit(move |library| {
-                                            library.taste.radio_cache.insert(seed, cached);
-                                            while library.taste.radio_cache.len() > 18 {
-                                                if let Some(oldest) = library
-                                                    .taste
-                                                    .radio_cache
-                                                    .keys()
-                                                    .next()
-                                                    .cloned()
-                                                {
-                                                    library.taste.radio_cache.remove(&oldest);
-                                                } else {
-                                                    break;
+                                            if let Some(track) = state.track.clone() {
+                                                if state.playing {
+                                                    desk.record_recent(track.clone());
+                                                }
+                                                if !track.artist.is_empty() {
+                                                    let bid = (!track.artist_id.is_empty())
+                                                        .then(|| track.artist_id.clone());
+                                                    desk.preload_artist(
+                                                        track.artist.clone(),
+                                                        bid,
+                                                        None,
+                                                    );
                                                 }
                                             }
-                                            Ok(())
-                                        });
-                                        if desk.shuffle == ShuffleMode::Endless {
-                                            desk.refresh_endless_queue(None);
-                                            desk.sync_preload();
+                                            desk.state = state;
+                                            desk.updated = desk.state.sampled_at;
+                                            desk.update_dj_song();
+                                            if paused {
+                                                desk.remember_position();
+                                            }
+                                            desk.sync_discord(cx);
+                                            desk.publish_social();
                                         }
-                                    }
-                                    Event::Audience(seed, result) => {
-                                        desk.mix_discovery.audience_requests.remove(&seed);
-                                        if let Ok(matches) = result {
-                                            desk.listener_view.invalidate();
-                                            desk.edit(move |lib| {
-                                                matches.save(seed, &mut lib.taste);
+                                        Event::Ended => desk.next(true),
+                                        Event::Listen(track) => desk.record_listen(track),
+                                        Event::ListeningTime => {
+                                            match profile_playback.save(&mut desk.library) {
+                                                Ok(true) => desk.listener_view.invalidate(),
+                                                Ok(false) => return,
+                                                Err(error) => {
+                                                    eprintln!(
+                                                        "Could not save listening time: {error:#}"
+                                                    );
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                        Event::Blended(old, next) => {
+                                            desk.on_song_blended(old, next)
+                                        }
+                                        Event::Search(id, result) if id == desk.request => {
+                                            desk.apply_search_results(result)
+                                        }
+                                        Event::Artist(key, result) => {
+                                            desk.apply_artist_profile(key, result);
+                                            gpui::App::notify(cx, desk.panes.transport_id());
+                                        }
+                                        Event::Album(key, result) => {
+                                            desk.apply_album_details(key, result, window, cx)
+                                        }
+                                        Event::Lyrics(request, source, result) => {
+                                            desk.lyrics.receive(request, source, result);
+                                            desk.sync_discord(cx);
+                                        }
+                                        Event::Discord(status) => desk.discord_status = status,
+                                        Event::Social(generation, event) => {
+                                            desk.receive_social(generation, event, cx);
+                                        }
+                                        Event::Tempo(id, bpm) => {
+                                            if !desk.library.data.taste.tempos.contains_key(&id) {
+                                                let saved_id = id.clone();
+                                                desk.edit(move |library| {
+                                                    library
+                                                        .taste
+                                                        .tempos
+                                                        .entry(saved_id)
+                                                        .or_insert(bpm);
+                                                    Ok(())
+                                                });
+                                            }
+                                            if desk.shuffle == ShuffleMode::Endless {
+                                                desk.refresh_endless_queue(None);
+                                                desk.sync_preload();
+                                            }
+                                        }
+                                        Event::MixRadio(seed, Ok(tracks)) => {
+                                            let cached: Vec<Track> =
+                                                tracks.iter().take(24).cloned().collect();
+                                            desk.mix_discovery.radio.insert(seed.clone(), tracks);
+                                            desk.edit(move |library| {
+                                                library.taste.radio_cache.insert(seed, cached);
+                                                while library.taste.radio_cache.len() > 18 {
+                                                    if let Some(oldest) = library
+                                                        .taste
+                                                        .radio_cache
+                                                        .keys()
+                                                        .next()
+                                                        .cloned()
+                                                    {
+                                                        library.taste.radio_cache.remove(&oldest);
+                                                    } else {
+                                                        break;
+                                                    }
+                                                }
                                                 Ok(())
                                             });
                                             if desk.shuffle == ShuffleMode::Endless {
@@ -491,213 +443,232 @@ fn run() -> Result<()> {
                                                 desk.sync_preload();
                                             }
                                         }
-                                    }
-                                    Event::MixRadio(seed, Err(_)) => {
-                                        desk.mix_discovery.requested.remove(&seed);
-                                    }
-                                    Event::MixGenres(artist, result) => {
-                                        desk.mix_discovery.genre_requests.remove(&artist);
-                                        if let Ok(genres) = result {
-                                            let needs_recording_lookup = genres.is_empty();
-                                            desk.listener_view.invalidate();
-                                            desk.edit(|library| {
-                                                library.taste.genres.entry(artist).or_insert(genres);
-                                                Ok(())
-                                            });
-                                            if needs_recording_lookup && desk.page == Page::Profile {
-                                                desk.backfill_listener_genres();
-                                            }
-                                            if desk.shuffle == ShuffleMode::Endless {
-                                                desk.refresh_endless_queue(None);
-                                                desk.sync_preload();
+                                        Event::Audience(seed, result) => {
+                                            desk.mix_discovery.audience_requests.remove(&seed);
+                                            if let Ok(matches) = result {
+                                                desk.listener_view.invalidate();
+                                                desk.edit(move |lib| {
+                                                    matches.save(seed, &mut lib.taste);
+                                                    Ok(())
+                                                });
+                                                if desk.shuffle == ShuffleMode::Endless {
+                                                    desk.refresh_endless_queue(None);
+                                                    desk.sync_preload();
+                                                }
                                             }
                                         }
-                                    }
-                                    Event::ListenerGenre(id, result) => desk.receive_listener_genre(id, result),
-                                    Event::Download(track, result) => {
-                                        #[cfg(feature = "profiling")]
-                                        if desk.benchmark {
-                                            println!("{}", json!({"event":"download","id":track.id,
-                                                "error":result.as_ref().err().map(ToString::to_string)}));
+                                        Event::MixRadio(seed, Err(_)) => {
+                                            desk.mix_discovery.requested.remove(&seed);
                                         }
-                                        desk.download_finished(track, result, cx)
+                                        Event::MixGenres(artist, result) => {
+                                            desk.mix_discovery.genre_requests.remove(&artist);
+                                            if let Ok(genres) = result {
+                                                let needs_recording_lookup = genres.is_empty();
+                                                desk.listener_view.invalidate();
+                                                desk.edit(|library| {
+                                                    library
+                                                        .taste
+                                                        .genres
+                                                        .entry(artist)
+                                                        .or_insert(genres);
+                                                    Ok(())
+                                                });
+                                                if needs_recording_lookup
+                                                    && desk.page == Page::Profile
+                                                {
+                                                    desk.backfill_listener_genres();
+                                                }
+                                                if desk.shuffle == ShuffleMode::Endless {
+                                                    desk.refresh_endless_queue(None);
+                                                    desk.sync_preload();
+                                                }
+                                            }
+                                        }
+                                        Event::ListenerGenre(id, result) => {
+                                            desk.receive_listener_genre(id, result)
+                                        }
+                                        Event::Download(track, result) => {
+                                            desk.download_finished(track, result, cx)
+                                        }
+                                        Event::AppUpdate(event) => desk.receive_update(event, cx),
+                                        Event::PlaybackFailed(message) => {
+                                            desk.add_notification_as(
+                                                NotificationKind::Playback,
+                                                message,
+                                            );
+                                            desk.social_playback_failed();
+                                        }
+                                        _ => {}
                                     }
-                                    Event::AppUpdate(event) => desk.receive_update(event, cx),
-                                    Event::PlaybackFailed(message) => {
-                                        desk.add_notification_as(NotificationKind::Playback, message);
-                                        desk.social_playback_failed();
-                                    }
-                                    Event::Bench(line) => {
-                                        desk.bench(&line, window, cx);
-                                        return;
-                                    }
-                                    _ => {}
-                                }
-                                cx.notify();
-                            })
-                            .is_err()
-                        {
-                            break;
+                                    cx.notify();
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
-                    }
-                })
-                .detach();
-                if benchmark {
-                    println!("{}", json!({"event":"ready","pid":std::process::id()}));
-                }
-                let daily_day = library.data.daily.day;
-                let liked_ids = library.data.liked.iter().map(|t| t.id.clone()).collect();
-                let panes = ui::DeskPanes::new(cx);
-                let playback_clock = cx.new(|_| ());
-                let mut desk = Desk {
-                    focus,
-                    search_focus: cx.focus_handle().tab_index(0).tab_stop(true),
-                    page: Page::Home,
-                    history: vec![],
-                    forward: vec![],
-                    search_input: Input::default(),
-                    playlist_input: Input::default(),
-                    listener_name: None,
-                    listener_view: ui::ListenerView::default(),
-                    theme_edit: None,
-                    theme_picker_motion: Default::default(),
-                    theme_row_motion: Default::default(),
-                    theme_motion: Default::default(),
-                    window_border_color: None,
-                    editing_search: false,
-                    dialog: None,
-                    dialog_keys: ui::DialogKeys::new(cx),
-                    featured,
-                    starters,
-                    mixes,
-                    transition_mix: Vec::new(),
-                    daily_day,
-                    mix_discovery,
-                    audience_jobs: mixes::audience::worker(app_catalog.clone(), ui_events_tx.clone()),
-                    mix_jobs: mixes::workers(app_catalog.clone(), ui_events_tx.clone()),
-                    stations,
-                    downloads,
-                    offline_tracks,
-                    pending_downloads: vec![],
-                    download_motion: Default::default(),
-                    notifications: VecDeque::new(),
-                    next_notification_id: 0,
-                    notifications_unread: false,
-                    notification_motion: Default::default(),
-                    app_update: Default::default(),
-                    share_media: None,
-                    last_listened: None,
-                    found: vec![],
-                    found_artists: vec![],
-                    found_albums: vec![],
-                    library,
-                    library_index: Default::default(),
-                    liked_ids,
-                    artists: HashMap::new(),
-                    album_lookup: HashMap::new(),
-                    albums: HashMap::new(),
-                    catalog: app_catalog.clone(),
-                    events_tx: ui_events_tx.clone(),
-                    preload_tx: preload_tx.clone(),
-                    queue: vec![],
-                    upcoming: vec![],
-                    queue_motion: Default::default(),
-                    playback_cycle: vec![],
-                    played: vec![],
-                    context: Page::Home,
-                    shuffle: playback.shuffle,
-                    repeat: playback.repeat,
-                    session_taste: mixes::SessionTaste::default(),
-                    volume: playback.volume.clamp(0., 1.),
-                    audible_volume: playback.audible_volume.clamp(0.01, 1.),
-                    search,
-                    search_query: String::new(),
-                    search_debounce: None,
-                    search_pending: false,
-                    search_failed: false,
-                    search_selection: None,
-                    search_scroll: ScrollHandle::new(),
-                    search_bounds: Cell::new(None),
-                    search_motion: Default::default(),
-                    search_results_at: None,
-                    search_pending_since: None,
-                    progress_display: None,
-                    mini_lyrics_motion: Default::default(),
-                    volume_motion: None,
-                    seek_hover_motion: Default::default(),
-                    dialog_motion: None,
-                    theater_settings_motion: Default::default(),
-                    theater_versions_motion: Default::default(),
-                    request: 0,
-                    notice: String::new(),
-                    feedback: String::new(),
-                    action_notice: None,
-                    player,
-                    state: State::default(),
-                    updated: Instant::now(),
-                    panes,
-                    loaded_ui_fonts: vec![ui_font],
-                    loaded_font_previews: false,
-                    playback_clock,
-                    lyric_tick: None,
-                    transport_tick: None,
-                    covers: Default::default(),
-                    scroll: ScrollHandle::new(),
-                    main_wheel: None,
-                    track_rows_top: [None; 2],
-                    seek_bar: Cell::new(None),
-                    vol_bar: Cell::new(None),
-                    seek_focus: cx.focus_handle().tab_index(0).tab_stop(true),
-                    volume_focus: cx.focus_handle().tab_index(0).tab_stop(true),
-                    drag: None,
-                    settings_slider_drag: None,
-                    drag_seek: None,
-                    seek_preview: None,
-                    sidebar_drag_width: None,
-                    sidebar_motion: None,
-                    sidebar_customizing: false,
-                    sidebar_scroll: Default::default(),
-                    sidebar_reorder: Default::default(),
-                    sidebar_settings_reorder: Default::default(),
-                    home_motion: ui::HomeMotion::default(),
-                    navigation_motion: Default::default(),
-                    settings_tab_changed: None,
-                    lyrics: lyrics::Loader::new(app_catalog.clone(), ui_events_tx.clone()),
-                    discord: None,
-                    discord_status: Default::default(),
-                    discord_lyric_tick: None,
-                    social: Default::default(),
-                    listening_invite_motion: Default::default(),
-                    session_panel_motion: Default::default(),
-                    theater: Default::default(),
-                    settings_section: SettingsSection::Audio,
-                    last_preload: None,
-                    last_warm: None,
-                    hover_warm: None,
-                    benchmark,
-                    benchmark_foreground,
-                };
-                desk.warm_recent_albums();
-                desk.warm_mix_seeds();
-                if !benchmark {
+                    })
+                    .detach();
+                    let daily_day = library.data.daily.day;
+                    let liked_ids = library.data.liked.iter().map(|t| t.id.clone()).collect();
+                    let panes = ui::DeskPanes::new(cx);
+                    let playback_clock = cx.new(|_| ());
+                    let mut desk = Desk {
+                        focus,
+                        search_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+                        page: Page::Home,
+                        history: vec![],
+                        forward: vec![],
+                        search_input: Input::default(),
+                        playlist_input: Input::default(),
+                        listener_name: None,
+                        listener_view: ui::ListenerView::default(),
+                        theme_preset_name: Input::default(),
+                        theme_preset_arrival: None,
+                        theme_reorder: Default::default(),
+                        theme_edit: None,
+                        theme_picker_motion: Default::default(),
+                        theme_row_motion: Default::default(),
+                        theme_motion: Default::default(),
+                        window_border_color: None,
+                        editing_search: false,
+                        dialog: None,
+                        dialog_keys: ui::DialogKeys::new(cx),
+                        featured,
+                        starters,
+                        mixes,
+                        transition_mix: Vec::new(),
+                        daily_day,
+                        mix_discovery,
+                        audience_jobs: mixes::audience::worker(
+                            app_catalog.clone(),
+                            ui_events_tx.clone(),
+                            Event::Audience,
+                        ),
+                        mix_jobs: mixes::workers(app_catalog.clone(), ui_events_tx.clone()),
+                        stations,
+                        downloads,
+                        offline_tracks,
+                        pending_downloads: vec![],
+                        download_motion: Default::default(),
+                        notifications: VecDeque::new(),
+                        next_notification_id: 0,
+                        notifications_unread: false,
+                        notification_motion: Default::default(),
+                        app_update: Default::default(),
+                        share_media: None,
+                        last_listened: None,
+                        found: vec![],
+                        found_artists: vec![],
+                        found_albums: vec![],
+                        library,
+                        library_index: Default::default(),
+                        liked_ids,
+                        artists: HashMap::new(),
+                        album_lookup: HashMap::new(),
+                        albums: HashMap::new(),
+                        catalog: app_catalog.clone(),
+                        events_tx: ui_events_tx.clone(),
+                        preload_tx: preload_tx.clone(),
+                        queue: vec![],
+                        upcoming: vec![],
+                        queue_motion: Default::default(),
+                        playback_cycle: vec![],
+                        played: vec![],
+                        context: Page::Home,
+                        shuffle: playback.shuffle,
+                        repeat: playback.repeat,
+                        session_taste: mixes::SessionTaste::default(),
+                        volume: playback.volume.clamp(0., 1.),
+                        audible_volume: playback.audible_volume.clamp(0.01, 1.),
+                        search,
+                        search_query: String::new(),
+                        search_debounce: None,
+                        search_pending: false,
+                        search_failed: false,
+                        search_selection: None,
+                        search_scroll: ScrollHandle::new(),
+                        search_bounds: Cell::new(None),
+                        search_motion: Default::default(),
+                        search_results_at: None,
+                        search_pending_since: None,
+                        progress_display: None,
+                        mini_lyrics_motion: Default::default(),
+                        volume_motion: None,
+                        seek_hover_motion: Default::default(),
+                        dialog_motion: None,
+                        theater_settings_motion: Default::default(),
+                        theater_versions_motion: Default::default(),
+                        request: 0,
+                        notice: String::new(),
+                        feedback: String::new(),
+                        action_notice: None,
+                        player,
+                        state: State::default(),
+                        updated: Instant::now(),
+                        panes,
+                        loaded_ui_fonts: vec![ui_font],
+                        loaded_font_previews: false,
+                        playback_clock,
+                        lyric_tick: None,
+                        transport_tick: None,
+                        covers: Default::default(),
+                        scroll: ScrollHandle::new(),
+                        main_wheel: None,
+                        track_rows_top: [None; 2],
+                        seek_bar: Cell::new(None),
+                        vol_bar: Cell::new(None),
+                        seek_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+                        volume_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+                        drag: None,
+                        settings_slider_drag: None,
+                        drag_seek: None,
+                        seek_preview: None,
+                        sidebar_drag_width: None,
+                        sidebar_motion: None,
+                        sidebar_customizing: false,
+                        sidebar_scroll: Default::default(),
+                        sidebar_reorder: Default::default(),
+                        sidebar_settings_reorder: Default::default(),
+                        home_motion: ui::HomeMotion::default(),
+                        navigation_motion: Default::default(),
+                        settings_tab_changed: None,
+                        lyrics: lyrics::Loader::new(
+                            app_catalog.clone(),
+                            ui_events_tx.clone(),
+                            Event::Lyrics,
+                        ),
+                        discord: None,
+                        discord_status: Default::default(),
+                        discord_lyric_tick: None,
+                        social: Default::default(),
+                        listening_invite_motion: Default::default(),
+                        session_panel_motion: Default::default(),
+                        theater: Default::default(),
+                        settings_section: SettingsSection::Audio,
+                        last_preload: None,
+                        last_warm: None,
+                        hover_warm: None,
+                    };
+                    desk.warm_recent_albums();
+                    desk.warm_mix_seeds();
                     desk.start_update_checks(cx);
                     desk.start_social(cx);
                     if let Some(magnet) = launch_room {
                         desk.preview_magnet(magnet);
                     }
-                }
+                    desk
+                });
+                let weak = desk.downgrade();
+                window.on_window_should_close(app, move |_, cx| {
+                    let _ = weak.update(cx, |desk, _| desk.remember_position());
+                    true
+                });
                 desk
-            });
-            let weak = desk.downgrade();
-            window.on_window_should_close(app, move |_, cx| {
-                let _ = weak.update(cx, |desk, _| desk.remember_position());
-                true
-            });
-            desk
-        })
-        .expect("open Sona");
-        cx.activate(true);
-    });
+            })
+            .expect("open Sona");
+            cx.activate(true);
+        });
     let _ = finish.send(Message::Quit);
     let _ = worker.join();
     if playback_log.has_pending() {
