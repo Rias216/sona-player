@@ -1,4 +1,7 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+compile_error!("Sona desktop supports Windows and macOS");
 
 mod core;
 #[path = "social/sync.rs"]

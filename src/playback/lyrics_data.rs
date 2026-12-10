@@ -384,11 +384,20 @@ impl Look {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LyricsFont {
+    #[default]
+    Roboto,
+    OriginalMac,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub look: Look,
     pub custom_look: Option<Look>,
+    pub font: LyricsFont,
     pub mini: bool,
     pub reduce_motion: bool,
     pub offset_ms: i32,

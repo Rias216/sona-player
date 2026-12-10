@@ -6,16 +6,17 @@ use anyhow::{Context as _, Result};
 use collections::FxHashMap;
 use derive_more::{Deref, DerefMut};
 use etagere::BucketedAtlasAllocator;
-use metal::Device;
+use metal::{CommandQueue, Device, MTLBlitOption, MTLOrigin, MTLResourceOptions, MTLSize};
 use parking_lot::Mutex;
 use std::borrow::Cow;
 
 pub(crate) struct MetalAtlas(Mutex<MetalAtlasState>);
 
 impl MetalAtlas {
-    pub(crate) fn new(device: Device) -> Self {
+    pub(crate) fn new(device: Device, command_queue: CommandQueue) -> Self {
         MetalAtlas(Mutex::new(MetalAtlasState {
             device: AssertSend(device),
+            command_queue: AssertSend(command_queue),
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             tiles_by_key: Default::default(),
@@ -29,6 +30,7 @@ impl MetalAtlas {
 
 struct MetalAtlasState {
     device: AssertSend<Device>,
+    command_queue: AssertSend<CommandQueue>,
     monochrome_textures: AtlasTextureList<MetalAtlasTexture>,
     polychrome_textures: AtlasTextureList<MetalAtlasTexture>,
     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
@@ -57,11 +59,66 @@ impl PlatformAtlas for MetalAtlas {
         }
     }
 
+    fn replace_image(
+        &self,
+        key: &AtlasKey,
+        size: Size<DevicePixels>,
+        changed: Bounds<DevicePixels>,
+        pixels: &[u8],
+    ) -> Option<AtlasTile> {
+        let lock = self.0.lock();
+        let tile = lock.tiles_by_key.get(key)?;
+        if tile.bounds.size != size {
+            return None;
+        }
+        if !changed.is_empty() {
+            let texture = lock.texture(tile.texture_id);
+            let bytes_per_pixel = usize::from(texture.bytes_per_pixel());
+            let stride = size.width.0 as usize * bytes_per_pixel;
+            let offset = changed.origin.y.0 as usize * stride
+                + changed.origin.x.0 as usize * bytes_per_pixel;
+            let width = changed.size.width.0 as usize;
+            let height = changed.size.height.0 as usize;
+            let length = (height - 1) * stride + width * bytes_per_pixel;
+            let bytes = pixels.get(offset..offset + length)?;
+            let buffer = lock.device.new_buffer_with_data(
+                bytes.as_ptr().cast(),
+                bytes.len() as u64,
+                MTLResourceOptions::StorageModeShared,
+            );
+
+            // Use the draw queue so the copy follows frames still sampling this tile.
+            let command = lock.command_queue.new_command_buffer();
+            let blit = command.new_blit_command_encoder();
+            let origin = tile.bounds.origin + changed.origin;
+            blit.copy_from_buffer_to_texture(
+                &buffer,
+                0,
+                stride as u64,
+                0,
+                MTLSize::new(width as u64, height as u64, 1),
+                &texture.metal_texture,
+                0,
+                0,
+                MTLOrigin {
+                    x: origin.x.into(),
+                    y: origin.y.into(),
+                    z: 0,
+                },
+                MTLBlitOption::None,
+            );
+            blit.end_encoding();
+            command.commit();
+        }
+        Some(tile.clone())
+    }
+
     fn remove(&self, key: &AtlasKey) {
         let mut lock = self.0.lock();
-        let Some(id) = lock.tiles_by_key.get(key).map(|v| v.texture_id) else {
+        let Some(tile) = lock.tiles_by_key.remove(key) else {
             return;
         };
+        let id = tile.texture_id;
 
         let textures = match id.kind {
             AtlasTextureKind::Monochrome => &mut lock.monochrome_textures,
@@ -81,7 +138,6 @@ impl PlatformAtlas for MetalAtlas {
 
             if texture.is_unreferenced() {
                 textures.free_list.push(id.index as usize);
-                lock.tiles_by_key.remove(key);
             } else {
                 *texture_slot = Some(texture);
             }

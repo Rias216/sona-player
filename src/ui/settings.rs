@@ -2799,7 +2799,11 @@ impl Desk {
             .child(Self::settings_group(
                 "DEVICE SYNC",
                 vec![Self::group_row(
-                    "Sync phone and PC",
+                    if cfg!(target_os = "macos") {
+                        "Sync phone and Mac"
+                    } else {
+                        "Sync phone and PC"
+                    },
                     self.device_status(),
                     action_button(
                         "link-phone",
@@ -2864,22 +2868,50 @@ impl Desk {
         let playback_keys: &[(&str, &[&str])] = &[
             ("Play or pause", &["Space"]),
             ("Seek 10 seconds", &["←", "→"]),
-            ("Previous or next track", &["Ctrl", "←", "→"]),
-            ("Adjust volume", &["Ctrl", "↑", "↓"]),
-            ("Mute or unmute", &["Ctrl", "M"]),
+            ("Previous or next track", &[SHORTCUT_KEY, "←", "→"]),
+            ("Adjust volume", &[SHORTCUT_KEY, "↑", "↓"]),
+            (
+                "Mute or unmute",
+                if cfg!(target_os = "macos") {
+                    &[SHORTCUT_KEY, "Shift", "M"]
+                } else {
+                    &[SHORTCUT_KEY, "M"]
+                },
+            ),
             ("Fine adjustment on a focused slider", &["Arrow keys"]),
             ("Larger step on a focused slider", &["PgUp / PgDn"]),
             ("Minimum or maximum on a focused slider", &["Home / End"]),
         ];
         let nav_keys: &[(&str, &[&str])] = &[
-            ("Quick search", &["Ctrl", "K"]),
-            ("Open settings", &["Ctrl", ","]),
-            ("Show keyboard shortcuts", &["Ctrl", "/"]),
-            ("Create new playlist", &["Ctrl", "N"]),
-            ("Navigate back / forward", &["Alt", "←", "→"]),
-            ("Lyrics theater", &["Ctrl", "Shift", "L"]),
-            ("Open or close Queue", &["Ctrl", "Shift", "Q"]),
-            ("Toggle fullscreen", &["F11"]),
+            ("Quick search", &[SHORTCUT_KEY, "K"]),
+            ("Open settings", &[SHORTCUT_KEY, ","]),
+            ("Show keyboard shortcuts", &[SHORTCUT_KEY, "/"]),
+            ("Create new playlist", &[SHORTCUT_KEY, "N"]),
+            (
+                "Navigate back / forward",
+                &[
+                    if cfg!(target_os = "macos") {
+                        "Option"
+                    } else {
+                        "Alt"
+                    },
+                    "←",
+                    "→",
+                ],
+            ),
+            ("Lyrics theater", &[SHORTCUT_KEY, "Shift", "L"]),
+            (
+                "Open or close Queue",
+                &[SHORTCUT_KEY, "Shift", QUEUE_SHORTCUT],
+            ),
+            (
+                "Toggle fullscreen",
+                if cfg!(target_os = "macos") {
+                    &["Control", SHORTCUT_KEY, "F"]
+                } else {
+                    &["F11"]
+                },
+            ),
         ];
         let rows = |list: &[(&'static str, &[&'static str])]| -> Vec<AnyElement> {
             list.iter()

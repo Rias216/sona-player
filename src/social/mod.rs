@@ -368,6 +368,7 @@ impl Social {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn protect(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     use windows::{
         Win32::{
@@ -421,6 +422,48 @@ fn protect(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn protect(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
+    use std::ffi::{CString, c_char};
+
+    unsafe extern "C" {
+        fn sona_store_identity(account: *const c_char, secret: *const u8) -> i32;
+        fn sona_read_identity(account: *const c_char, secret: *mut u8) -> i32;
+    }
+
+    const PREFIX: &str = "macos-keychain-v1:";
+    if encrypt {
+        use ring::rand::{SecureRandom, SystemRandom};
+        ensure!(bytes.len() == 32, "Invalid Friends identity");
+        let mut id = [0; 16];
+        SystemRandom::new()
+            .fill(&mut id)
+            .map_err(|_| anyhow::anyhow!("Generating the Keychain account ID failed"))?;
+        let account = CString::new(format!("{PREFIX}{:032x}", u128::from_be_bytes(id)))?;
+        let status = unsafe { sona_store_identity(account.as_ptr(), bytes.as_ptr()) };
+        ensure!(
+            status == 0,
+            "Saving the Friends identity to Keychain failed (status {status})"
+        );
+        Ok(account.into_bytes())
+    } else {
+        let account = std::str::from_utf8(bytes)?;
+        let id = account.strip_prefix(PREFIX).unwrap_or_default();
+        ensure!(
+            id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid Keychain reference for the Friends identity"
+        );
+        let account = CString::new(account)?;
+        let mut secret = vec![0; 32];
+        let status = unsafe { sona_read_identity(account.as_ptr(), secret.as_mut_ptr()) };
+        ensure!(
+            status == 0,
+            "Reading the Friends identity from Keychain failed (status {status})"
+        );
+        Ok(secret)
+    }
+}
+
 impl Desk {
     fn report_room_event(&mut self, message: &'static str) {
         crate::core::compatibility::append_log(&format!(
@@ -441,10 +484,18 @@ impl Desk {
     pub(crate) fn set_social_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if enabled && self.library.data.social.identity.is_empty() {
             let keys = Keys::generate();
-            let Ok(identity) = protect(keys.secret_key().as_secret_bytes(), true) else {
-                self.social.error = Some("Windows couldn’t save your Friends identity.");
-                cx.notify();
-                return;
+            let identity = match protect(keys.secret_key().as_secret_bytes(), true) {
+                Ok(identity) => identity,
+                Err(error) => {
+                    crate::core::compatibility::append_log(&format!(
+                        "Saving Friends identity: {error:#}"
+                    ));
+                    self.social.error = Some(
+                        "Sona couldn’t save your Friends identity. Check the Sona log for details.",
+                    );
+                    cx.notify();
+                    return;
+                }
             };
             if self
                 .edit(move |library| {

@@ -881,7 +881,7 @@ pub struct Window {
     next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     pub(crate) animate_interactive_styles: bool,
     pub(crate) interactive_colors_immediate: bool,
-    animation_frame_views: RefCell<FxHashSet<EntityId>>,
+    animation_frame_views: RefCell<FxHashSet<Option<EntityId>>>,
     pointer_events_disabled: bool,
     pub(crate) dirty_views: FxHashSet<EntityId>,
     focus_listeners: SubscriberSet<(), AnyWindowFocusListener>,
@@ -1842,11 +1842,15 @@ impl Window {
     ///
     /// If called from within a view, it will notify that view on the next frame. Otherwise, it will refresh the entire window.
     pub fn request_animation_frame(&self) {
-        let entity = self.current_view();
+        let entity = self.rendered_entity_stack.last().copied();
         if self.animation_frame_views.borrow_mut().insert(entity) {
             self.on_next_frame(move |window, cx| {
                 window.animation_frame_views.borrow_mut().remove(&entity);
-                cx.notify(entity);
+                if let Some(entity) = entity {
+                    cx.notify(entity);
+                } else {
+                    window.refresh();
+                }
             });
         }
     }
@@ -3484,7 +3488,7 @@ impl Window {
     }
 
     /// Paints the current pixels of a streaming image under a stable atlas identity.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub fn paint_streaming_image(
         &mut self,
         bounds: Bounds<Pixels>,
@@ -3499,7 +3503,7 @@ impl Window {
 
     /// Updates the existing atlas tile and schedules a paint of its changed pixels.
     /// Returns false when the image needs to be placed by the regular paint phase.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub fn update_streaming_image(
         &self,
         image_id: ImageId,
@@ -3514,19 +3518,34 @@ impl Window {
         let Some(tile) = self.sprite_atlas.replace_image(&key, size, changed, pixels) else {
             return false;
         };
-        let (visible, damage) = self.rendered_frame.scene.damage_for_image(&tile, changed);
-        if !matches!(damage, crate::SceneDamage::None) {
+        #[cfg(target_os = "windows")]
+        let (visible, needs_present) = {
+            let (visible, damage) = self.rendered_frame.scene.damage_for_image(&tile, changed);
             self.frame_damage.set(self.frame_damage.get().union(damage));
-            if self.invalidator.not_drawing() {
-                self.needs_present.set(true);
-                self.invalidator.request_frame();
-            }
+            (visible, !matches!(damage, crate::SceneDamage::None))
+        };
+        #[cfg(target_os = "macos")]
+        let (visible, needs_present) = {
+            let visible = self
+                .rendered_frame
+                .scene
+                .polychrome_sprites
+                .iter()
+                .any(|sprite| {
+                    sprite.tile == tile
+                        && !sprite.bounds.intersect(&sprite.content_mask.bounds).is_empty()
+                });
+            (visible, visible && !changed.is_empty())
+        };
+        if needs_present && self.invalidator.not_drawing() {
+            self.needs_present.set(true);
+            self.invalidator.request_frame();
         }
         visible
     }
 
-    /// Whether Windows has minimized this window.
-    #[cfg(target_os = "windows")]
+    /// Whether the window is minimized.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub fn is_minimized(&self) -> bool {
         self.platform_window.is_minimized()
     }
@@ -5064,7 +5083,7 @@ impl Window {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn changed_image_pixels(
     pixels: &[u8],
     previous: Option<&[u8]>,

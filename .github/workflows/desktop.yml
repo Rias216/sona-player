@@ -1,0 +1,286 @@
+name: Desktop
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            arch: x86_64
+          - name: macOS Intel
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            arch: x86_64
+          - name: macOS Apple Silicon
+            runner: macos-15
+            target: aarch64-apple-darwin
+            arch: arm64
+    env:
+      CARGO_TERM_COLOR: always
+      SONA_TARGET: ${{ matrix.target }}
+      SONA_ARCH: ${{ matrix.arch }}
+      SONA_NO_DIALOG: 1
+      SONA_COMPAT_ALLOW_NO_GPU: 1
+      SONA_COMPAT_ALLOW_NO_AUDIO: 1
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust target
+        shell: pwsh
+        run: |
+          rustup show active-toolchain
+          rustup target add $env:SONA_TARGET
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+              $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+              $package = $metadata.packages | Where-Object name -eq 'sona'
+              $version = $package.metadata.'release-version' ?? $package.version
+              if ($env:GITHUB_REF_NAME -cne "v$version") { throw "Expected tag v$version." }
+          }
+
+      - name: Locate Windows SDK tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin'
+          $fxc = Get-ChildItem -LiteralPath $sdk -Directory | Sort-Object Name -Descending | ForEach-Object {
+              $candidate = Join-Path $_.FullName 'x64/fxc.exe'
+              if (Test-Path -LiteralPath $candidate) { $candidate }
+          } | Select-Object -First 1
+          if (-not $fxc) { throw 'Windows SDK fxc.exe was not found.' }
+          "GPUI_FXC_PATH=$fxc" >> $env:GITHUB_ENV
+
+      - name: Install Inno Setup 6
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install innosetup --version=6.7.1 --no-progress -y
+
+      - name: Select Xcode and prepare a test Keychain
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          test "$(uname -m)" = "$SONA_ARCH"
+          xcode=/Applications/Xcode_16.4.app/Contents/Developer
+          sudo xcode-select --switch "$xcode"
+          xcrun --find metal
+          xcrun --find metallib
+          sdk=$(xcrun --sdk macosx --show-sdk-path)
+          keychain="$RUNNER_TEMP/sona-test.keychain-db"
+          password=$(openssl rand -hex 32)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -l -u -t 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security default-keychain -d user -s "$keychain"
+          {
+            echo 'CARGO_BUILD_JOBS=2'
+            echo "SDKROOT=$sdk"
+            echo "LIBCLANG_PATH=$xcode/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+            echo "BINDGEN_EXTRA_CLANG_ARGS=-isysroot $sdk"
+          } >> "$GITHUB_ENV"
+
+      - name: Import Apple release signing credentials
+        if: runner.os == 'macOS' && github.ref_type == 'tag'
+        shell: bash
+        env:
+          CERTIFICATE: ${{ secrets.SONA_MACOS_CERTIFICATE_P12 }}
+          CERT_PASSWORD: ${{ secrets.SONA_MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.SONA_MACOS_APPLE_ID }}
+          APP_PASSWORD: ${{ secrets.SONA_MACOS_APP_PASSWORD }}
+          TEAM_ID: ${{ secrets.SONA_MACOS_TEAM_ID }}
+        run: |
+          if [[ -z "$CERTIFICATE$CERT_PASSWORD$APPLE_ID$APP_PASSWORD$TEAM_ID" ]]; then
+            echo '::notice::Using an ad-hoc signature for this disk image.'
+            exit 0
+          fi
+          : "${CERTIFICATE:?missing certificate}" "${CERT_PASSWORD:?missing certificate password}"
+          : "${APPLE_ID:?missing Apple ID}" "${APP_PASSWORD:?missing app password}" "${TEAM_ID:?missing team ID}"
+          keychain="$RUNNER_TEMP/sona-signing.keychain-db"
+          password=$(openssl rand -hex 32)
+          certificate="$RUNNER_TEMP/sona-signing.p12"
+          trap 'rm -f "$certificate"' EXIT
+          printf '%s' "$CERTIFICATE" | base64 -D > "$certificate"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -l -u -t 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$certificate" -P "$CERT_PASSWORD" -k "$keychain" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" "$RUNNER_TEMP/sona-test.keychain-db"
+          identity=$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ {print $2; exit}')
+          test -n "$identity"
+          xcrun notarytool store-credentials sona-notary --keychain "$keychain" --apple-id "$APPLE_ID" --team-id "$TEAM_ID" --password "$APP_PASSWORD"
+          {
+            echo "SONA_MACOS_SIGN_IDENTITY=$identity"
+            echo "SONA_MACOS_NOTARY_KEYCHAIN=$keychain"
+            echo 'SONA_MACOS_NOTARY_PROFILE=sona-notary'
+          } >> "$GITHUB_ENV"
+
+      - name: Package Windows installer and portable ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          SONA_UPDATE_KEY_PKCS8: ${{ github.ref_type == 'tag' && secrets.SONA_UPDATE_KEY_PKCS8 || '' }}
+        run: |
+          $feed = if ($env:SONA_UPDATE_KEY_PKCS8) { "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/latest.json" } else { '' }
+          ./scripts/package.ps1 -UpdateUrl $feed -ReleaseTag $env:GITHUB_REF_NAME -OutDir dist/release
+
+      - name: Package macOS app and disk image
+        if: runner.os == 'macOS'
+        shell: pwsh
+        env:
+          SONA_UPDATE_KEY_PKCS8: ${{ github.ref_type == 'tag' && secrets.SONA_UPDATE_KEY_PKCS8 || '' }}
+        run: ./scripts/package-macos.ps1 -Target $env:SONA_TARGET -ReleaseTag $env:GITHUB_REF_NAME -OutDir dist/release
+
+      - name: Smoke-test Windows packages
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = (Get-ChildItem dist/release -Filter '*-win64.zip').FullName
+          $unpacked = Join-Path $env:RUNNER_TEMP 'sona-portable'
+          Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
+          $binary = Join-Path $unpacked 'sona.exe'
+          $env:SONA_DATA_DIR = Join-Path $env:RUNNER_TEMP 'sona-data'
+          $env:SONA_COMPAT_REPORT = Join-Path $env:RUNNER_TEMP 'sona-compat.json'
+          $result = Start-Process -FilePath $binary -ArgumentList '--compat-check' -Wait -PassThru
+          $report = Get-Content -LiteralPath $env:SONA_COMPAT_REPORT -Raw
+          Write-Host $report
+          if ($result.ExitCode -ne 0) { exit $result.ExitCode }
+          $direct3d = ($report | ConvertFrom-Json).checks | Where-Object name -eq direct3d
+          if ($direct3d.status -eq 'pass') {
+              $setup = (Get-ChildItem dist/release -Filter '*-win64-setup.exe').FullName
+              $installed = Join-Path $env:RUNNER_TEMP 'sona-installed'
+              $installArgs = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/DIR=`"$installed`""
+              $result = Start-Process -FilePath $setup -ArgumentList $installArgs -Wait -PassThru
+              if ($result.ExitCode -ne 0) { exit $result.ExitCode }
+              if ((Get-FileHash (Join-Path $installed 'sona.exe')).Hash -ne (Get-FileHash $binary).Hash) {
+                  throw 'The Windows installer and portable ZIP contain different executables.'
+              }
+          } else {
+              Write-Host '::notice::Skipping the installer smoke test because this runner has no supported Direct3D device.'
+          }
+
+      - name: Smoke-test macOS disk image
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          images=(dist/release/*.dmg)
+          mount=$(mktemp -d "$RUNNER_TEMP/sona-mount.XXXXXX")
+          hdiutil attach "${images[0]}" -readonly -nobrowse -mountpoint "$mount"
+          trap 'hdiutil detach "$mount"' EXIT
+          app="$mount/Sona.app"
+          binary="$app/Contents/MacOS/sona"
+          test "$(readlink "$mount/Applications")" = /Applications
+          codesign --verify --strict "$app"
+          test "$(lipo -archs "$binary")" = "$SONA_ARCH"
+          bundle_minimum=$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")
+          binary_minimum=$(xcrun vtool -show-build "$binary" | awk '$1 == "minos" {print $2}')
+          test "$bundle_minimum" = 13.0
+          test "$binary_minimum" = "$bundle_minimum"
+          export SONA_DATA_DIR="$RUNNER_TEMP/sona-data"
+          export SONA_COMPAT_REPORT="$RUNNER_TEMP/sona-compat.json"
+          "$binary" --version
+          "$binary" --compat-check
+
+      - name: Run desktop tests
+        shell: pwsh
+        run: |
+          $report = Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'sona-compat.json') -Raw | ConvertFrom-Json
+          $arguments = @('--test-threads=1')
+          if (($report.checks | Where-Object name -eq audio_endpoint).status -eq 'warn') {
+              Write-Host '::notice::Skipping the two player fixtures that require an audio endpoint.'
+              $arguments += '--skip', 'player_fixture_play_seek_pause_and_resume', '--skip', 'player_adopts_preloaded_prepared_and_standby_on_track_switch'
+          }
+          cargo test --release --locked --target $env:SONA_TARGET -- @arguments
+          exit $LASTEXITCODE
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sona-${{ matrix.target }}
+          path: dist/release/*
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: sona-*
+          path: release
+          merge-multiple: true
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          shopt -s nullglob
+          version=${GITHUB_REF_NAME#v}
+          installer="Sona-$version-win64-setup.exe"
+          portable="Sona-$version-win64.zip"
+          test -f "release/$installer"
+          test -f "release/$portable"
+          test -f "release/Sona-$version-macos-x86_64.dmg"
+          test -f "release/Sona-$version-macos-arm64.dmg"
+          files=(release/*)
+
+          # A draft can carry packages signed by the original, non-exportable Windows key.
+          existing=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" \
+            | jq -c --arg tag "$GITHUB_REF_NAME" '.[][] | select(.tag_name == $tag)')
+          staged_windows=false
+          if [[ -n "$existing" ]]; then
+            commit=$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)
+            jq -e --arg commit "$commit" '.draft and .target_commitish == $commit' <<< "$existing" > /dev/null
+            if jq -e --arg installer "$installer" --arg portable "$portable" \
+                '[.assets[] | select(.state == "uploaded") | .name] | contains([$installer, $portable, "latest.json"])' \
+                <<< "$existing" > /dev/null; then
+              staged_windows=true
+              files=(release/*.dmg release/latest-macos-*.json)
+            fi
+          fi
+
+          # The latest release must continue serving the manifests used by installed copies.
+          latest=$(gh release list --exclude-drafts --exclude-pre-releases --json isLatest,tagName \
+            --jq '.[] | select(.isLatest) | .tagName')
+          if [[ -n "$latest" ]]; then
+            manifests=$(gh release view "$latest" --json assets --jq '.assets[].name | select(test("^latest(-macos-(arm64|x86_64))?[.]json$"))')
+            for name in $manifests; do
+              if [[ "$name" == latest.json && "$staged_windows" == true ]]; then continue; fi
+              if [[ ! -f "release/$name" ]]; then
+                echo "::error::The current update channel requires $name. Sign the release packages before publishing."
+                exit 1
+              fi
+            done
+          fi
+          if [[ -n "$existing" ]]; then
+            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
+            gh release edit "$GITHUB_REF_NAME" --draft=false --latest
+          else
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" --verify-tag --generate-notes --title "Sona $version"
+          fi

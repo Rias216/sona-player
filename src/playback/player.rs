@@ -1,7 +1,9 @@
 pub use super::dsp::track_gain_for;
 use super::{
-    audio::{Audio, AudioEvent, WarmPlayer},
-    engine::{AudioEngine, EngineEvent, PreparedAudio, TrackDecoder, Waveform, ensure_com_mta},
+    audio::{Audio, AudioEvent, AudioThread, PlaybackState, WarmPlayer},
+    engine::{
+        AudioEngine, EngineEvent, PreparedAudio, TrackDecoder, Waveform, initialize_decoder_thread,
+    },
     stream::{ActiveStream, Request, Resolver, Stream},
 };
 use crate::{
@@ -27,10 +29,6 @@ use std::{
     time::{Duration, Instant},
 };
 use url::Url;
-use windows::{
-    Media::Playback::MediaPlaybackState,
-    Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
-};
 
 pub enum Message {
     Play(Track),
@@ -472,7 +470,7 @@ impl Player {
                 }
             }
             Backend::Media(audio) => {
-                audio.player.SetVolume(self.effective_media_volume())?;
+                audio.set_volume(self.effective_media_volume())?;
             }
             Backend::None => {}
         }
@@ -549,8 +547,8 @@ impl Player {
             }
             Backend::Media(audio) => {
                 if async_dispose {
-                    let _ = audio.player.SetVolume(0.0);
-                    let _ = audio.player.Pause();
+                    let _ = audio.set_volume(0.0);
+                    let _ = audio.pause();
                     let _ = self.disposal.send(Dispose::Audio(audio));
                 } else {
                     drop(audio);
@@ -570,7 +568,7 @@ impl Player {
                 self.resolver.release_token(tok);
             }
             if async_dispose {
-                let _ = sb.audio.player.SetVolume(0.0);
+                let _ = sb.audio.set_volume(0.0);
                 let _ = self.disposal.send(Dispose::Audio(sb.audio));
             } else {
                 drop(sb.audio);
@@ -1018,9 +1016,9 @@ impl Player {
         if !self.opened {
             return Ok(());
         }
-        let state = audio.session.PlaybackState()?;
+        let state = audio.state()?;
         match state {
-            MediaPlaybackState::Playing => {
+            PlaybackState::Playing => {
                 self.read_clock();
                 if self.state.status != "Playing" {
                     self.advanced = Some((Instant::now(), self.state.position));
@@ -1030,14 +1028,14 @@ impl Player {
                 self.maybe_start_preload();
                 self.room_became_playable()?;
             }
-            MediaPlaybackState::Paused if !self.want_playing || self.state.playing => {
+            PlaybackState::Paused if !self.want_playing || self.state.playing => {
                 self.read_clock();
                 self.want_playing = false;
                 if self.state.status != "Paused" {
                     self.status("Paused", Some(Timeout::Paused));
                 }
             }
-            MediaPlaybackState::Buffering => {
+            PlaybackState::Buffering => {
                 self.read_clock();
                 if self.state.status != "Buffering" {
                     self.status("Buffering", Some(Timeout::Opening));
@@ -1063,10 +1061,10 @@ impl Player {
                 }
                 if self.state.position > 0. {
                     audio.seek(self.state.position.min(self.state.duration))?;
-                    audio.player.Play()?;
+                    audio.play()?;
                 } else {
                     if !self.autoplay && self.want_playing {
-                        audio.player.Play()?;
+                        audio.play()?;
                     }
                     self.sync_playback_state()?;
                 }
@@ -1409,9 +1407,9 @@ impl Player {
                     self.want_playing = true;
                     let eff = self.effective_media_volume();
                     if let Backend::Media(audio) = &self.backend {
-                        audio.player.SetVolume(eff)?;
+                        audio.set_volume(eff)?;
                         if self.opened {
-                            audio.player.Play()?;
+                            audio.play()?;
                             self.sync_playback_state()?;
                             if !self.state.playing && self.state.status != "Buffering" {
                                 self.status("Loading", Some(Timeout::Opening));
@@ -1688,10 +1686,10 @@ impl Player {
                         Backend::Media(audio) => {
                             self.want_playing = !self.want_playing;
                             if self.want_playing {
-                                audio.player.Play()?;
+                                audio.play()?;
                                 self.status("Loading", Some(Timeout::Opening));
                             } else {
-                                audio.player.Pause()?;
+                                audio.pause()?;
                                 self.read_clock();
                                 self.status("Paused", Some(Timeout::Paused));
                             }
@@ -1951,14 +1949,16 @@ fn run_player(
     tx: Sender<Message>,
     rx: Receiver<Message>,
 ) {
-    let init = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
-    if let Err(error) = init {
-        let _ = ui.send_blocking(Event::Player(State {
-            status: format!("Could not initialize Windows audio: {error}"),
-            ..State::default()
-        }));
-        return;
-    }
+    let _audio_thread = match AudioThread::new() {
+        Ok(thread) => thread,
+        Err(error) => {
+            let _ = ui.send_blocking(Event::Player(State {
+                status: format!("Could not initialize native audio: {error}"),
+                ..State::default()
+            }));
+            return;
+        }
+    };
     let (resolve, jobs) = mpsc::channel::<(u64, Request)>();
     let (preload_tx, preload_jobs) = mpsc::channel::<PreloadJob>();
     let (warm_tx, warm_jobs) = mpsc::channel::<String>();
@@ -1988,12 +1988,12 @@ fn run_player(
         }
     });
 
-    // WASAPI and Media Foundation can initialize while the UI opens.
+    // Native audio can initialize while the UI opens.
     let engine = AudioEngine::start(tx.clone()).ok().map(Arc::new);
 
-    // Dedicated MTA thread to close discarded MediaPlayers without stalling playback switches.
+    // Dedicated thread to close discarded players without stalling playback switches.
     let disposal_handle = thread::spawn(move || {
-        let init = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        let _audio_thread = AudioThread::new().ok();
         while let Ok(item) = disposal_rx.recv() {
             match item {
                 Dispose::Audio(audio) => drop(audio),
@@ -2001,9 +2001,6 @@ fn run_player(
                     let _ = ack.send(());
                 }
             }
-        }
-        if init.is_ok() {
-            unsafe { RoUninitialize() };
         }
     });
 
@@ -2038,7 +2035,7 @@ fn run_player(
     let warm_prepared = prepared_cache.clone();
     let warm_engine = engine.clone();
     thread::spawn(move || {
-        ensure_com_mta();
+        initialize_decoder_thread();
         warm_resolver.warm_up();
         while let Ok(mut id) = warm_jobs.recv() {
             while let Ok(next_id) = warm_jobs.try_recv() {
@@ -2056,7 +2053,7 @@ fn run_player(
     let search_prepared = prepared_cache.clone();
     let search_engine = engine.clone();
     thread::spawn(move || {
-        ensure_com_mta();
+        initialize_decoder_thread();
         while let Ok(ids) = search_warm_jobs.recv_blocking() {
             for id in ids {
                 // An edit replaces the pending batch, including when the field is cleared.
@@ -2083,7 +2080,7 @@ fn run_player(
     let preload_prepared = prepared_cache.clone();
     let preload_engine = engine.clone();
     thread::spawn(move || {
-        ensure_com_mta();
+        initialize_decoder_thread();
         while let Ok(job) = preload_jobs.recv() {
             let PreloadJob {
                 sequence: seq,
@@ -2195,7 +2192,6 @@ fn run_player(
 
     player.run(rx);
     let _ = disposal_handle.join();
-    unsafe { RoUninitialize() };
 }
 
 #[cfg(test)]
@@ -2373,7 +2369,7 @@ mod tests {
         let prepared_cache = Arc::new(PreparedCache::new());
         let engine = AudioEngine::start(tx.clone()).ok().map(Arc::new);
         let disposal_handle = thread::spawn(move || {
-            let init = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+            let _audio_thread = AudioThread::new().ok();
             while let Ok(item) = disposal_rx.recv() {
                 match item {
                     Dispose::Audio(audio) => drop(audio),
@@ -2381,9 +2377,6 @@ mod tests {
                         let _ = ack.send(());
                     }
                 }
-            }
-            if init.is_ok() {
-                unsafe { RoUninitialize() };
             }
         });
         let player = Player {
@@ -2438,10 +2431,9 @@ mod tests {
             fixture: Some(url_a),
         };
         let worker = thread::spawn(move || {
-            unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.unwrap();
+            let _audio_thread = AudioThread::new().unwrap();
             player.run(rx);
             let _ = disposal_handle.join();
-            unsafe { RoUninitialize() };
         });
 
         let wait_until = |pred: &dyn Fn(&State) -> bool| {

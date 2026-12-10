@@ -29,7 +29,7 @@ pub struct TheaterState {
     pub settings_tab: TheaterSettingsTab,
     pub settings_scroll: gpui::ScrollHandle,
     pub number_edit: Option<TheaterNumberEdit>,
-    pub shaped_layout: Option<(gpui::Pixels, gpui::Pixels)>,
+    pub shaped_layout: Option<(gpui::Pixels, gpui::Pixels, LyricsFont)>,
     pub shaped_version: Option<Arc<Version>>,
     pub shaped_lines: HashMap<usize, ShapedLyric>,
     pub shaped_offsets: Option<std::rc::Rc<[gpui::Pixels]>>,

@@ -18,7 +18,7 @@ License 1.1. The license texts are in `assets/fonts` and must accompany redistri
 | Font | Files |
 | --- | --- |
 | Inter | `assets/fonts/inter_otf`, `assets/fonts/inter_ttf`, `assets/fonts/OFL-Inter.txt` |
-| Roboto | `assets/fonts/Roboto-*.ttf`, `assets/fonts/OFL-Roboto.txt` |
+| Roboto | `assets/fonts/Roboto-Variable.ttf`, `assets/fonts/roboto_ttf/` (static instances of the bundled variable font), `assets/fonts/OFL-Roboto.txt` |
 | Figtree | `assets/fonts/figtree_ttf`, `OFL.txt` |
 | Geist | `assets/fonts/geist_otf`, `OFL.txt` |
 | Instrument Sans | `assets/fonts/instrument_ttf`, `OFL.txt` |
@@ -46,6 +46,9 @@ Sona uses Windows system components (Direct3D 11, DirectComposition, DirectWrite
 WASAPI, Media Foundation, WinRT and Windows cryptographic primitives). These are part of
 Windows and are not redistributed with Sona. The Windows SDK is used only at
 build time; no SDK files are shipped.
+
+On macOS, Sona links the system AppKit, Metal, Core Audio, Audio Toolbox,
+AVFoundation, and Security frameworks. Xcode and its SDK are used at build time.
 
 ## Artwork and demo content
 

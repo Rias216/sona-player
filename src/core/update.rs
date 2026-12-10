@@ -5,21 +5,52 @@ use ring::{digest, signature};
 use semver::Version;
 use serde::Deserialize;
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{Read, Write},
-    os::windows::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
+    path::Path,
     process::Command,
     time::Duration,
 };
 use tempfile::TempPath;
 use url::Url;
 
+#[cfg(target_os = "windows")]
+use std::{os::windows::fs::OpenOptionsExt, path::PathBuf};
+
 const FEED_URL: Option<&str> = option_env!("SONA_UPDATE_URL");
 const PUBLIC_KEY: Option<&str> = option_env!("SONA_UPDATE_PUBLIC_KEY");
 const MANIFEST_LIMIT: u64 = 8192;
 const SETUP_LIMIT: u64 = 128 * 1024 * 1024;
 const SETUP_PREFIX: &str = "sona-update-";
+const PACKAGE_EXTENSION: &str = if cfg!(target_os = "macos") {
+    ".dmg"
+} else {
+    ".exe"
+};
+
+pub(crate) const INSTALL_ACTION: &str = if cfg!(target_os = "macos") {
+    "Open Disk Image"
+} else {
+    "Restart Sona"
+};
+pub(crate) const UPDATE_READY: &str = if cfg!(target_os = "macos") {
+    "Update ready. Open the disk image from Notifications"
+} else {
+    "Update ready. Restart Sona from Notifications"
+};
+
+fn package_name(version: &Version) -> String {
+    if cfg!(target_os = "macos") {
+        let arch = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "x86_64"
+        };
+        format!("Sona-{version}-macos-{arch}.dmg")
+    } else {
+        format!("Sona-{version}-win64-setup.exe")
+    }
+}
 
 #[derive(Deserialize)]
 struct SignedManifest {
@@ -125,7 +156,7 @@ pub(crate) fn check(net: &NetClient) -> Result<Option<Release>> {
         .map_err(|_| anyhow::anyhow!("Invalid update hash"))?;
     let url = match url {
         Some(url) => url,
-        None => feed.join(&format!("Sona-{version}-win64-setup.exe"))?,
+        None => feed.join(&package_name(&version))?,
     };
     ensure!(
         url.scheme() == "https" || (feed.scheme() == "http" && url.origin() == feed.origin()),
@@ -149,7 +180,7 @@ pub(crate) fn download(
     remove_old_installers(&dir);
     let mut installer = tempfile::Builder::new()
         .prefix(SETUP_PREFIX)
-        .suffix(".exe")
+        .suffix(PACKAGE_EXTENSION)
         .tempfile_in(&dir)?;
     let response = net.get_stream(release.url.as_str(), None)?;
     ensure!(
@@ -199,7 +230,7 @@ fn remove_old_installers(dir: &Path) {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name.starts_with(SETUP_PREFIX)
-            && name.ends_with(".exe")
+            && name.ends_with(PACKAGE_EXTENSION)
             && entry
                 .metadata()
                 .ok()
@@ -213,28 +244,13 @@ fn remove_old_installers(dir: &Path) {
 }
 
 impl Staged {
-    pub fn launch(&mut self) -> Result<()> {
-        let executable = std::env::current_exe()?;
-        ensure!(
-            executable
-                .file_name()
-                .is_some_and(|name| name.eq_ignore_ascii_case("sona.exe")),
-            "The running application must be named sona.exe"
-        );
-        let folder = executable.parent().context("Sona folder is missing")?;
-        let log = crate::core::compatibility::log_path()
-            .context("Sona log location is missing")?
-            .with_file_name("update-setup.log");
-        if let Some(parent) = log.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        // Deny writes and deletes through process creation so the launched file
-        // is the file whose contents were verified.
-        let mut file = OpenOptions::new()
-            .read(true)
-            .share_mode(1)
-            .open(&self.installer)?;
+    fn verified_file(&self) -> Result<File> {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        // Deny writes and deletes through process creation on Windows.
+        #[cfg(target_os = "windows")]
+        options.share_mode(1);
+        let mut file = options.open(&self.installer)?;
         let mut hasher = digest::Context::new(&digest::SHA256);
         let mut reader = (&mut file).take(self.release.size + 1);
         let mut buffer = vec![0; 64 * 1024];
@@ -251,6 +267,27 @@ impl Staged {
             size == self.release.size && hasher.finish().as_ref() == self.release.hash,
             "Staged update failed verification"
         );
+        Ok(file)
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn launch(&mut self) -> Result<()> {
+        let executable = std::env::current_exe()?;
+        ensure!(
+            executable
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("sona.exe")),
+            "The running application must be named sona.exe"
+        );
+        let folder = executable.parent().context("Sona folder is missing")?;
+        let log = crate::core::compatibility::log_path()
+            .context("Sona log location is missing")?
+            .with_file_name("update-setup.log");
+        if let Some(parent) = log.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let _verified = self.verified_file()?;
         Command::new(Path::new(&self.installer))
             .arg("/VERYSILENT")
             .arg("/SP-")
@@ -264,8 +301,21 @@ impl Staged {
         self.installer.disable_cleanup(true);
         Ok(())
     }
+
+    #[cfg(target_os = "macos")]
+    pub fn launch(&mut self) -> Result<()> {
+        let _verified = self.verified_file()?;
+        let status = Command::new("/usr/bin/open")
+            .arg(Path::new(&self.installer))
+            .status()
+            .context("Could not open the Sona disk image")?;
+        ensure!(status.success(), "Could not open the Sona disk image");
+        self.installer.disable_cleanup(true);
+        Ok(())
+    }
 }
 
+#[cfg(target_os = "windows")]
 fn path_argument(prefix: &str, path: &Path) -> PathBuf {
     let mut argument = std::ffi::OsString::from(prefix);
     argument.push(path);

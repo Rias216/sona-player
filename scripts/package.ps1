@@ -11,6 +11,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'update-manifest.ps1')
 $root = Split-Path -Parent $PSScriptRoot
 $target = 'x86_64-pc-windows-msvc'
 $targetDir = Join-Path $root 'target'
@@ -21,6 +22,7 @@ if ($OutDir) { $dist = $ExecutionContext.SessionState.Path.GetUnresolvedProvider
 $updateKeyName = 'Sona Update Signing'
 if ($env:SONA_UPDATE_KEY_NAME) { $updateKeyName = $env:SONA_UPDATE_KEY_NAME }
 $updateKey = $null
+$updateSigner = $null
 if ($UpdateUrl) {
     $feed = [Uri]$UpdateUrl
     if (-not $feed.IsAbsoluteUri -or
@@ -29,7 +31,9 @@ if ($UpdateUrl) {
         throw 'Use an HTTPS update URL ending in /latest.json. HTTP is supported on 127.0.0.1 for local testing.'
     }
 
-    if ([Security.Cryptography.CngKey]::Exists($updateKeyName)) {
+    if ($env:SONA_UPDATE_KEY_PKCS8) {
+        $updateSigner = Import-SonaUpdateSigner
+    } elseif ([Security.Cryptography.CngKey]::Exists($updateKeyName)) {
         $updateKey = [Security.Cryptography.CngKey]::Open($updateKeyName)
     } elseif ($CreateUpdateKey) {
         $updateKey = [Security.Cryptography.CngKey]::Create(
@@ -60,15 +64,23 @@ if (-not $compiler -or -not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
 Push-Location -LiteralPath $root
 $previousUpdateUrl = $env:SONA_UPDATE_URL
 $previousPublicKey = $env:SONA_UPDATE_PUBLIC_KEY
+$previousReleaseVersion = $env:SONA_RELEASE_VERSION
 try {
+    $metadataJson = & cargo metadata --locked --no-deps --format-version 1
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read the Sona package version.' }
+    $package = ($metadataJson | ConvertFrom-Json).packages | Where-Object name -eq 'sona'
+    $version = $package.version
+    if (-not $version) { throw 'The Sona package version is missing from Cargo metadata.' }
+    $releaseVersion = $package.metadata.'release-version'
+    if (-not $releaseVersion) { $releaseVersion = $version }
+    if (-not $ReleaseTag) { $ReleaseTag = "v$releaseVersion" }
+    $env:SONA_RELEASE_VERSION = $releaseVersion
+
     if ($updateKey) {
-        $blob = $updateKey.Export([Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
-        if ($blob.Length -ne 72 -or [Text.Encoding]::ASCII.GetString($blob, 0, 4) -ne 'ECS1') {
-            throw 'The update signing key must be an ECDSA P-256 key.'
-        }
-        # Convert the Windows public key blob to the uncompressed SEC1 point.
-        [byte[]]$point = @(4) + $blob[8..71]
-        $env:SONA_UPDATE_PUBLIC_KEY = [Convert]::ToBase64String($point)
+        $updateSigner = [Security.Cryptography.ECDsaCng]::new($updateKey)
+    }
+    if ($updateSigner) {
+        $env:SONA_UPDATE_PUBLIC_KEY = Get-SonaUpdatePublicKey $updateSigner
         $env:SONA_UPDATE_URL = $feed.AbsoluteUri
     } else {
         Remove-Item Env:SONA_UPDATE_URL, Env:SONA_UPDATE_PUBLIC_KEY -ErrorAction SilentlyContinue
@@ -79,13 +91,7 @@ try {
     $exe = Join-Path $targetDir "$target\release\sona.exe"
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Build output not found: $exe" }
 
-    $metadataJson = & cargo metadata --locked --no-deps --format-version 1
-    if ($LASTEXITCODE -ne 0) { throw 'Could not read the Sona package version.' }
-    $metadata = $metadataJson | ConvertFrom-Json
-    $version = ($metadata.packages | Where-Object { $_.name -eq 'sona' }).version
-    if (-not $version) { throw 'The Sona package version is missing from Cargo metadata.' }
-
-    $name = "Sona-$version-win64"
+    $name = "Sona-$releaseVersion-win64"
     $stage = Join-Path $dist ('.package-' + [Guid]::NewGuid().ToString('N'))
     $payload = Join-Path $stage $name
     New-Item -ItemType Directory -Path $payload -Force | Out-Null
@@ -93,16 +99,8 @@ try {
         Copy-Item -LiteralPath $exe, 'README.md', 'THIRD_PARTY_NOTICES.md' -Destination $payload
         & (Join-Path $PSScriptRoot 'collect-licenses.ps1') -OutDir $payload -Target $target
 
-        $fontRoot = Join-Path $root 'assets\fonts'
-        Get-ChildItem -LiteralPath $fontRoot -Recurse -File -Filter 'OFL*.txt' | ForEach-Object {
-            $relativePath = $_.FullName.Substring($fontRoot.Length + 1)
-            $destination = Join-Path $payload "licenses\fonts\$relativePath"
-            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
-            Copy-Item -LiteralPath $_.FullName -Destination $destination
-        }
-
         Write-Host 'Building installer...'
-        & $compiler '/Qp' "/DReleaseDir=$payload" "/DAppVersion=$version" "/O$stage" (Join-Path $PSScriptRoot 'installer.iss')
+        & $compiler '/Qp' "/DReleaseDir=$payload" "/DAppVersion=$version" "/DAppDisplayVersion=$releaseVersion" "/O$stage" (Join-Path $PSScriptRoot 'installer.iss')
         if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed.' }
 
         Write-Host 'Building portable ZIP...'
@@ -110,45 +108,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'ZIP creation failed.' }
 
         $files = @("$name-setup.exe", "$name.zip")
-        if ($updateKey) {
-            $setup = Get-Item -LiteralPath (Join-Path $stage "$name-setup.exe")
-            $hash = [Security.Cryptography.SHA256]::Create()
-            $stream = $setup.OpenRead()
-            try {
-                $digest = $hash.ComputeHash($stream)
-            } finally {
-                $stream.Dispose()
-                $hash.Dispose()
-            }
-            $assetUrl = [Uri]::new($feed, $setup.Name)
-            if ($feed.Host -eq 'github.com' -and $feed.AbsolutePath.EndsWith('/releases/latest/download/latest.json')) {
-                $tag = $ReleaseTag
-                if (-not $tag) { $tag = "v$version" }
-                $assetPath = $feed.AbsolutePath.Replace(
-                    '/releases/latest/download/latest.json',
-                    "/releases/download/$([Uri]::EscapeDataString($tag))/$($setup.Name)"
-                )
-                $assetUrl = [Uri]::new($feed, $assetPath)
-            }
-            $payloadJson = @{
-                version = $version
-                size = $setup.Length
-                sha256 = [Convert]::ToBase64String($digest)
-                url = $assetUrl.AbsoluteUri
-            } |
-                ConvertTo-Json -Compress
-            $payloadBytes = [Text.Encoding]::UTF8.GetBytes($payloadJson)
-            $signer = [Security.Cryptography.ECDsaCng]::new($updateKey)
-            try {
-                $signer.HashAlgorithm = [Security.Cryptography.CngAlgorithm]::Sha256
-                $manifest = @{
-                    payload = [Convert]::ToBase64String($payloadBytes)
-                    signature = [Convert]::ToBase64String($signer.SignData($payloadBytes))
-                } | ConvertTo-Json -Compress
-            } finally {
-                $signer.Dispose()
-            }
-            [IO.File]::WriteAllText((Join-Path $stage 'latest.json'), $manifest)
+        if ($updateSigner) {
+            Write-SonaUpdateManifest $updateSigner $feed (Join-Path $stage "$name-setup.exe") $version $ReleaseTag
             $files += 'latest.json'
         }
         foreach ($file in $files) {
@@ -165,6 +126,8 @@ try {
 } finally {
     $env:SONA_UPDATE_URL = $previousUpdateUrl
     $env:SONA_UPDATE_PUBLIC_KEY = $previousPublicKey
+    $env:SONA_RELEASE_VERSION = $previousReleaseVersion
+    if ($updateSigner) { $updateSigner.Dispose() }
     if ($updateKey) { $updateKey.Dispose() }
     Pop-Location
 }

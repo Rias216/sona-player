@@ -77,7 +77,7 @@ mod macos {
     }
 
     fn generate_dispatch_bindings() {
-        println!("cargo:rustc-link-lib=framework=System");
+        println!("cargo:rustc-link-lib=System");
 
         let bindings = bindgen::Builder::default()
             .header("src/platform/mac/dispatch.h")

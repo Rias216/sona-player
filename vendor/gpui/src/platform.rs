@@ -491,7 +491,7 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn frame_request_callback(&self) -> Option<Rc<dyn Fn()>> {
         None
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     fn is_minimized(&self) -> bool {
         false
     }
@@ -791,7 +791,7 @@ pub(crate) trait PlatformAtlas: Send + Sync {
         })?;
         Ok(tile.map(|tile| (tile, bounds.origin)))
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     fn replace_image(
         &self,
         _key: &AtlasKey,

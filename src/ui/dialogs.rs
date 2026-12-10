@@ -1938,8 +1938,13 @@ impl Desk {
                     .into_any_element()
             }
             Dialog::Confirm(Confirmation::DeletePlaylist(id)) => {
+                let device = if cfg!(target_os = "macos") {
+                    "Mac"
+                } else {
+                    "PC"
+                };
                 let detail = format!(
-                    "This will delete “{}” from Your Library on this PC.",
+                    "This will delete “{}” from Your Library on this {device}.",
                     self.page_title(Page::Playlist(id)),
                 );
                 let confirm = modal_button(

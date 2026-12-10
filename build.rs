@@ -85,7 +85,12 @@ fn version_quad(version: &str) -> (u16, u16, u16, u16) {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    for key in ["RC", "WindowsSdkDir", "SONA_SKIP_RESOURCES"] {
+    for key in [
+        "RC",
+        "WindowsSdkDir",
+        "SONA_SKIP_RESOURCES",
+        "SONA_RELEASE_VERSION",
+    ] {
         println!("cargo:rerun-if-env-changed={key}");
     }
     println!("cargo:rerun-if-changed=assets/sona.ico");
@@ -97,14 +102,16 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/home-tracks.json");
     println!("cargo:rerun-if-changed=assets/logo.svg");
 
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        return;
+    match env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("windows") => windows_resources(),
+        #[cfg(target_os = "macos")]
+        Ok("macos") => macos_platform(),
+        _ => {}
     }
+}
 
-    // The application is Windows-only.  The MSVC resource compiler is used
-    // for the icon, manifest and version resource.  A GNU build is not a
-    // supported distribution target; do not fail it just because rc.exe is
-    // unavailable.
+fn windows_resources() {
+    // The MSVC resource compiler embeds the icon, manifest and version.
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         println!("cargo:warning=skipping Windows resources for non-MSVC target");
         return;
@@ -119,6 +126,7 @@ fn main() {
 
     let version = env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION");
     let (major, minor, patch, build) = version_quad(&version);
+    let version = env::var("SONA_RELEASE_VERSION").unwrap_or(version);
     let escaped = |path: &Path| path.to_string_lossy().replace('\\', "/");
 
     let rc = format!(
@@ -197,4 +205,30 @@ END
     // path.
     println!("cargo:rustc-link-arg=/DELAYLOAD:mfplat.dll");
     println!("cargo:rustc-link-lib=delayimp");
+}
+
+#[cfg(target_os = "macos")]
+fn macos_platform() {
+    for source in ["src/core/macos.m", "src/playback/engine/macos.c"] {
+        println!("cargo:rerun-if-changed={source}");
+    }
+    cc::Build::new()
+        .file("src/core/macos.m")
+        .flag("-fobjc-arc")
+        .compile("sona_appkit");
+    cc::Build::new()
+        .file("src/playback/engine/macos.c")
+        .compile("sona_core_audio");
+    for framework in [
+        "AppKit",
+        "AudioToolbox",
+        "AVFoundation",
+        "CoreAudio",
+        "CoreFoundation",
+        "CoreMedia",
+        "Metal",
+        "Security",
+    ] {
+        println!("cargo:rustc-link-lib=framework={framework}");
+    }
 }

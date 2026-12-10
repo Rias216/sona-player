@@ -61,6 +61,7 @@ pub(crate) use notifications::NotificationMotion;
 use notifications::{notification_card, notification_time};
 pub(crate) use player_bar::ProgressDisplay;
 pub(crate) use queue::QueueMotion;
+#[cfg(target_os = "windows")]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use search::search_spinner;
 use social::ProfileImage;
@@ -70,6 +71,7 @@ pub(crate) use social::{
 };
 pub(crate) use theme::ThemeMotion;
 use theme::{accent_rgba, mix_color, palette};
+#[cfg(target_os = "windows")]
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     UI::WindowsAndMessaging::{
@@ -410,6 +412,7 @@ fn text_px(value: f32) -> Pixels {
     px(value).round()
 }
 
+#[cfg(target_os = "windows")]
 fn window_button_action(window: &Window, area: WindowControlArea) {
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return;
@@ -433,6 +436,22 @@ fn window_button_action(window: &Window, area: WindowControlArea) {
         },
         WindowControlArea::Drag => {}
     }
+}
+
+pub(crate) const SHORTCUT_KEY: &str = if cfg!(target_os = "macos") {
+    "⌘"
+} else {
+    "Ctrl"
+};
+pub(crate) const QUEUE_SHORTCUT: &str = if cfg!(target_os = "macos") { "J" } else { "Q" };
+
+pub(crate) fn shortcut_modifier(modifiers: gpui::Modifiers) -> bool {
+    modifiers.secondary()
+        && if cfg!(target_os = "macos") {
+            !modifiers.control
+        } else {
+            !modifiers.platform
+        }
 }
 
 const BORDER_SUBTLE: u32 = 0xffffff17;
@@ -475,6 +494,7 @@ enum Icon {
     Settings,
     Lyrics,
     Sidebar,
+    #[cfg(target_os = "windows")]
     Minimize,
     Maximize(bool),
 }
@@ -519,6 +539,7 @@ fn draw_icon(kind: Icon, sz: f32, color: Hsla) -> impl IntoElement {
         Icon::Settings => "icons/settings.svg",
         Icon::Lyrics => "icons/lyrics.svg",
         Icon::Sidebar => "icons/sidebar.svg",
+        #[cfg(target_os = "windows")]
         Icon::Minimize => "icons/minimize.svg",
         Icon::Maximize(false) => "icons/maximize.svg",
         Icon::Maximize(true) => "icons/restore.svg",
@@ -1568,10 +1589,11 @@ impl Desk {
                             s.bg(rgb(palette().hover))
                                 .border_color(rgb(palette().outline))
                         })
-                        .tooltip(control_tooltip(if back {
-                            "Back (Alt+←)"
-                        } else {
-                            "Forward (Alt+→)"
+                        .tooltip(control_tooltip(match (cfg!(target_os = "macos"), back) {
+                            (true, true) => "Back (Option+←)",
+                            (true, false) => "Forward (Option+→)",
+                            (false, true) => "Back (Alt+←)",
+                            (false, false) => "Forward (Alt+→)",
                         }))
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.travel(back);
@@ -1711,10 +1733,9 @@ impl Desk {
                         .key_char
                         .as_ref()
                         .is_some_and(|text| text.chars().any(|c| !c.is_control()));
-                let paste = key.modifiers.control
+                let paste = shortcut_modifier(key.modifiers)
                     && !key.modifiers.shift
                     && !key.modifiers.alt
-                    && !key.modifiers.platform
                     && key.key == "v";
                 if !(activate || typing || paste) {
                     return;
@@ -1910,6 +1931,7 @@ impl Desk {
                 )))
             });
 
+        #[cfg(target_os = "windows")]
         let window_button = |id, kind, area| {
             div()
                 .id(id)
@@ -1933,11 +1955,87 @@ impl Desk {
         };
 
         let profile = self.profile_button(cx);
+        let drag_space =
+            div()
+                .flex_1()
+                .min_w(px(8.))
+                .h_full()
+                .when(cfg!(target_os = "macos"), |el| {
+                    el.on_mouse_down(MouseButton::Left, |event, window, _| {
+                        if event.click_count == 2 {
+                            window.titlebar_double_click();
+                        } else {
+                            window.start_window_move();
+                        }
+                    })
+                });
+        let controls = div()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .child(drag_space)
+            .child(notifications_control)
+            .child(
+                keyboard_control(icon_btn(
+                    "settings",
+                    Icon::Settings,
+                    18.,
+                    if self.page == Page::Settings {
+                        palette().accent
+                    } else {
+                        palette().muted
+                    },
+                    cx.listener(|s, _, _, cx| {
+                        s.navigate(Page::Settings);
+                        cx.notify();
+                    }),
+                ))
+                .tooltip(move |_, cx| {
+                    cx.new(|_| settings::SidebarTooltip(format!("Settings ({SHORTCUT_KEY}+,)")))
+                        .into()
+                })
+                .occlude(),
+            )
+            .child(div().ml(px(4.)).flex_shrink_0().child(profile));
+        #[cfg(target_os = "windows")]
+        let controls = controls
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(18.))
+                    .mx(px(if compact { 4. } else { 8. }))
+                    .bg(rgb(palette().active)),
+            )
+            .child(window_button(
+                "window-minimize",
+                Icon::Minimize,
+                WindowControlArea::Min,
+            ))
+            .child(window_button(
+                "window-maximize",
+                Icon::Maximize(window.is_maximized()),
+                WindowControlArea::Max,
+            ))
+            .child(window_button(
+                "window-close",
+                Icon::Close,
+                WindowControlArea::Close,
+            ));
         div()
             .id("topbar")
             .w_full()
             .h(px(60.))
-            .pl(px(if compact { 12. } else { 18. }))
+            .pl(if cfg!(target_os = "macos") && !window.is_fullscreen() {
+                gpui::px(82.)
+            } else {
+                px(if compact { 12. } else { 18. })
+            })
+            .when(cfg!(target_os = "macos"), |el| {
+                el.pr(px(if compact { 12. } else { 18. }))
+            })
             .flex_shrink_0()
             .border_b_1()
             .border_color(rgb(palette().border))
@@ -1951,58 +2049,7 @@ impl Desk {
             .items_center()
             .child(left_cluster)
             .child(search_control)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .child(div().flex_1().min_w(px(8.)).h_full())
-                    .child(notifications_control)
-                    .child(
-                        keyboard_control(icon_btn(
-                            "settings",
-                            Icon::Settings,
-                            18.,
-                            if self.page == Page::Settings {
-                                palette().accent
-                            } else {
-                                palette().muted
-                            },
-                            cx.listener(|s, _, _, cx| {
-                                s.navigate(Page::Settings);
-                                cx.notify();
-                            }),
-                        ))
-                        .tooltip(control_tooltip("Settings (Ctrl+,)"))
-                        .occlude(),
-                    )
-                    .child(div().ml(px(4.)).flex_shrink_0().child(profile))
-                    .child(
-                        div()
-                            .w(px(1.))
-                            .h(px(18.))
-                            .mx(px(if compact { 4. } else { 8. }))
-                            .bg(rgb(palette().active)),
-                    )
-                    .child(window_button(
-                        "window-minimize",
-                        Icon::Minimize,
-                        WindowControlArea::Min,
-                    ))
-                    .child(window_button(
-                        "window-maximize",
-                        Icon::Maximize(window.is_maximized()),
-                        WindowControlArea::Max,
-                    ))
-                    .child(window_button(
-                        "window-close",
-                        Icon::Close,
-                        WindowControlArea::Close,
-                    )),
-            )
+            .child(controls)
             .into_any_element()
     }
     fn collection_play_button(
@@ -3096,6 +3143,7 @@ impl Render for Desk {
             window.refresh_cached_views();
         }
         window.set_interactive_colors_immediate(sync_colors);
+        #[cfg(target_os = "windows")]
         theme::sync_window_border(window, &mut self.window_border_color);
         window.set_interactive_style_animations(!self.library.data.lyrics.reduce_motion);
         self.update_profile_media(window, cx);

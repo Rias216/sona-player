@@ -1,4 +1,8 @@
+#[cfg(not(target_os = "android"))]
+use crate::playback::lyrics::LyricsFont;
 use gpui::TextSystem;
+#[cfg(not(target_os = "android"))]
+use gpui::{Font, FontWeight};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
@@ -98,14 +102,58 @@ impl UiFont {
     }
 }
 
-fn roboto() -> Cow<'static, [u8]> {
-    Cow::Borrowed(include_bytes!("../../assets/fonts/Roboto-Variable.ttf"))
+const ROBOTO_VARIABLE: &[u8] = include_bytes!("../../assets/fonts/Roboto-Variable.ttf");
+
+// Core Text selects separate weights for Sona Roboto. The original font keeps its own names.
+#[cfg(target_os = "macos")]
+const ROBOTO_FACES: [&[u8]; 4] = [
+    include_bytes!("../../assets/fonts/roboto_ttf/Roboto-Regular.ttf"),
+    include_bytes!("../../assets/fonts/roboto_ttf/Roboto-Medium.ttf"),
+    include_bytes!("../../assets/fonts/roboto_ttf/Roboto-SemiBold.ttf"),
+    include_bytes!("../../assets/fonts/roboto_ttf/Roboto-Bold.ttf"),
+];
+
+#[cfg(not(target_os = "macos"))]
+const ROBOTO_FACES: [&[u8]; 1] = [ROBOTO_VARIABLE];
+
+#[cfg(not(target_os = "android"))]
+pub(crate) const THEATER_FONT_FAMILY: &str = if cfg!(target_os = "macos") {
+    "Sona Roboto"
+} else {
+    "Roboto"
+};
+
+pub(crate) const EMBEDDED_FONT_COUNT: usize =
+    ROBOTO_FACES.len() + cfg!(target_os = "macos") as usize + UiFont::OPTIONS.len() * 4;
+
+#[cfg(not(target_os = "android"))]
+pub(super) fn lyrics_font(choice: LyricsFont, weight: FontWeight) -> Font {
+    match choice {
+        LyricsFont::Roboto => Font {
+            weight,
+            ..gpui::font(THEATER_FONT_FAMILY)
+        },
+        LyricsFont::OriginalMac => Font {
+            weight: if cfg!(target_os = "macos") {
+                weight
+            } else {
+                FontWeight::NORMAL
+            },
+            ..gpui::font("Roboto")
+        },
+    }
+}
+
+fn roboto_faces() -> impl Iterator<Item = Cow<'static, [u8]>> {
+    ROBOTO_FACES.into_iter().map(Cow::Borrowed)
 }
 
 pub(crate) fn load(text_system: &TextSystem, font: UiFont) -> anyhow::Result<()> {
-    let mut fonts = vec![roboto()];
-    fonts.extend(font.faces());
-    text_system.add_fonts(fonts)
+    #[cfg(target_os = "macos")]
+    if let Err(error) = text_system.add_fonts(vec![Cow::Borrowed(ROBOTO_VARIABLE)]) {
+        eprintln!("Failed to load the original Mac lyrics font: {error}");
+    }
+    text_system.add_fonts(roboto_faces().chain(font.faces()).collect())
 }
 
 pub(crate) fn load_ui_fonts(
@@ -123,7 +171,10 @@ pub(crate) fn load_ui_font_previews(
 }
 
 pub(crate) fn embedded() -> Vec<Cow<'static, [u8]>> {
-    let mut fonts = vec![roboto()];
+    let mut fonts = Vec::with_capacity(EMBEDDED_FONT_COUNT);
+    fonts.extend(roboto_faces());
+    #[cfg(target_os = "macos")]
+    fonts.push(Cow::Borrowed(ROBOTO_VARIABLE));
     fonts.extend(UiFont::OPTIONS.into_iter().flat_map(UiFont::faces));
     fonts
 }

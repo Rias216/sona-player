@@ -20,12 +20,18 @@ use gpui::{prelude::*, *};
 use std::{
     cell::Cell,
     collections::{HashMap, VecDeque},
-    path::PathBuf,
     sync::atomic::Ordering,
     thread,
     time::Instant,
 };
 
+#[cfg(target_os = "windows")]
+use std::path::PathBuf;
+
+#[cfg(target_os = "macos")]
+actions!(sona, [CloseWindow, MinimizeWindow, Quit, ToggleFullScreen]);
+
+#[cfg(target_os = "windows")]
 fn set_window_icon(window: &Window) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::{
@@ -90,6 +96,7 @@ pub(crate) fn launch() {
             .any(|arg| arg.as_os_str() == std::ffi::OsStr::new(flag))
     };
 
+    #[cfg(target_os = "windows")]
     if let Some(index) = args.iter().position(|arg| arg == "--install-check") {
         let Some(path) = args.get(index + 1) else {
             compatibility::emit_console("--install-check requires a report path");
@@ -103,7 +110,7 @@ pub(crate) fn launch() {
     if has("--version") || has("-V") {
         compatibility::emit_console(&format!(
             "Sona {} ({} build, {} {})\n",
-            env!("CARGO_PKG_VERSION"),
+            option_env!("SONA_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
             if cfg!(debug_assertions) {
                 "debug"
             } else {
@@ -115,16 +122,26 @@ pub(crate) fn launch() {
         std::process::exit(0);
     }
     if has("--help") || has("-h") {
-        compatibility::emit_console(
+        let command = if cfg!(target_os = "macos") {
+            "sona"
+        } else {
+            "sona.exe"
+        };
+        let location = if cfg!(target_os = "macos") {
+            "~/Library/Application Support/Sona"
+        } else {
+            "%LOCALAPPDATA%\\Sona"
+        };
+        compatibility::emit_console(&format!(
             "Sona music player\n\n\
-             Usage: sona.exe [options] [Listen Together magnet link]\n\n\
+             Usage: {command} [options] [Listen Together magnet link]\n\n\
              Options:\n\
                --compat-check   Run environment diagnostics and write compat-report.json\n\
                --version, -V    Print the version and exit\n\
                --help, -h       Print this help and exit\n\n\
-             Application data is stored in %LOCALAPPDATA%\\Sona.\n\
+             Application data is stored in {location}.\n\
              Set SONA_DATA_DIR to override the data directory.\n",
-        );
+        ));
         std::process::exit(0);
     }
 
@@ -139,9 +156,11 @@ fn run() -> Result<()> {
         .skip(1)
         .find_map(|arg| social::Magnet::parse(arg.to_str()?));
     let data = compatibility::data_dir()?;
+    #[cfg(target_os = "windows")]
     let legacy = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .map(|local| local.join("MusicDesk"));
+    #[cfg(target_os = "windows")]
     if let Some(legacy) = legacy
         && !data.join("library.json").exists()
         && legacy.join("library.json").exists()
@@ -287,6 +306,44 @@ fn run() -> Result<()> {
     Application::new()
         .with_assets(artwork::EmbeddedAssets)
         .run(move |cx: &mut App| {
+            #[cfg(target_os = "macos")]
+            {
+                cx.on_action(|_: &Quit, cx| cx.quit());
+                cx.on_action(|_: &CloseWindow, cx| cx.quit());
+                cx.on_action(|_: &MinimizeWindow, cx| {
+                    if let Some(window) = cx.active_window() {
+                        let _ = window.update(cx, |_, window, _| window.minimize_window());
+                    }
+                });
+                cx.on_action(|_: &ToggleFullScreen, cx| {
+                    if let Some(window) = cx.active_window() {
+                        let _ = window.update(cx, |_, window, _| window.toggle_fullscreen());
+                    }
+                });
+                cx.bind_keys([
+                    KeyBinding::new("cmd-q", Quit, None),
+                    KeyBinding::new("cmd-w", CloseWindow, None),
+                    KeyBinding::new("cmd-m", MinimizeWindow, None),
+                    KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
+                ]);
+                cx.set_menus(vec![
+                    Menu {
+                        name: "Sona".into(),
+                        items: vec![MenuItem::action("Quit Sona", Quit)],
+                    },
+                    Menu {
+                        name: "File".into(),
+                        items: vec![MenuItem::action("Close Window", CloseWindow)],
+                    },
+                    Menu {
+                        name: "Window".into(),
+                        items: vec![
+                            MenuItem::action("Minimize", MinimizeWindow),
+                            MenuItem::action("Toggle Full Screen", ToggleFullScreen),
+                        ],
+                    },
+                ]);
+            }
             let ui_font = library.data.ui_font;
             if let Err(error) = fonts::load(cx.text_system(), ui_font) {
                 eprintln!("Failed to load bundled fonts: {error}");
@@ -311,11 +368,14 @@ fn run() -> Result<()> {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Sona".into()),
                     appears_transparent: true,
+                    #[cfg(target_os = "macos")]
+                    traffic_light_position: Some(point(px(13.), px(19.))),
                     ..Default::default()
                 }),
                 ..Default::default()
             };
             cx.open_window(options, move |window, app| {
+                #[cfg(target_os = "windows")]
                 set_window_icon(window);
                 let desk = app.new(|cx| {
                     window.set_rem_size(px(15.));
@@ -530,6 +590,7 @@ fn run() -> Result<()> {
                         theme_picker_motion: Default::default(),
                         theme_row_motion: Default::default(),
                         theme_motion: Default::default(),
+                        #[cfg(target_os = "windows")]
                         window_border_color: None,
                         editing_search: false,
                         dialog: None,
@@ -664,16 +725,52 @@ fn run() -> Result<()> {
                     let _ = weak.update(cx, |desk, _| desk.remember_position());
                     true
                 });
+                #[cfg(target_os = "macos")]
+                {
+                    // AppKit terminates the process after this callback. Flush the
+                    // final listening span while the library writer is still alive.
+                    let weak = desk.downgrade();
+                    let mut worker = Some(worker);
+                    app.on_app_quit(move |cx| {
+                        let _ = finish.send(Message::Quit);
+                        if let Some(worker) = worker.take() {
+                            let _ = worker.join();
+                        }
+                        let result = weak
+                            .update(cx, |desk, _| {
+                                desk.remember_position();
+                                playback_log.save(&mut desk.library)
+                            })
+                            .unwrap_or_else(|_| {
+                                if playback_log.has_pending() {
+                                    playback_log
+                                        .save(&mut Collection::open(data.join("library.json"))?)
+                                } else {
+                                    Ok(false)
+                                }
+                            });
+                        if let Err(error) = result {
+                            compatibility::append_log(&format!(
+                                "Saving playback during quit: {error:#}"
+                            ));
+                        }
+                        std::future::ready(())
+                    })
+                    .detach();
+                }
                 desk
             })
             .expect("open Sona");
             cx.activate(true);
         });
-    let _ = finish.send(Message::Quit);
-    let _ = worker.join();
-    if playback_log.has_pending() {
-        let mut library = Collection::open(data.join("library.json"))?;
-        playback_log.save(&mut library)?;
+    #[cfg(target_os = "windows")]
+    {
+        let _ = finish.send(Message::Quit);
+        let _ = worker.join();
+        if playback_log.has_pending() {
+            let mut library = Collection::open(data.join("library.json"))?;
+            playback_log.save(&mut library)?;
+        }
     }
     Ok(())
 }
@@ -710,6 +807,7 @@ fn report_fatal(error: &anyhow::Error) {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn show_error_dialog(message: &str) {
     use windows::{
         Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
@@ -722,5 +820,15 @@ fn show_error_dialog(message: &str) {
             w!("Sona"),
             MB_OK | MB_ICONERROR,
         );
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn show_error_dialog(message: &str) {
+    unsafe extern "C" {
+        fn sona_show_error(text: *const std::ffi::c_char);
+    }
+    if let Ok(text) = std::ffi::CString::new(message) {
+        unsafe { sona_show_error(text.as_ptr()) };
     }
 }

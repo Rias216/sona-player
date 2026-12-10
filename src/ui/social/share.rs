@@ -984,7 +984,7 @@ impl Desk {
     ) -> bool {
         if matches!(self.dialog, Some(Dialog::SendTheme(..)))
             && key.key == "enter"
-            && key.modifiers.control
+            && crate::ui::shortcut_modifier(key.modifiers)
         {
             self.send_theme_draft(cx);
             window.prevent_default();
@@ -998,7 +998,7 @@ impl Desk {
         if matches!(key.key.as_str(), "escape" | "tab" | "f11") {
             return false;
         }
-        if key.key == "enter" && key.modifiers.control {
+        if key.key == "enter" && crate::ui::shortcut_modifier(key.modifiers) {
             self.send_song_draft(cx);
         } else if let Some(index) = HIGHLIGHT_FIELDS.iter().position(|&id| {
             self.dialog_keys
@@ -1018,7 +1018,7 @@ impl Desk {
             .any(|item| item.id == ElementId::from("share-note") && item.focus.is_focused(window))
         {
             if key.key == "v"
-                && key.modifiers.control
+                && crate::ui::shortcut_modifier(key.modifiers)
                 && !key.modifiers.alt
                 && let Some(item) = cx.read_from_clipboard()
                 && item.text().is_none()

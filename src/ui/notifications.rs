@@ -283,7 +283,7 @@ impl Desk {
             }
             crate::core::update::State::Ready(staged) => Some((
                 format!("Sona {} is ready", staged.release.version),
-                Some(("Restart Sona", true)),
+                Some((crate::core::update::INSTALL_ACTION, true)),
             )),
             crate::core::update::State::Failed(_) => {
                 Some(("Update failed".into(), Some(("Retry", false))))

@@ -1341,6 +1341,12 @@ impl PlatformWindow for MacWindow {
         }
     }
 
+    fn is_minimized(&self) -> bool {
+        let window = self.0.lock().native_window;
+        let minimized: BOOL = unsafe { msg_send![window, isMiniaturized] };
+        minimized == YES
+    }
+
     fn zoom(&self) {
         let this = self.0.lock();
         let window = this.native_window;
@@ -1542,6 +1548,17 @@ impl PlatformWindow for MacWindow {
                 }
             })
             .detach();
+    }
+
+    fn start_window_move(&self) {
+        let window = self.0.lock().native_window;
+        unsafe {
+            let app = NSApplication::sharedApplication(nil);
+            let event: id = msg_send![app, currentEvent];
+            if !event.is_null() {
+                let _: () = msg_send![window, performWindowDragWithEvent: event];
+            }
+        }
     }
 }
 

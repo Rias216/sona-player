@@ -1,7 +1,10 @@
 use super::*;
 use crate::library::{ThemeHsv as Hsv, hex_color};
 use gpui::{Keystroke, Point, Task, size};
-use std::{cell::Cell, ptr::NonNull, rc::Rc};
+#[cfg(target_os = "windows")]
+use std::ptr::NonNull;
+use std::{cell::Cell, rc::Rc};
+#[cfg(target_os = "windows")]
 use windows::Win32::{
     Foundation::POINT,
     Graphics::Gdi::{
@@ -122,12 +125,14 @@ impl ThemePicker {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn cursor_position() -> Option<POINT> {
     let mut position = POINT::default();
     unsafe { GetCursorPos(&mut position) }.ok()?;
     Some(position)
 }
 
+#[cfg(target_os = "windows")]
 struct ScreenSampler {
     dc: HDC,
     bitmap: HBITMAP,
@@ -135,6 +140,7 @@ struct ScreenSampler {
     pixel: NonNull<u8>,
 }
 
+#[cfg(target_os = "windows")]
 impl ScreenSampler {
     fn new() -> Option<Self> {
         let info = BITMAPINFO {
@@ -212,6 +218,7 @@ impl ScreenSampler {
     }
 }
 
+#[cfg(target_os = "windows")]
 impl Drop for ScreenSampler {
     fn drop(&mut self) {
         unsafe {
@@ -222,6 +229,7 @@ impl Drop for ScreenSampler {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn key_down(key: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 }
 }
@@ -384,6 +392,7 @@ impl Desk {
         }
         (custom, dark)
     }
+    #[cfg(target_os = "windows")]
     fn begin_eyedropper(&mut self, cx: &mut Context<Self>) {
         let Some(origin) = cursor_position() else {
             return;
@@ -458,6 +467,47 @@ impl Desk {
                 }
             }
         }));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn begin_eyedropper(&mut self, cx: &mut Context<Self>) {
+        use std::ffi::c_void;
+
+        unsafe extern "C" {
+            fn sona_sample_color(
+                context: *mut c_void,
+                complete: unsafe extern "C" fn(*mut c_void, bool, u32),
+            );
+        }
+
+        unsafe extern "C" fn sampled(context: *mut c_void, selected: bool, color: u32) {
+            let sender =
+                unsafe { Box::from_raw(context.cast::<async_channel::Sender<Option<u32>>>()) };
+            let _ = sender.try_send(selected.then_some(color));
+        }
+
+        let Some(picker) = self.theme_edit.as_mut() else {
+            return;
+        };
+        if picker.eyedropper.is_some() {
+            return;
+        }
+        picker.hex_focused = false;
+        picker.dragging = None;
+        let (sender, receiver) = async_channel::bounded::<Option<u32>>(1);
+        picker.eyedropper = Some(cx.spawn(async move |weak, cx| {
+            let color = receiver.recv().await.ok().flatten();
+            let _ = weak.update(cx, |desk, cx| {
+                if let Some(picker) = desk.theme_edit.as_mut() {
+                    picker.eyedropper.take();
+                    if let Some(color) = color {
+                        picker.set_rgb(color);
+                    }
+                    cx.notify();
+                }
+            });
+        }));
+        unsafe { sona_sample_color(Box::into_raw(Box::new(sender)).cast(), sampled) };
     }
 
     pub(crate) fn save_theme_color(&mut self) {
@@ -552,11 +602,17 @@ impl Desk {
         let preview = picker.sample.unwrap_or_else(|| picker.hsv.rgb());
         let valid = hex_color(&picker.input.value).is_some();
         let status = if sampling {
-            "Release to sample. Esc cancels."
+            if cfg!(target_os = "macos") {
+                "Click a color to sample it. Esc cancels."
+            } else {
+                "Release to sample. Esc cancels."
+            }
         } else if picker.sample_failed {
             "Drag from the eyedropper onto a visible color."
         } else if !valid {
             "Enter a six-digit hex color."
+        } else if cfg!(target_os = "macos") {
+            "Click the eyedropper to pick a screen color."
         } else {
             "Hold and drag the eyedropper to pick a screen color."
         };
@@ -639,13 +695,21 @@ impl Desk {
                                 } else {
                                     "Eyedropper"
                                 })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|s, _, _, cx| {
+                                .when(cfg!(target_os = "windows"), |el| {
+                                    el.on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|s, _, _, cx| {
+                                            s.begin_eyedropper(cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                })
+                                .when(cfg!(target_os = "macos"), |el| {
+                                    el.on_click(cx.listener(|s, _, _, cx| {
                                         s.begin_eyedropper(cx);
                                         cx.notify();
-                                    }),
-                                ),
+                                    }))
+                                }),
                         ),
                 )
                 .child(

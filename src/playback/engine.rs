@@ -1,3 +1,5 @@
+pub use super::dsp::eq_magnitude_db;
+use super::dsp::{EqProcessor, blend_smooth};
 use super::{
     mp4::{
         FragmentSample, MoovInfo, SidxEntry, parse_box_header, parse_moof_and_mdat, parse_sidx,
@@ -6,15 +8,12 @@ use super::{
     player::Message,
     stream::ActiveStream,
 };
-use super::dsp::{EqProcessor, blend_smooth};
-pub use super::dsp::eq_magnitude_db;
 use crate::library::EqualizerPreferences;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::VecDeque,
-    mem::ManuallyDrop,
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::Sender,
     },
@@ -27,49 +26,22 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
-use windows::{
-    Win32::{
-        Foundation::{CloseHandle, HANDLE},
-        Media::{
-            Audio::{
-                AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_EVENTCALLBACK, IAudioClient, IAudioClient3, IAudioRenderClient,
-                IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEXTENSIBLE, eMultimedia,
-                eRender,
-            },
-            KernelStreaming::WAVE_FORMAT_EXTENSIBLE,
-            MediaFoundation::{
-                CMSAACDecMFT, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform,
-                MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-                MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
-                MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
-                MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_USER_DATA,
-                MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_Float, MFCreateMediaType,
-                MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Audio, MFSTARTUP_LITE, MFStartup,
-                MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH,
-                MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-                MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-            },
-            Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
-        },
-        System::{
-            Com::{
-                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-                CoTaskMemFree,
-            },
-            LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
-            Threading::{
-                AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
-                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-                WaitForSingleObject,
-            },
-        },
-    },
-    core::{Interface, w},
-};
+#[cfg(target_os = "macos")]
+#[path = "engine/macos.rs"]
+mod platform;
+#[cfg(target_os = "windows")]
+#[path = "engine/windows.rs"]
+mod platform;
+
+pub use platform::AacDecoder;
+pub(in crate::playback) use platform::initialize_decoder_thread;
+use platform::{Output, OutputThread, initialize_decoder};
 
 #[cfg(test)]
 const WAVE_FORMAT_PCM: u16 = 1;
+// Raw AAC-LC silence, encoded at 44.1 kHz stereo.
+#[cfg(target_os = "macos")]
+const AAC_LC_SILENCE: &[u8] = &[0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c];
 const OUTPUT_KEEPALIVE: Duration = Duration::from_secs(1);
 #[derive(Clone)]
 pub enum EngineEvent {
@@ -81,53 +53,6 @@ pub enum EngineEvent {
     BlendReady,
     Ended,
     Failed(String),
-}
-
-fn media_foundation_available() -> bool {
-    // mfplat.dll is delay-loaded so that the application can start on Windows
-    // N editions without the Media Feature Pack.  Load it from System32 before
-    // the first MF call: if it is missing we return a normal error instead of
-    // triggering the delay-load failure exception.
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| unsafe {
-        LoadLibraryExW(w!("mfplat.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).is_ok()
-    })
-}
-
-/// Exercise the actual OS decoder, rather than only checking DLL presence.
-pub(crate) fn check_media_foundation() -> Result<()> {
-    let mut decoder = AacDecoder::prewarm()?;
-    decoder
-        .configure(44_100, 2, &[0x12, 0x10])
-        .context("configuring Windows AAC-LC decoder")?;
-    Ok(())
-}
-
-fn ensure_mf() -> Result<()> {
-    static INIT: OnceLock<Result<(), String>> = OnceLock::new();
-    let res = INIT.get_or_init(|| {
-        if !media_foundation_available() {
-            return Err(
-                "Windows Media Foundation is not installed. Install the Media Feature Pack \
-                 (Windows N editions) or use a Windows edition that includes Media Foundation."
-                    .to_string(),
-            );
-        }
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            MFStartup(MF_VERSION, MFSTARTUP_LITE).map_err(|e| format!("MFStartup failed: {e}"))
-        }
-    });
-    match res {
-        Ok(()) => Ok(()),
-        Err(msg) => bail!("{msg}"),
-    }
-}
-
-pub fn ensure_com_mta() {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -149,364 +74,30 @@ impl Default for MixFormat {
     }
 }
 
-fn read_mix_format(ptr: *const windows::Win32::Media::Audio::WAVEFORMATEX) -> MixFormat {
-    unsafe {
-        let fmt = *ptr;
-        let mut is_float = fmt.wFormatTag == 3; // WAVE_FORMAT_IEEE_FLOAT
-        if fmt.wFormatTag == WAVE_FORMAT_EXTENSIBLE as u16 && fmt.cbSize >= 22 {
-            let ext = &*(ptr as *const WAVEFORMATEXTENSIBLE);
-            let sub = ext.SubFormat;
-            is_float = sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+pub(crate) fn check_aac_decoder() -> Result<()> {
+    let mut decoder = AacDecoder::prewarm()?;
+    decoder
+        .configure(44_100, 2, &[0x12, 0x10])
+        .context("configuring the native AAC-LC decoder")?;
+    #[cfg(target_os = "macos")]
+    {
+        // Run the converter callback even without an audio output device.
+        let mut pcm = Vec::new();
+        for _ in 0..4 {
+            decoder.decode_frame(AAC_LC_SILENCE, &mut pcm)?;
         }
-        MixFormat {
-            sample_rate: fmt.nSamplesPerSec,
-            channels: fmt.nChannels,
-            is_float,
-            bits_per_sample: fmt.wBitsPerSample,
-        }
+        decoder.drain(&mut pcm)?;
+        ensure!(
+            pcm.len() >= 2048 && pcm.iter().all(|sample| sample.is_finite()),
+            "Native AAC decoder did not produce PCM"
+        );
     }
+    Ok(())
 }
 
-struct WasapiSession {
-    client: IAudioClient,
-    render: IAudioRenderClient,
-    event: HANDLE,
-    buffer_frames: u32,
-    mix: MixFormat,
-    started: bool,
-    queued_generation: Option<u64>,
-    eq: EqProcessor,
-}
-
-unsafe impl Send for WasapiSession {}
-
-impl WasapiSession {
-    fn open() -> Result<Self> {
-        ensure_com_mta();
-        unsafe {
-            let enumerator: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)?;
-            let device = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
-            let client: IAudioClient = device.Activate(CLSCTX_INPROC_SERVER, None)?;
-            let raw_ptr = client.GetMixFormat()?;
-            if raw_ptr.is_null() {
-                bail!("WASAPI GetMixFormat returned null");
-            }
-            let mix = read_mix_format(raw_ptr);
-
-            // Use the smallest shared-mode period the endpoint supports.
-            let mut initialized = false;
-            if let Ok(client3) = client.cast::<IAudioClient3>() {
-                let mut def_p = 0u32;
-                let mut fund_p = 0u32;
-                let mut min_p = 0u32;
-                let mut max_p = 0u32;
-                if client3
-                    .GetSharedModeEnginePeriod(
-                        raw_ptr,
-                        &mut def_p,
-                        &mut fund_p,
-                        &mut min_p,
-                        &mut max_p,
-                    )
-                    .is_ok()
-                {
-                    if client3
-                        .InitializeSharedAudioStream(
-                            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                            min_p,
-                            raw_ptr,
-                            None,
-                        )
-                        .is_ok()
-                    {
-                        initialized = true;
-                    }
-                }
-            }
-            let init = if !initialized {
-                client.Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                    0,
-                    0,
-                    raw_ptr,
-                    None,
-                )
-            } else {
-                Ok(())
-            };
-            CoTaskMemFree(Some(raw_ptr as *const _));
-            init?;
-
-            let buffer_frames = client.GetBufferSize()?;
-            let render: IAudioRenderClient = client.GetService()?;
-            let event = CreateEventW(None, false, false, None)?;
-            if let Err(e) = client.SetEventHandle(event) {
-                let _ = CloseHandle(event);
-                return Err(e.into());
-            }
-            Ok(Self {
-                client,
-                render,
-                event,
-                buffer_frames,
-                mix,
-                started: false,
-                queued_generation: None,
-                eq: EqProcessor::default(),
-            })
-        }
-    }
-
-    fn start(&mut self) -> Result<()> {
-        if !self.started {
-            unsafe { self.client.Start()? };
-            self.started = true;
-        }
-        Ok(())
-    }
-
-    fn stop(&mut self) {
-        if self.started {
-            unsafe {
-                let _ = self.client.Stop();
-            }
-            self.started = false;
-        }
-    }
-
-    fn queue_silence(&self, frames: u32) {
-        unsafe {
-            if self.render.GetBuffer(frames).is_ok() {
-                let _ = self
-                    .render
-                    .ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
-            }
-        }
-    }
-
-    fn padding(&self) -> u32 {
-        unsafe { self.client.GetCurrentPadding().unwrap_or(0) }
-    }
-}
-
-impl Drop for WasapiSession {
-    fn drop(&mut self) {
-        self.stop();
-        unsafe {
-            let _ = CloseHandle(self.event);
-        }
-    }
-}
-
-pub struct AacDecoder {
-    mft: IMFTransform,
-    in_sample: IMFSample,
-    in_buf: IMFMediaBuffer,
-    in_buf_cap: u32,
-    out_sample: IMFSample,
-    out_provides_samples: bool,
-    out_buf_min_size: u32,
-    configured: bool,
-    pub out_rate: u32,
-    pub out_channels: u16,
-}
-
-unsafe impl Send for AacDecoder {}
-
-impl AacDecoder {
-    pub fn prewarm() -> Result<Self> {
-        ensure_mf()?;
-        unsafe {
-            let mft: IMFTransform = CoCreateInstance(&CMSAACDecMFT, None, CLSCTX_INPROC_SERVER)?;
-            let in_buf_cap = 4096u32;
-            let in_sample = MFCreateSample()?;
-            let in_buf = MFCreateMemoryBuffer(in_buf_cap)?;
-            in_sample.AddBuffer(&in_buf)?;
-            let out_sample = MFCreateSample()?;
-            let buf = MFCreateMemoryBuffer(65_536)?;
-            out_sample.AddBuffer(&buf)?;
-            Ok(Self {
-                mft,
-                in_sample,
-                in_buf,
-                in_buf_cap,
-                out_sample,
-                out_provides_samples: false,
-                out_buf_min_size: 65_536,
-                configured: false,
-                out_rate: 44_100,
-                out_channels: 2,
-            })
-        }
-    }
-
-    pub fn configure(&mut self, sample_rate: u32, channels: u16, asc: &[u8]) -> Result<(u32, u16)> {
-        ensure_com_mta();
-        unsafe {
-            let in_type: IMFMediaType = MFCreateMediaType()?;
-            in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-            in_type.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
-            in_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate)?;
-            in_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels as u32)?;
-            in_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-            in_type.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
-            in_type.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0xFE)?;
-
-            // HEAACWAVEINFO (12 bytes) followed by AudioSpecificConfig.
-            let mut user_data = Vec::with_capacity(12 + asc.len());
-            user_data.extend_from_slice(&[0u8; 12]);
-            user_data[2] = 0xFE; // wAudioProfileLevelIndication = 0xFE
-            user_data.extend_from_slice(asc);
-            in_type.SetBlob(&MF_MT_USER_DATA, &user_data)?;
-
-            self.mft.SetInputType(0, &in_type, 0)?;
-            self.select_float_output()?;
-
-            let info = self.mft.GetOutputStreamInfo(0)?;
-            self.out_provides_samples =
-                (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
-            self.out_buf_min_size = info.cbSize.max(65_536);
-            if !self.out_provides_samples {
-                let sample = MFCreateSample()?;
-                let buf = MFCreateMemoryBuffer(self.out_buf_min_size)?;
-                sample.AddBuffer(&buf)?;
-                self.out_sample = sample;
-            }
-
-            self.mft
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-            self.mft
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            self.configured = true;
-            Ok((self.out_rate, self.out_channels))
-        }
-    }
-
-    unsafe fn select_float_output(&mut self) -> Result<()> {
-        unsafe {
-            let mut idx = 0u32;
-            loop {
-                let Ok(cand) = self.mft.GetOutputAvailableType(0, idx) else {
-                    bail!("CMSAACDecMFT offered no IEEE Float output type");
-                };
-                if let Ok(sub) = cand.GetGUID(&MF_MT_SUBTYPE)
-                    && sub == MFAudioFormat_Float
-                {
-                    self.mft.SetOutputType(0, &cand, 0)?;
-                    let cur = self.mft.GetOutputCurrentType(0)?;
-                    self.out_rate = cur
-                        .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
-                        .unwrap_or(44_100);
-                    self.out_channels =
-                        cur.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(2) as u16;
-                    return Ok(());
-                }
-                idx += 1;
-            }
-        }
-    }
-
-    pub fn flush(&mut self) {
-        if self.configured {
-            unsafe {
-                let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-                let _ = self
-                    .mft
-                    .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-            }
-        }
-    }
-
-    pub fn decode_frame(&mut self, aac_bytes: &[u8], out_pcm: &mut Vec<f32>) -> Result<()> {
-        if aac_bytes.is_empty() {
-            return Ok(());
-        }
-        let len = aac_bytes.len() as u32;
-        unsafe {
-            if len > self.in_buf_cap {
-                let new_cap = len.next_power_of_two().max(4096);
-                let new_buf = MFCreateMemoryBuffer(new_cap)?;
-                self.in_sample.RemoveAllBuffers()?;
-                self.in_sample.AddBuffer(&new_buf)?;
-                self.in_buf = new_buf;
-                self.in_buf_cap = new_cap;
-            }
-            let mut ptr = std::ptr::null_mut();
-            self.in_buf.Lock(&mut ptr, None, None)?;
-            std::ptr::copy_nonoverlapping(aac_bytes.as_ptr(), ptr, aac_bytes.len());
-            self.in_buf.Unlock()?;
-            self.in_buf.SetCurrentLength(len)?;
-
-            self.mft.ProcessInput(0, &self.in_sample, 0)?;
-            self.pull_outputs(out_pcm)?;
-        }
-        Ok(())
-    }
-
-    pub fn drain(&mut self, out_pcm: &mut Vec<f32>) -> Result<()> {
-        if !self.configured {
-            return Ok(());
-        }
-        unsafe {
-            let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
-            self.pull_outputs(out_pcm)?;
-        }
-        Ok(())
-    }
-
-    unsafe fn pull_outputs(&mut self, out_pcm: &mut Vec<f32>) -> Result<()> {
-        unsafe {
-            loop {
-                if !self.out_provides_samples
-                    && let Ok(buf) = self.out_sample.GetBufferByIndex(0)
-                {
-                    let _ = buf.SetCurrentLength(0);
-                }
-                let mut odb = MFT_OUTPUT_DATA_BUFFER {
-                    dwStreamID: 0,
-                    pSample: if self.out_provides_samples {
-                        ManuallyDrop::new(None)
-                    } else {
-                        ManuallyDrop::new(Some(self.out_sample.clone()))
-                    },
-                    dwStatus: 0,
-                    pEvents: ManuallyDrop::new(None),
-                };
-                let mut status = 0u32;
-                let res = self
-                    .mft
-                    .ProcessOutput(0, std::slice::from_mut(&mut odb), &mut status);
-                let produced = ManuallyDrop::into_inner(odb.pSample);
-                let _events = ManuallyDrop::into_inner(odb.pEvents);
-
-                match res {
-                    Ok(()) => {
-                        if let Some(sample) = produced
-                            && let Ok(buf) = sample.ConvertToContiguousBuffer()
-                        {
-                            let mut ptr = std::ptr::null_mut();
-                            let mut cur_len = 0u32;
-                            buf.Lock(&mut ptr, None, Some(&mut cur_len))?;
-                            let n_floats = (cur_len as usize) / 4;
-                            if n_floats > 0 && !ptr.is_null() {
-                                let slice = std::slice::from_raw_parts(ptr as *const f32, n_floats);
-                                out_pcm.extend_from_slice(slice);
-                            }
-                            buf.Unlock()?;
-                        }
-                    }
-                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
-                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                        self.select_float_output()?;
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            Ok(())
-        }
-    }
+#[cfg(target_os = "macos")]
+pub(crate) fn check_audio_output() -> Result<()> {
+    Output::open().map(|_| ())
 }
 
 pub struct Resampler {
@@ -1368,10 +959,115 @@ pub struct AudioEngine {
 
 impl AudioEngine {
     pub fn start(tx: Sender<Message>) -> Result<Self> {
-        ensure_mf()?;
-        let session = WasapiSession::open()?;
-        let mix = session.mix;
+        initialize_decoder()?;
         let warm_aac = AacDecoder::prewarm().ok();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
+        let (state_tx, state_rx) = std::sync::mpsc::sync_channel(0);
+        let tx_render = tx.clone();
+        let render_handle = thread::Builder::new()
+            .name("sona-output".into())
+            .spawn(move || {
+                let _thread = OutputThread::new();
+                let session = match Output::open() {
+                    Ok(session) => session,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                };
+                if ready_tx.send(Ok(session.mix)).is_err() {
+                    return;
+                }
+                let Ok(sh): Result<Arc<(Mutex<RingState>, Condvar)>, _> = state_rx.recv() else {
+                    return;
+                };
+                let mut sess_opt = Some(session);
+                let mut queued_generation = None;
+                let mut eq = EqProcessor::default();
+                loop {
+                    let generation = {
+                        let mut g = sh.0.lock().unwrap();
+                        loop {
+                            if g.quit {
+                                break None;
+                            }
+                            if g.sleep_requested {
+                                g.sleep_requested = false;
+                                g.keep_output_until = None;
+                                sess_opt = None;
+                                queued_generation = None;
+                                continue;
+                            }
+                            if g.wake_requested {
+                                g.wake_requested = false;
+                                if sess_opt.is_none() {
+                                    drop(g);
+                                    sess_opt = Output::open().ok();
+                                    g = sh.0.lock().unwrap();
+                                    continue;
+                                }
+                            }
+                            let ready = g.playing
+                                && (!g.pcm.is_empty()
+                                    || g.eof
+                                    || sess_opt.as_ref().is_some_and(|s| s.started));
+                            if ready
+                                || g.keep_output_until
+                                    .is_some_and(|until| Instant::now() < until)
+                            {
+                                break Some(g.generation);
+                            }
+                            if let Some(s) = sess_opt.as_mut() {
+                                s.pause();
+                            }
+                            g = sh.1.wait(g).unwrap();
+                        }
+                    };
+                    let Some(generation) = generation else { break };
+                    if sess_opt.is_none() {
+                        sess_opt = Output::open().ok();
+                    }
+                    let Some(sess) = sess_opt.as_mut() else {
+                        let _ = tx_render.send(Message::Engine(
+                            generation,
+                            EngineEvent::Failed("Audio output device unavailable".into()),
+                        ));
+                        let mut g = sh.0.lock().unwrap();
+                        if g.generation == generation {
+                            g.playing = false;
+                            g.keep_output_until = None;
+                        }
+                        continue;
+                    };
+
+                    // Pre-fill hardware buffer before calling Start() so first sample plays immediately.
+                    if !sess.started {
+                        if queued_generation.is_some_and(|queued| queued != generation) {
+                            sess.reset();
+                            queued_generation = None;
+                        }
+                        fill_output_buffer(sess, &sh, &tx_render, &mut eq, &mut queued_generation);
+                        if let Err(error) = sess.start() {
+                            sess_opt = None;
+                            queued_generation = None;
+                            let _ = tx_render.send(Message::Engine(
+                                generation,
+                                EngineEvent::Failed(format!("{error:#}")),
+                            ));
+                            let mut g = sh.0.lock().unwrap();
+                            if g.generation == generation {
+                                g.playing = false;
+                                g.keep_output_until = None;
+                            }
+                            continue;
+                        }
+                    }
+
+                    sess.wait();
+                    fill_output_buffer(sess, &sh, &tx_render, &mut eq, &mut queued_generation);
+                }
+            })?;
+        let mix = ready_rx.recv()??;
         let level = Arc::new(AtomicU32::new(0));
 
         let shared = Arc::new((
@@ -1404,108 +1100,11 @@ impl AudioEngine {
             Condvar::new(),
         ));
 
+        state_tx
+            .send(Arc::clone(&shared))
+            .map_err(|_| anyhow::anyhow!("Audio output thread exited during startup"))?;
+
         let active_gen = Arc::new(AtomicU64::new(0));
-        let sh = Arc::clone(&shared);
-        let tx_render = tx.clone();
-
-        let render_handle = thread::Builder::new()
-            .name("sona-wasapi".into())
-            .spawn(move || {
-                ensure_com_mta();
-                let mut task_index = 0;
-                let mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task_index) };
-                if mmcss.is_err() {
-                    unsafe {
-                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-                    }
-                }
-                let mut sess_opt = Some(session);
-                loop {
-                    let generation = {
-                        let mut g = sh.0.lock().unwrap();
-                        loop {
-                            if g.quit {
-                                break None;
-                            }
-                            if g.sleep_requested {
-                                g.sleep_requested = false;
-                                g.keep_output_until = None;
-                                sess_opt = None;
-                                continue;
-                            }
-                            if g.wake_requested {
-                                g.wake_requested = false;
-                                if sess_opt.is_none() {
-                                    drop(g);
-                                    sess_opt = WasapiSession::open().ok();
-                                    g = sh.0.lock().unwrap();
-                                    continue;
-                                }
-                            }
-                            let ready = g.playing
-                                && (!g.pcm.is_empty()
-                                    || g.eof
-                                    || sess_opt.as_ref().is_some_and(|s| s.started));
-                            if ready
-                                || g.keep_output_until
-                                    .is_some_and(|until| Instant::now() < until)
-                            {
-                                break Some(g.generation);
-                            }
-                            if let Some(s) = sess_opt.as_mut() {
-                                s.stop();
-                            }
-                            g = sh.1.wait(g).unwrap();
-                        }
-                    };
-                    let Some(generation) = generation else { break };
-                    if sess_opt.is_none() {
-                        sess_opt = WasapiSession::open().ok();
-                    }
-                    let Some(sess) = sess_opt.as_mut() else {
-                        let _ = tx_render.send(Message::Engine(
-                            generation,
-                            EngineEvent::Failed("Audio output device unavailable".into()),
-                        ));
-                        let mut g = sh.0.lock().unwrap();
-                        if g.generation == generation {
-                            g.playing = false;
-                            g.keep_output_until = None;
-                        }
-                        continue;
-                    };
-
-                    // Pre-fill hardware buffer before calling Start() so first sample plays immediately.
-                    if !sess.started {
-                        if sess
-                            .queued_generation
-                            .is_some_and(|queued| queued != generation)
-                        {
-                            unsafe {
-                                let _ = sess.client.Reset();
-                            }
-                            sess.queued_generation = None;
-                        }
-                        fill_wasapi_buffer(sess, &sh, &tx_render);
-                        if sess.start().is_err() {
-                            sess_opt = WasapiSession::open().ok();
-                            continue;
-                        }
-                    }
-
-                    unsafe {
-                        let _ = WaitForSingleObject(sess.event, 40);
-                    }
-                    fill_wasapi_buffer(sess, &sh, &tx_render);
-                }
-                drop(sess_opt);
-                if let Ok(handle) = mmcss {
-                    unsafe {
-                        let _ = AvRevertMmThreadCharacteristics(handle);
-                    }
-                }
-            })?;
-
         let (decode_tx, decode_rx) = std::sync::mpsc::channel::<DecodeJob>();
         let decode_sh = Arc::clone(&shared);
         let decode_reply = tx.clone();
@@ -1513,7 +1112,7 @@ impl AudioEngine {
         let decode_handle = thread::Builder::new()
             .name("sona-decode".into())
             .spawn(move || {
-                ensure_com_mta();
+                initialize_decoder_thread();
                 while let Ok(job) = decode_rx.recv() {
                     match job {
                         DecodeJob::Quit => break,
@@ -1885,7 +1484,7 @@ impl AudioEngine {
     }
 
     /// Cold-start streaming directly from `ActiveStream`, pushing the very first
-    /// decoded PCM chunk into WASAPI immediately without waiting for a full lead-in buffer.
+    /// decoded PCM chunk to the native output without waiting for a full lead-in buffer.
     pub fn start_cold_mp4(
         &self,
         stream: Arc<ActiveStream>,
@@ -2202,13 +1801,14 @@ fn blend_pcm(
     }
 }
 
-fn fill_wasapi_buffer(
-    sess: &mut WasapiSession,
-    sh: &Arc<(Mutex<RingState>, Condvar)>,
+fn fill_output_buffer(
+    sess: &mut Output,
+    sh: &(Mutex<RingState>, Condvar),
     tx: &Sender<Message>,
+    eq: &mut EqProcessor,
+    queued_generation: &mut Option<u64>,
 ) {
-    let padding = sess.padding();
-    let avail_frames = sess.buffer_frames.saturating_sub(padding);
+    let avail_frames = sess.available_frames();
     if avail_frames == 0 {
         return;
     }
@@ -2231,12 +1831,11 @@ fn fill_wasapi_buffer(
         let avail_pcm_frames = g.pcm.len() / ch;
         let take_frames = avail_frames.min(avail_pcm_frames as u32);
         let vol = g.volume;
-        if sess.queued_generation != Some(generation) || g.seeking {
-            sess.eq.reset();
+        if *queued_generation != Some(generation) || g.seeking {
+            eq.reset();
         }
-        if sess.eq.version != g.eq_version {
-            sess.eq
-                .update(&g.eq, sess.mix.sample_rate as f32, g.eq_version);
+        if eq.version != g.eq_version {
+            eq.update(&g.eq, sess.mix.sample_rate as f32, g.eq_version);
         }
 
         if take_frames > 0 {
@@ -2279,58 +1878,62 @@ fn fill_wasapi_buffer(
                     Ordering::Relaxed,
                 );
             }
-            unsafe {
-                if let Ok(ptr) = sess.render.GetBuffer(take_frames) {
-                    if sess.mix.is_float && sess.mix.bits_per_sample == 32 {
-                        let dst = std::slice::from_raw_parts_mut(ptr as *mut f32, take_floats);
-                        let (head, tail) = dst.split_at_mut(first.len());
-                        head.copy_from_slice(first);
-                        tail.copy_from_slice(second);
-                        if sess.eq.active {
-                            sess.eq.process_slice(ch, dst);
+            let mix = sess.mix;
+            if sess.write(take_frames, |ptr| unsafe {
+                if mix.is_float && mix.bits_per_sample == 32 {
+                    let ptr = ptr.cast::<f32>();
+                    std::ptr::copy_nonoverlapping(first.as_ptr(), ptr, first.len());
+                    std::ptr::copy_nonoverlapping(
+                        second.as_ptr(),
+                        ptr.add(first.len()),
+                        second.len(),
+                    );
+                    let dst = std::slice::from_raw_parts_mut(ptr, take_floats);
+                    if eq.active {
+                        eq.process_slice(ch, dst);
+                    }
+                    if vol > 1. {
+                        for sample in dst {
+                            *sample = (*sample * vol).clamp(-1.0, 1.0);
                         }
-                        if vol > 1. {
-                            for d in dst.iter_mut() {
-                                *d = (*d * vol).clamp(-1.0, 1.0);
-                            }
-                        } else if vol != 1. {
-                            for d in dst.iter_mut() {
-                                *d *= vol;
-                            }
-                        }
-                    } else if sess.mix.bits_per_sample == 16 {
-                        let dst = std::slice::from_raw_parts_mut(ptr as *mut i16, take_floats);
-                        let eq = &mut sess.eq;
-                        for (i, (dst, &sample)) in
-                            dst.iter_mut().zip(first.iter().chain(second)).enumerate()
-                        {
-                            let s = if eq.active {
-                                eq.process_sample(i % ch, sample)
-                            } else {
-                                sample
-                            };
-                            let sample = (s * vol).clamp(-1.0, 1.0);
-                            *dst = (sample * 32767.0) as i16;
+                    } else if vol != 1. {
+                        for sample in dst {
+                            *sample *= vol;
                         }
                     }
-                    let before = g.pcm.len();
-                    g.pcm.drain(..take_floats);
-                    if sess.render.ReleaseBuffer(take_frames, 0).is_ok() {
-                        g.listening_frames += u64::from(take_frames);
+                } else if mix.bits_per_sample == 16 {
+                    let ptr = ptr.cast::<i16>();
+                    for (i, &sample) in first.iter().chain(second).enumerate() {
+                        let sample = if eq.active {
+                            eq.process_sample(i % ch, sample)
+                        } else {
+                            sample
+                        };
+                        ptr.add(i)
+                            .write(((sample * vol).clamp(-1.0, 1.0) * 32767.0) as i16);
                     }
-                    sess.queued_generation = Some(generation);
-                    g.rendered_frames += take_frames as u64;
-                    if !g.started_notified {
-                        g.started_notified = true;
-                        notify_event = Some((generation, EngineEvent::Playing));
-                    }
-                    let refill_at = g.refill_at + g.blend_frames * ch;
-                    if before > refill_at && g.pcm.len() <= refill_at {
-                        sh.1.notify_all();
-                    }
+                } else {
+                    ptr.write_bytes(
+                        0,
+                        take_floats * usize::from(mix.bits_per_sample).div_ceil(8),
+                    );
+                }
+            }) {
+                let before = g.pcm.len();
+                g.pcm.drain(..take_floats);
+                g.listening_frames += u64::from(take_frames);
+                *queued_generation = Some(generation);
+                g.rendered_frames += u64::from(take_frames);
+                if !g.started_notified {
+                    g.started_notified = true;
+                    notify_event = Some((generation, EngineEvent::Playing));
+                }
+                let refill_at = g.refill_at + g.blend_frames * ch;
+                if before > refill_at && g.pcm.len() <= refill_at {
+                    sh.1.notify_all();
                 }
             }
-        } else if g.eof && padding == 0 && !g.ended_notified {
+        } else if g.eof && !g.ended_notified && sess.drained() {
             g.ended_notified = true;
             g.playing = false;
             g.keep_output_until = Some(Instant::now() + OUTPUT_KEEPALIVE);
@@ -2354,8 +1957,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wasapi_and_aac_mft_prewarm_succeed() {
-        ensure_com_mta();
+    fn native_aac_decoder_accepts_aac_lc() {
+        initialize_decoder_thread();
         let aac = AacDecoder::prewarm();
         assert!(aac.is_ok(), "AacDecoder prewarm failed: {:?}", aac.err());
         let mut dec = aac.unwrap();
@@ -2365,6 +1968,22 @@ mod tests {
             .expect("AAC configure");
         assert_eq!(rate, 44_100);
         assert_eq!(ch, 2);
+        #[cfg(target_os = "macos")]
+        {
+            // Exercise the Audio Toolbox callback and EOF/reset behavior on CI.
+            let mut pcm = Vec::new();
+            for _ in 0..4 {
+                dec.decode_frame(AAC_LC_SILENCE, &mut pcm).unwrap();
+            }
+            dec.drain(&mut pcm).unwrap();
+            assert!(!pcm.is_empty() && pcm.iter().all(|sample| sample.abs() < 0.001));
+            dec.flush();
+            pcm.clear();
+            for _ in 0..4 {
+                dec.decode_frame(AAC_LC_SILENCE, &mut pcm).unwrap();
+            }
+            assert!(!pcm.is_empty());
+        }
     }
 
     #[test]

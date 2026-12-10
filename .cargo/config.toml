@@ -7,6 +7,9 @@
 # on the oldest CPUs supported by the corresponding Windows version.  Crypto
 # code (ring) selects AES/AVX/AVX2 implementations at runtime via CPUID.
 
+[env]
+MACOSX_DEPLOYMENT_TARGET = "13.0"
+
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-cpu=x86-64", "-C", "target-feature=+crt-static"]
 

@@ -5,12 +5,13 @@ use gpui::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    io, thread,
+    io,
+    path::{Path, PathBuf},
+    thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::windows::named_pipe::ClientOptions,
     sync::{mpsc, watch},
     task::JoinSet,
     time::{Instant, sleep, sleep_until, timeout},
@@ -320,13 +321,9 @@ async fn supervise(mut desired: watch::Receiver<Desired>, events: async_channel:
     let mut workers = JoinSet::new();
     for index in 0..SLOTS {
         let reports = reports.clone();
-        workers.spawn(run_pipe(
-            format!(r"\\.\pipe\discord-ipc-{index}"),
-            desired.clone(),
-            move |status| {
-                let _ = reports.send((index, status));
-            },
-        ));
+        workers.spawn(run_pipe(ipc_paths(index), desired.clone(), move |status| {
+            let _ = reports.send((index, status));
+        }));
     }
     drop(reports);
     let mut status = Status::Connecting;
@@ -347,7 +344,44 @@ async fn supervise(mut desired: watch::Receiver<Desired>, events: async_channel:
     while workers.join_next().await.is_some() {}
 }
 
-async fn run_pipe(path: String, mut desired: watch::Receiver<Desired>, report: impl Fn(Status)) {
+#[cfg(target_os = "windows")]
+fn ipc_paths(index: usize) -> Vec<PathBuf> {
+    vec![format!(r"\\.\pipe\discord-ipc-{index}").into()]
+}
+
+#[cfg(target_os = "macos")]
+fn ipc_paths(index: usize) -> Vec<PathBuf> {
+    let name = format!("discord-ipc-{index}");
+    let mut paths = Vec::new();
+    for dir in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .chain([PathBuf::from("/tmp")])
+    {
+        let path = dir.join(&name);
+        if path.is_absolute() && !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+#[cfg(target_os = "windows")]
+async fn connect_pipe(path: &Path) -> io::Result<impl AsyncRead + AsyncWrite + Unpin> {
+    tokio::net::windows::named_pipe::ClientOptions::new().open(path)
+}
+
+#[cfg(target_os = "macos")]
+async fn connect_pipe(path: &Path) -> io::Result<impl AsyncRead + AsyncWrite + Unpin> {
+    tokio::net::UnixStream::connect(path).await
+}
+
+async fn run_pipe(
+    paths: Vec<PathBuf>,
+    mut desired: watch::Receiver<Desired>,
+    report: impl Fn(Status),
+) {
     loop {
         if desired
             .wait_for(|value| matches!(value, Desired::Playing(_)))
@@ -356,7 +390,14 @@ async fn run_pipe(path: String, mut desired: watch::Receiver<Desired>, report: i
         {
             return;
         }
-        if let Ok(stream) = ClientOptions::new().open(&path) {
+        for path in &paths {
+            let stream = tokio::select! {
+                result = timeout(RPC_TIMEOUT, connect_pipe(path)) => match result {
+                    Ok(Ok(stream)) => stream,
+                    _ => continue,
+                },
+                _ = desired.wait_for(|value| !matches!(value, Desired::Playing(_))) => break,
+            };
             report(Status::Connecting);
             let mut rpc = Rpc::new(stream);
             let ready = tokio::select! {
@@ -365,6 +406,7 @@ async fn run_pipe(path: String, mut desired: watch::Receiver<Desired>, report: i
             };
             if ready {
                 let _ = serve(&mut rpc, &mut desired, &report).await;
+                break;
             }
         }
         report(Status::Unavailable);
@@ -571,20 +613,34 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Rpc<T> {
 mod tests {
     use super::*;
     use crate::library::catalog::TrackData;
+    #[cfg(target_os = "windows")]
     use tokio::net::windows::named_pipe::ServerOptions;
 
     #[tokio::test]
     async fn listening_card_respects_opt_in_and_clears_on_pause_and_disable() -> io::Result<()> {
-        let path = format!(
-            r"\\.\pipe\sona-discord-test-{}-{}",
-            std::process::id(),
-            fastrand::u64(..)
-        );
-        let server = ServerOptions::new()
-            .first_pipe_instance(true)
-            .create(&path)?;
+        #[cfg(target_os = "windows")]
+        let (path, server) = {
+            let path: PathBuf = format!(
+                r"\\.\pipe\sona-discord-test-{}-{}",
+                std::process::id(),
+                fastrand::u64(..)
+            )
+            .into();
+            let server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&path)?;
+            (path, server)
+        };
+        #[cfg(target_os = "macos")]
+        let dir = tempfile::tempdir()?;
+        #[cfg(target_os = "macos")]
+        let (path, server) = {
+            let path = dir.path().join("discord-ipc-test");
+            let server = tokio::net::UnixListener::bind(&path)?;
+            (path, server)
+        };
         let (desired, receiver) = watch::channel(Desired::Off);
-        let worker = tokio::spawn(run_pipe(path, receiver, |_| {}));
+        let worker = tokio::spawn(run_pipe(vec![path], receiver, |_| {}));
         let track = TrackData {
             id: "abc123_XYZ9".into(),
             title: "Window Light".into(),
@@ -597,16 +653,22 @@ mod tests {
             Activity::new(&track, 39.0, 180.0, Some("An original line for testing.")).unwrap();
         let (start, end) = activity.timestamps.unwrap();
         assert_eq!(end - start, 180);
-        assert!(
-            timeout(Duration::from_millis(50), server.connect())
-                .await
-                .is_err()
-        );
+        #[cfg(target_os = "windows")]
+        let accept = || server.connect();
+        #[cfg(target_os = "macos")]
+        let accept = || server.accept();
+        assert!(timeout(Duration::from_millis(50), accept()).await.is_err());
 
         timeout(Duration::from_secs(8), async move {
             desired.send_replace(Desired::Playing(activity.clone()));
-            server.connect().await?;
-            let mut client = Rpc::new(server);
+            #[cfg(target_os = "windows")]
+            let stream = {
+                server.connect().await?;
+                server
+            };
+            #[cfg(target_os = "macos")]
+            let (stream, _) = server.accept().await?;
+            let mut client = Rpc::new(stream);
             let (opcode, body) = client.read().await?;
             assert_eq!(opcode, HANDSHAKE);
             assert_eq!(serde_json::from_slice::<Value>(&body)?, json!({"v": 1, "client_id": CLIENT_ID}));

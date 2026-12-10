@@ -19,7 +19,9 @@ if not exist "%SIGNING_PASSWORDS%" (
     exit /b 1
 )
 
-for /f "usebackq delims=" %%V in (`powershell -NoProfile -Command "$l = Select-String -Path '%ANDROID_DIR%\app\build.gradle' -SimpleMatch 'versionName' | Select-Object -First 1; if ($l) { ($l.Line -split [char]39)[1] } else { '1.0.4' }"`) do set "APP_VERSION=%%V"
+set "APP_VERSION="
+for /f "usebackq delims=" %%V in (`powershell -NoProfile -Command "$l = Select-String -Path '%ANDROID_DIR%\app\build.gradle' -SimpleMatch 'versionName' | Select-Object -First 1; ($l.Line -split [char]39)[1]"`) do set "APP_VERSION=%%V"
+if not defined APP_VERSION exit /b 1
 for /f "usebackq delims=" %%D in (`powershell -NoProfile -Command "[Environment]::GetFolderPath('Desktop')"`) do set "DESKTOP_DIR=%%D"
 
 set "SDK_ROOT=%ANDROID_HOME%"

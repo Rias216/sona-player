@@ -1,9 +1,12 @@
-use super::*;
-use crate::playback::lyrics::{
-    Background, Blur, Look, Morph, PaintedLyric, PrecomputedGlyph, PrecomputedLyric, Scene,
-    ShapedLyric, TheaterNumberEdit, TheaterSettingsTab, Version,
+use super::{
+    fonts::{THEATER_FONT_FAMILY, lyrics_font},
+    *,
 };
-use gpui::{Canvas, LineLayout, Point, TextRun, size};
+use crate::playback::lyrics::{
+    Background, Blur, Look, LyricsFont, Morph, PaintedLyric, PrecomputedGlyph, PrecomputedLyric,
+    Scene, ShapedLyric, TheaterNumberEdit, TheaterSettingsTab, Version,
+};
+use gpui::{Canvas, Font, LineLayout, Point, TextRun, size};
 use std::{f32::consts::TAU, time::Instant};
 use unicode_linebreak::linebreaks;
 use unicode_segmentation::UnicodeSegmentation;
@@ -144,7 +147,9 @@ fn normalize_lyric_whitespace(text: &str) -> std::borrow::Cow<'_, str> {
     if !bytes.is_empty()
         && !bytes[0].is_ascii_whitespace()
         && !bytes[bytes.len() - 1].is_ascii_whitespace()
-        && !bytes.windows(2).any(|w| w[0].is_ascii_whitespace() && w[1].is_ascii_whitespace())
+        && !bytes
+            .windows(2)
+            .any(|w| w[0].is_ascii_whitespace() && w[1].is_ascii_whitespace())
         && !bytes.iter().any(|b| b.is_ascii_whitespace() && *b != b' ')
     {
         return std::borrow::Cow::Borrowed(text);
@@ -164,12 +169,10 @@ impl TheaterWords {
         text: &str,
         width: Pixels,
         font_size: Pixels,
-        weight: FontWeight,
+        font: Font,
         window: &Window,
     ) -> ShapedLyric {
         let text = normalize_lyric_whitespace(text);
-        let mut font = gpui::font("Roboto");
-        font.weight = weight;
         let spacing = font_size * -0.01;
         let shape = |text: &str| {
             let run = TextRun {
@@ -790,7 +793,7 @@ impl Render for TheaterTooltip {
         let text_width_limit = (max_width - horizontal_inset).max(gpui::px(1.));
         let measure = |text: &str, size, weight| {
             let style = gpui::TextStyle {
-                font_family: "Roboto".into(),
+                font_family: THEATER_FONT_FAMILY.into(),
                 font_weight: weight,
                 ..Default::default()
             };
@@ -821,7 +824,7 @@ impl Render for TheaterTooltip {
             .flex()
             .flex_col()
             .gap(gpui::px(3.))
-            .font_family("Roboto")
+            .font_family(THEATER_FONT_FAMILY)
             .text_color(rgb(palette().text))
             .child(
                 div()
@@ -888,7 +891,7 @@ fn theater_reset_button(id: &'static str, cx: &Context<Desk>) -> Stateful<Div> {
     ))
 }
 
-fn preview_lyrics(look: Look, large: bool) -> Div {
+fn preview_lyrics(look: Look, font: LyricsFont, large: bool) -> Div {
     let size = if large {
         (f32::from(look.font_size) * 0.44).clamp(10., 27.)
     } else {
@@ -904,11 +907,14 @@ fn preview_lyrics(look: Look, large: bool) -> Div {
         div()
             .text_size(text_px(if active { size } else { size * 0.75 }))
             .line_height(even_px(if active { size * 1.24 } else { size * 0.98 }))
-            .font_weight(if active {
-                FontWeight::BOLD
-            } else {
-                FontWeight::MEDIUM
-            })
+            .font(lyrics_font(
+                font,
+                if active {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::MEDIUM
+                },
+            ))
             .text_color(alpha_color(0xffffff, if active { 0.97 } else { inactive }))
             .truncate()
             .child(line)
@@ -920,7 +926,6 @@ fn preview_lyrics(look: Look, large: bool) -> Div {
         .flex_col()
         .justify_center()
         .px(px(if large { 17. } else { 8. }))
-        .font_family("Roboto")
         .bg(linear_gradient(
             90.,
             linear_color_stop(alpha_color(palette().shell, 0.55 - glow * 0.18), 0.),
@@ -935,7 +940,11 @@ fn preview_lyrics(look: Look, large: bool) -> Div {
         })
 }
 
-fn current_look_preview(artwork: Option<&artwork::TheaterArtwork>, look: Look) -> Div {
+fn current_look_preview(
+    artwork: Option<&artwork::TheaterArtwork>,
+    look: Look,
+    font: LyricsFont,
+) -> Div {
     home::inset_surface()
         .overflow_hidden()
         .child(
@@ -944,7 +953,7 @@ fn current_look_preview(artwork: Option<&artwork::TheaterArtwork>, look: Look) -
                 .h(px(96.))
                 .overflow_hidden()
                 .child(backdrop(artwork, look, 0.72, [0., 0.], 1., 0., true))
-                .child(preview_lyrics(look, true)),
+                .child(preview_lyrics(look, font, true)),
         )
         .child(
             div()
@@ -972,7 +981,7 @@ fn preview_tile(
     (title, description): (&'static str, &'static str),
     artwork: Option<&artwork::TheaterArtwork>,
     look: Look,
-    show_lyrics: bool,
+    lyric_font: Option<LyricsFont>,
     selected: bool,
     click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
@@ -994,11 +1003,13 @@ fn preview_tile(
         .child(
             div()
                 .relative()
-                .h(px(if show_lyrics { 54. } else { 40. }))
+                .h(px(if lyric_font.is_some() { 54. } else { 40. }))
                 .overflow_hidden()
                 .rounded(px(5.))
                 .child(backdrop(artwork, look, 0.72, [0., 0.], 1., 0., true))
-                .when(show_lyrics, |el| el.child(preview_lyrics(look, false))),
+                .when_some(lyric_font, |el, font| {
+                    el.child(preview_lyrics(look, font, false))
+                }),
         )
         .child(
             div()
@@ -1373,6 +1384,7 @@ impl Desk {
         let in_theater = tab.is_some();
         let prefs = &self.library.data.lyrics;
         let look = prefs.look;
+        let lyric_font = prefs.font;
         let preset = look.preset_name();
         let mut presets = Vec::new();
         for (name, snapshot) in Look::presets()
@@ -1391,7 +1403,7 @@ impl Desk {
                     (name, hint),
                     self.theater.artwork.as_ref(),
                     snapshot,
-                    true,
+                    Some(lyric_font),
                     preset == Some(name),
                     cx.listener(move |s, _, _, cx| {
                         s.edit(|lib| {
@@ -1520,7 +1532,11 @@ impl Desk {
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(current_look_preview(self.theater.artwork.as_ref(), look))
+                .child(current_look_preview(
+                    self.theater.artwork.as_ref(),
+                    look,
+                    lyric_font,
+                ))
                 .child(presets_body)
                 .child(theater_settings_section("Playback", general_controls));
         }
@@ -1582,7 +1598,7 @@ impl Desk {
                         shade: 46,
                         ..look
                     },
-                    false,
+                    None,
                     look.background == mode,
                     cx.listener(move |s, _, _, cx| {
                         s.edit_lyric_look(|look| look.background = mode);
@@ -1901,10 +1917,39 @@ impl Desk {
                 cx,
             ));
 
+        let font_buttons = [
+            (LyricsFont::Roboto, "Roboto"),
+            (LyricsFont::OriginalMac, "Original Mac"),
+        ]
+        .map(|(choice, label)| {
+            keyboard_control(home::section_tab(
+                ("lyrics-font", choice as usize),
+                label,
+                lyric_font == choice,
+                cx.listener(move |s, _, _, cx| {
+                    s.edit(|lib| {
+                        lib.lyrics.font = choice;
+                        Ok(())
+                    });
+                    cx.notify();
+                }),
+            ))
+            .h(px(28.))
+            .px_2()
+            .whitespace_nowrap()
+        });
+
         let lines_section = div()
             .flex()
             .flex_col()
             .gap_2()
+            .child(
+                settings_row(
+                    "Lyrics font",
+                    "Choose the font for Theatre and player bar lyrics.",
+                )
+                .child(div().flex().gap_1().children(font_buttons)),
+            )
             .child(toggle(
                 "Ambient text",
                 "Allow a glow around the active lyric.",
@@ -2128,7 +2173,14 @@ fn backdrop(
         look.background,
         Background::Fluid | Background::Aurora | Background::Prism
     );
-    let tile = |slot: usize, x: f32, y: f32, width: f32, height: f32, round: f32, alpha: f32| -> Option<Div> {
+    let tile = |slot: usize,
+                x: f32,
+                y: f32,
+                width: f32,
+                height: f32,
+                round: f32,
+                alpha: f32|
+     -> Option<Div> {
         let [dx, dy] = drift(slot);
         let left = x + dx;
         let top = y + dy;
@@ -2526,12 +2578,15 @@ impl Desk {
                                 .flex()
                                 .flex_col()
                                 .gap(gpui::px(4.))
-                                .font_family("Roboto")
+                                .font_family(THEATER_FONT_FAMILY)
                                 .child(motion::reveal(
                                     ("mini-lyric-line", crate::core::app::key_hash(&line)),
                                     div()
                                         .text_size(gpui::px(14.))
-                                        .font_weight(FontWeight::BOLD)
+                                        .font(lyrics_font(
+                                            self.library.data.lyrics.font,
+                                            FontWeight::BOLD,
+                                        ))
                                         .truncate()
                                         .child(line),
                                     self.library.data.lyrics.reduce_motion,
@@ -3116,7 +3171,7 @@ impl Desk {
                     .child(draw_icon(Icon::Lyrics, 38., rgb(palette().accent).into()))
                     .child(
                         div()
-                            .font_family("Roboto")
+                            .font_family(THEATER_FONT_FAMILY)
                             .text_size(gpui::px(32.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette().text))
@@ -3137,7 +3192,7 @@ impl Desk {
             .child(draw_icon(Icon::Lyrics, 38., rgb(palette().accent).into()))
             .child(
                 div()
-                    .font_family("Roboto")
+                    .font_family(THEATER_FONT_FAMILY)
                     .text_size(gpui::px(font_size))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(palette().text))
@@ -3173,8 +3228,9 @@ impl Desk {
         } else {
             FontWeight::MEDIUM
         };
+        let font_choice = self.library.data.lyrics.font;
         let width = gpui::px(pane_width - inset_start - inset_end - 16.);
-        let layout = (width, font_size);
+        let layout = (width, font_size, font_choice);
         let geometry_changed = self.theater.shaped_layout != Some(layout)
             || self
                 .theater
@@ -3253,7 +3309,7 @@ impl Desk {
                     if text.is_empty() { "♪" } else { text },
                     width,
                     font_size,
-                    font_weight,
+                    lyrics_font(font_choice, font_weight),
                     window,
                 )
             }))

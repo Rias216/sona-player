@@ -4,7 +4,7 @@
     Collect license files for the Rust crates linked into a Sona release.
 
 .DESCRIPTION
-    Uses `cargo metadata` and `cargo tree` to find the packages in the Windows
+    Uses `cargo metadata` and `cargo tree` to find the packages in the target
     build graph, copies each package's license/notice files into
     <OutDir>\licenses\<name>-<version>\, and writes <OutDir>\licenses\INDEX.md.
 
@@ -115,3 +115,11 @@ foreach ($spec in ($specs | Sort-Object)) {
 
 Set-Content -LiteralPath (Join-Path $licenseRoot "INDEX.md") -Value ($index -join "`r`n") -Encoding utf8
 Write-Host "Collected licenses for $count packages into $licenseRoot"
+
+$fontRoot = Join-Path $root 'assets/fonts'
+Get-ChildItem -LiteralPath $fontRoot -Recurse -File -Filter 'OFL*.txt' | ForEach-Object {
+    $relativePath = $_.FullName.Substring($fontRoot.Length + 1)
+    $destination = Join-Path (Join-Path $licenseRoot 'fonts') $relativePath
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
+    Copy-Item -LiteralPath $_.FullName -Destination $destination
+}

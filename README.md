@@ -5,7 +5,7 @@
 <h1 align="center">Sona</h1>
 
 <p align="center">
-  <strong>A native music player for Windows and Android with personal mixes, synced lyrics, and shared rooms.</strong><br>
+  <strong>A native music player for Windows, macOS, and Android with personal mixes, synced lyrics, and shared rooms.</strong><br>
   Stream, build a library you can take offline, and see how you listen.
 </p>
 
@@ -27,7 +27,7 @@ reach. **Daily Mixes** draw on your likes and listening history. Start
 **Endless Shuffle** to keep the queue going as you listen and skip, or
 open **Discovery Radio** to explore.
 
-Press **Ctrl+K** to find songs, artists, and albums. Use **Your Library → +**
+Press **Ctrl+K** on Windows or **⌘K** on macOS to find songs, artists, and albums. Use **Your Library → +**
 to create a playlist or import a public Spotify or YouTube Music playlist.
 The track menu lets you queue a song or save it in **Downloads** for offline
 playback.
@@ -40,7 +40,7 @@ cycle into Endless Shuffle.
 
 ![Lyrics Theater midway through Hozier’s The Parting Glass with synced lyrics over the Aurora backdrop.](assets/screenshots/lyrics-theater.webp)
 
-Press **Ctrl+Shift+L** during playback to open Theater. When synced lyrics
+Press **Ctrl+Shift+L** on Windows or **⌘⇧L** on macOS during playback to open Theater. When synced lyrics
 are available, the current line follows the song against a backdrop drawn
 from the cover art. Choose another lyric version, adjust timing for the
 track, or go full screen.
@@ -55,22 +55,22 @@ breakdowns, rankings, and recent plays. Each card can be reordered or
 resized. Switch between 7 days, 30 days, and all time to see how your
 listening changes.
 
-## Sync phone and PC
+## Sync your phone and desktop
 
-On Windows, open **Settings → Integrations → Sync phone and PC** and
-select **Link phone** to display a pairing QR code. On Android, open
+On Windows or macOS, go to **Settings → Integrations** and select
+**Link phone** under **Device Sync** to display a pairing QR code. On Android, open
 **Profile → Sync devices** and tap **Scan QR code** to scan the screen.
 You can also copy or paste a manual pairing code if needed. Pairing codes
 expire after five minutes.
 
-Linked devices share listening history and time, your display name, Windows
+Linked devices share listening history and time, your display name, desktop
 profile artwork, and Friends approvals. Android also lets you choose local
 profile artwork through the system image picker. Both apps use your existing
 Friends identity to update profiles for approved friends. Open both apps online
 to complete the first sync.
 
 On Android, open **Now Playing** or **Lyrics Theater** and use the device
-picker to switch between **This phone** and **Windows PC**. The player
+picker to switch between your phone and the linked desktop. The player
 shows the selected device’s track and controls. When both devices play
 independently, each qualified play counts and the profile adds the listening
 time from both.
@@ -114,7 +114,7 @@ can tune six parametric bands, normalize loudness, or add short transitions
 with **Song Blend**.
 
 On Android, the gear opens **Audio & EQ**, **Appearance**, and
-**Lyrics Theater** settings. Theme presets and share codes work across both
+**Lyrics Theater** settings. Theme presets and share codes work across
 platforms.
 
 *Captured at 1404 × 690 using saved appearance and theater settings.
@@ -126,7 +126,10 @@ Get the [latest Sona release](https://github.com/Rias216/sona-player/releases/la
 
 - **Windows x64.** Run the installer, or extract the portable ZIP and open
   `sona.exe`. Press **Ctrl+K** to find a song and start listening.
-- **Android.** Download and install the `arm64-v8a.apk` on an ARM64 device
+- **macOS 13 or later.** When Mac downloads are available, choose the
+  `macos-arm64.dmg` for Apple Silicon or `macos-x86_64.dmg` for Intel. Open
+  the disk image, drag **Sona** to **Applications**, and press **⌘K** to search.
+- **Android.** Download the `arm64-v8a.apk` from a release with Android assets and install it on an ARM64 device
   running Android 8.0 or later. Open **Search** to find music.
 
 <details>
@@ -156,13 +159,32 @@ driver, Windows audio device, and media components first.
 </details>
 
 <details>
+<summary>macOS requirements and troubleshooting</summary>
+
+Sona uses Metal for the interface, Core Audio for sound output, Audio Toolbox
+for AAC decoding, and AVFoundation for fallback streams. Run the compatibility
+check from Terminal after copying Sona to Applications.
+
+```bash
+/Applications/Sona.app/Contents/MacOS/sona --compat-check
+```
+
+The report is in `~/Library/Application Support/Sona/compat-report.json` and
+startup diagnostics are in `~/Library/Application Support/Sona/logs/sona.log`.
+Builds with an ad-hoc signature may prompt for approval in Privacy & Security.
+[Apple's guide to opening downloaded apps](https://support.apple.com/en-us/102445)
+
+</details>
+
+<details>
 <summary>Library storage and network use</summary>
 
 Sona saves playlists, likes, listening history, and preferences in
-`%LOCALAPPDATA%\Sona\library.json`. Offline songs live in `downloads`
-under that directory. Set `SONA_DATA_DIR` to use a different location.
-On first run, Sona can migrate the library JSON from
-`%LOCALAPPDATA%\MusicDesk`.
+`library.json` and offline songs in `downloads` under the application data
+directory. Windows uses `%LOCALAPPDATA%\Sona` and can migrate `library.json`
+from `%LOCALAPPDATA%\MusicDesk` on first run. macOS uses
+`~/Library/Application Support/Sona`. Set `SONA_DATA_DIR` to use a different
+location. Windows DPAPI and macOS Keychain protect the local Friends identity.
 
 Sona contacts YouTube Music and YouTube media and artwork hosts for
 catalog and playback, LRCLIB for lyrics, and MusicBrainz and ListenBrainz
@@ -195,12 +217,67 @@ Set `ISCC_PATH` to point to a custom Inno Setup compiler. To package a
 local build with the updater disabled, run `& .\scripts\package.ps1 -UpdateUrl ''`.
 These packages go in `dist\unsigned`. [Third-party notices](THIRD_PARTY_NOTICES.md)
 
+On macOS, install Xcode with the Metal compiler, the pinned Rust toolchain, and
+PowerShell 7.3 or later. Run the packaging script on the target architecture.
+
+```bash
+pwsh -File scripts/package-macos.ps1
+```
+
+The script writes an architecture-specific DMG to `dist/`. Build output is in
+`target/<target>/release/sona`. Use `-Target x86_64-apple-darwin` or
+`-Target aarch64-apple-darwin` to select a Rust target explicitly.
+
+### Desktop releases from GitHub Actions
+
+The [Desktop workflow](.github/workflows/desktop.yml) builds and tests Windows
+x64, macOS Intel, and macOS Apple Silicon on native runners. Pushes, pull
+requests, and manual runs produce downloadable Actions artifacts. To publish,
+update `Cargo.toml` and `Cargo.lock`, then push the matching `v<version>` tag.
+If `package.metadata.release-version` is set in `Cargo.toml`, use that label
+for the tag. Cargo and signed update manifests continue to use the numeric
+package version.
+The workflow publishes the Windows installer and portable ZIP alongside both
+Mac disk images after the matrix passes.
+
+For Developer ID signing and Apple notarization on tagged runs, configure
+`SONA_MACOS_CERTIFICATE_P12` (base64-encoded Developer ID Application certificate
+and private key), `SONA_MACOS_CERTIFICATE_PASSWORD`, `SONA_MACOS_APPLE_ID`,
+`SONA_MACOS_APP_PASSWORD` (app-specific password), and `SONA_MACOS_TEAM_ID` as
+GitHub Actions secrets. When these are absent, macOS packages use an ad-hoc
+signature. [Apple's notarization documentation](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+
+The workflow runs the compatibility report from the unpacked Windows ZIP and
+both mounted disk images. It verifies the Mac binary architecture, the macOS
+13.0 deployment target in both the executable and bundle, the bundle signature,
+native AAC decoding, and embedded assets. It also checks the Windows installer
+when the runner has a compatible Direct3D device. The reports record missing
+GPU or audio endpoints, and the workflow skips the playback fixtures that
+require an audio endpoint when none is available.
+
+Testing on physical Macs is still needed for interactive rendering and
+shortcuts, the system eyedropper, Keychain prompts across upgrades, Gatekeeper
+on a clean install, live Discord and phone pairing, audio device switching,
+playback latency, and frame pacing. The hosted jobs use macOS 15 and Windows
+Server 2022. Startup on macOS 13 and 14 and Windows 10 needs a separate check.
+
 ### Publishing in-app updates
 
-Release builds use the signed `latest.json` asset from the public
-[`Rias216/sona-player` GitHub release](https://github.com/Rias216/sona-player/releases/latest).
-On the Windows release machine, create the release signing key on the
-first packaging run.
+Set `SONA_UPDATE_KEY_PKCS8` in GitHub Actions to the base64-encoded PKCS#8
+version of the ECDSA P-256 update signing key. Tagged builds embed its public key
+and publish signed manifests alongside the packages. Windows uses `latest.json`.
+Mac builds use `latest-macos-x86_64.json` and `latest-macos-arm64.json`. Existing
+installations verify manifests with the key embedded in their build. Each new
+latest release needs to carry the manifests its predecessors use.
+
+For a non-exportable Windows CNG key, package on the original signing machine
+from the commit being tagged. Run `scripts/package.ps1` with `-ReleaseTag`
+set to the version tag. Create a GitHub Release draft for that tag with the
+full commit SHA as its target, and attach the installer, portable ZIP, and
+`latest.json`. After the tag's matrix passes, the workflow uses those Windows
+files and adds the Mac disk images and any Mac manifests before publishing.
+
+For local Windows packaging, create a CNG release signing key on the first run.
 
 ```powershell
 & .\scripts\package.ps1 -CreateUpdateKey
@@ -211,23 +288,16 @@ For subsequent releases, run `build-installer-and-zip.bat` or
 the signing key in that account's Windows CNG key store and embeds its
 public key in Sona. Installed copies use that key to verify later releases.
 
-Increase the version in `Cargo.toml` and keep `Cargo.lock` in sync. Create a
-draft GitHub release tagged `v<version>` and attach all three files from
-the same packaging run in `dist`.
-
-- `Sona-<version>-win64-setup.exe`
-- `Sona-<version>-win64.zip`
-- `latest.json`
-
-Publish the draft as the latest stable release. The signed manifest points
-to the installer at the exact release tag. If you use a tag such as `1.0.2`,
-pass `-ReleaseTag 1.0.2` when packaging. Builds installed before the GitHub
-feed was enabled need a one-time manual upgrade using the installer or ZIP.
+When publishing manually, attach the manifest from the same packaging run as
+the installer. The manifest points to the exact release tag. Pass `-ReleaseTag`
+if a manual release uses a tag other than `v<version>`. Packages built without
+an update signing key can be upgraded from GitHub Releases.
 
 Sona checks shortly after launch and every six hours. **Notifications** offers
 **Download**, shows progress, and lets the user choose **Restart Sona** after
-verification. This works for per-user installs and portable folders the user
-can write to. Setup logs to `%LOCALAPPDATA%\Sona\logs\update-setup.log` by
+verification on Windows. This works for per-user installs and portable folders
+the user can write to. On macOS, choose **Open Disk Image** after verification
+and replace the installed app from the mounted image. Setup logs to `%LOCALAPPDATA%\Sona\logs\update-setup.log` by
 default. For a separate release channel, set `SONA_UPDATE_URL` to its manifest
 URL and `SONA_UPDATE_KEY_NAME` to its signing key name. Local test feeds can
 use `http://127.0.0.1`.

@@ -5,12 +5,15 @@
 #ifndef AppVersion
   #error AppVersion must be supplied by package.ps1
 #endif
+#ifndef AppDisplayVersion
+  #define AppDisplayVersion AppVersion
+#endif
 #define AppGuid "{8F098BC4-FA55-4BA1-8740-76C0CBDBD708}"
 
 [Setup]
 AppId={{#AppGuid}
 AppName=Sona
-AppVersion={#AppVersion}
+AppVersion={#AppDisplayVersion}
 AppPublisher=Sona
 DefaultDirName={localappdata}\Programs\Sona
 DefaultGroupName=Sona
@@ -21,7 +24,7 @@ MinVersion=10.0.17134
 UninstallDisplayIcon={app}\sona.exe
 Uninstallable=not IsPortableUpdate
 SetupIconFile=..\assets\sona.ico
-OutputBaseFilename=Sona-{#AppVersion}-win64-setup
+OutputBaseFilename=Sona-{#AppDisplayVersion}-win64-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

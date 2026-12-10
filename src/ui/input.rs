@@ -42,12 +42,19 @@ impl Input {
     ) {
         use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
-        if key.modifiers.alt || key.modifiers.platform {
+        let command = super::shortcut_modifier(key.modifiers) && !key.modifiers.alt;
+        let mac = cfg!(target_os = "macos");
+        if if mac {
+            key.modifiers.control
+        } else {
+            key.modifiers.alt || key.modifiers.platform
+        } {
             return;
         }
+        let by_word = if mac { key.modifiers.alt } else { command };
 
         let previous = || {
-            if key.modifiers.control {
+            if by_word {
                 self.value[..self.cursor]
                     .unicode_word_indices()
                     .next_back()
@@ -61,7 +68,7 @@ impl Input {
             }
         };
         let next = || {
-            if key.modifiers.control {
+            if by_word {
                 self.value
                     .unicode_word_indices()
                     .find(|&(start, _)| start > self.cursor)
@@ -76,8 +83,10 @@ impl Input {
         };
 
         let selection = self.selection();
-        let collapse = !key.modifiers.shift && !key.modifiers.control;
+        let collapse = !key.modifiers.shift && !by_word && !(mac && command);
         let destination = match key.key.as_str() {
+            "left" if mac && command => Some(0),
+            "right" if mac && command => Some(self.value.len()),
             "left" if collapse && selection.is_some() => {
                 selection.as_ref().map(|range| range.start)
             }
@@ -97,7 +106,7 @@ impl Input {
             return;
         }
 
-        let insert = match (key.modifiers.control, key.key.as_str()) {
+        let insert = match (command, key.key.as_str()) {
             (_, "backspace") => {
                 let range = selection.unwrap_or_else(|| previous()..self.cursor);
                 self.replace(range, "");

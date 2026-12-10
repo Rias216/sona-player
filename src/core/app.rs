@@ -247,6 +247,7 @@ pub(crate) struct Desk {
     pub(crate) theme_picker_motion: [ui::ThemePickerMotion; 3],
     pub(crate) theme_row_motion: [ui::MeasuredReveal; 3],
     pub(crate) theme_motion: ui::ThemeMotion,
+    #[cfg(target_os = "windows")]
     pub(crate) window_border_color: Option<u32>,
     pub(crate) editing_search: bool,
     pub(crate) dialog: Option<Dialog>,
@@ -501,7 +502,7 @@ impl Desk {
                 Ok(staged) => {
                     self.notifications_unread |=
                         !matches!(self.dialog, Some(Dialog::Notifications));
-                    self.show_action_notice("Update ready. Restart Sona from Notifications", cx);
+                    self.show_action_notice(update::UPDATE_READY, cx);
                     self.app_update = update::State::Ready(staged);
                 }
                 Err(error) => {
@@ -2524,8 +2525,9 @@ impl Desk {
     }
     pub(crate) fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
-        let ctrl =
-            k.modifiers.control && !k.modifiers.shift && !k.modifiers.alt && !k.modifiers.platform;
+        let shortcut = ui::shortcut_modifier(k.modifiers) && !k.modifiers.alt;
+        let command = shortcut && !k.modifiers.shift;
+        let mute = shortcut && k.key == "m" && k.modifiers.shift == cfg!(target_os = "macos");
         if e.is_held && matches!(k.key.as_str(), "escape" | "f11") {
             return;
         }
@@ -2574,9 +2576,7 @@ impl Desk {
             && !self.editing_search
             && self.dialog.is_none()
             && k.key == "v"
-            && k.modifiers.control
-            && !k.modifiers.shift
-            && !k.modifiers.alt
+            && command
         {
             self.paste_social(cx);
             return;
@@ -2721,25 +2721,32 @@ impl Desk {
                 cx.notify();
             }
             return;
-        } else if k.modifiers.control && (k.modifiers.alt || k.modifiers.platform) {
+        } else if k.modifiers.secondary() && !shortcut {
             return;
-        } else if k.modifiers.control && k.modifiers.shift && k.key == "l" && !e.is_held {
+        } else if shortcut && k.modifiers.shift && k.key == "l" && !e.is_held {
             self.toggle_lyrics();
-        } else if k.modifiers.control && k.modifiers.shift && k.key == "q" && !e.is_held {
+        } else if shortcut
+            && k.modifiers.shift
+            && k.key.eq_ignore_ascii_case(ui::QUEUE_SHORTCUT)
+            && !e.is_held
+        {
             self.toggle_panel(Page::Queue);
-        } else if ctrl && matches!(k.key.as_str(), "k" | "l" | "f") {
+        } else if command && matches!(k.key.as_str(), "k" | "l" | "f") {
             self.open_search(window);
             self.search_input.select_all();
-        } else if ctrl && matches!(k.key.as_str(), "," | "/") {
+        } else if command && matches!(k.key.as_str(), "," | "/") {
             self.navigate(Page::Settings);
             if k.key == "/" {
                 self.select_settings_section(SettingsSection::Shortcuts);
             }
             self.focus.focus(window);
-        } else if ctrl && k.key == "n" && !e.is_held {
+        } else if command && k.key == "n" && !e.is_held {
             let x = (self.sidebar_width(window) + 16.) * UI_SCALE;
             self.open_playlist_editor(PlaylistEditor::New(None), point(px(x), px(85.)));
-        } else if k.modifiers.alt && matches!(k.key.as_str(), "left" | "right") {
+        } else if k.modifiers.alt
+            && matches!(k.key.as_str(), "left" | "right")
+            && !(cfg!(target_os = "macos") && self.editing_search)
+        {
             self.travel(k.key == "left");
         } else if k.key == "tab"
             && !(k.modifiers.control || k.modifiers.alt || k.modifiers.platform)
@@ -2772,16 +2779,16 @@ impl Desk {
                 "up" | "down" => self.move_search_selection(k.key == "down", window, cx),
                 _ => {
                     self.search_input.key(k, cx);
-                    self.update_search(k.modifiers.control && k.key == "v", cx);
+                    self.update_search(command && k.key == "v", cx);
                 }
             }
-        } else if ctrl && !e.is_held && matches!(k.key.as_str(), "left" | "right") {
+        } else if command && !e.is_held && matches!(k.key.as_str(), "left" | "right") {
             if k.key == "left" {
                 self.previous();
             } else {
                 self.next(false);
             }
-        } else if ctrl && matches!(k.key.as_str(), "up" | "down" | "m") {
+        } else if mute || (command && matches!(k.key.as_str(), "up" | "down")) {
             if e.is_held && k.key == "m" {
                 return;
             }

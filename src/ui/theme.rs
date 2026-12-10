@@ -2,6 +2,7 @@ pub(super) use super::palette::mix_color;
 use super::palette::{Palette, SONA};
 use crate::library::{CustomTheme, Theme};
 use gpui::{Bounds, IntoElement, Pixels, RenderImage, Styled, Window, canvas, px, size};
+#[cfg(target_os = "windows")]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     cell::{Cell, RefCell},
@@ -9,6 +10,7 @@ use std::{
     sync::Arc,
     time::Instant,
 };
+#[cfg(target_os = "windows")]
 use windows::Win32::{
     Foundation::{COLORREF, HWND},
     Graphics::Dwm::{DWMWA_BORDER_COLOR, DwmSetWindowAttribute},
@@ -88,6 +90,7 @@ pub(super) fn palette() -> Palette {
     PALETTE.get()
 }
 
+#[cfg(target_os = "windows")]
 pub(super) fn sync_window_border(window: &Window, last_color: &mut Option<u32>) {
     let palette = palette();
     let tint = if window.is_window_active() {
@@ -221,7 +224,7 @@ fn swatch_pixel([accent, background]: [u32; 2], radius: f32, x: f32, y: f32) -> 
     let shade = mix_color(0, color, 0.53 + 0.47 * light);
     let shade = mix_color(shade, 0xffffff, 0.34 * light.powi(5));
 
-    // GPUI's Windows image atlas uses straight-alpha BGRA.
+    // GPUI's image atlas uses straight-alpha BGRA.
     [
         shade as u8,
         (shade >> 8) as u8,

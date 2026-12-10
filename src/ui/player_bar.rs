@@ -393,7 +393,7 @@ impl Desk {
                         }),
                     )
                     .tooltip(|_, cx| {
-                        cx.new(|_| settings::SidebarTooltip("Previous (Ctrl+←)".into()))
+                        cx.new(|_| settings::SidebarTooltip(format!("Previous ({SHORTCUT_KEY}+←)")))
                             .into()
                     }),
                 )
@@ -447,7 +447,7 @@ impl Desk {
                         }),
                     )
                     .tooltip(|_, cx| {
-                        cx.new(|_| settings::SidebarTooltip("Next (Ctrl+→)".into()))
+                        cx.new(|_| settings::SidebarTooltip(format!("Next ({SHORTCUT_KEY}+→)")))
                             .into()
                     }),
                 )
@@ -918,8 +918,10 @@ impl Desk {
                     }),
                 )
                 .tooltip(|_, cx| {
-                    cx.new(|_| settings::SidebarTooltip("Lyrics theater (Ctrl+Shift+L)".into()))
-                        .into()
+                    cx.new(|_| {
+                        settings::SidebarTooltip(format!("Lyrics theater ({SHORTCUT_KEY}+Shift+L)"))
+                    })
+                    .into()
                 }),
             )
             .child(
@@ -940,7 +942,7 @@ impl Desk {
                     }),
                 )
                 .tooltip(|_, cx| {
-                    cx.new(|_| settings::SidebarTooltip("Queue (Ctrl+Shift+Q)".into()))
+                    cx.new(|_| settings::SidebarTooltip(format!("Queue ({SHORTCUT_KEY}+Shift+Q)")))
                         .into()
                 }),
             )
@@ -968,14 +970,10 @@ impl Desk {
                     let muted = self.volume <= 0.;
                     move |_, cx| {
                         cx.new(|_| {
-                            settings::SidebarTooltip(
-                                if muted {
-                                    "Unmute (Ctrl+M)"
-                                } else {
-                                    "Mute (Ctrl+M)"
-                                }
-                                .into(),
-                            )
+                            settings::SidebarTooltip(format!(
+                                "{} ({SHORTCUT_KEY}+M)",
+                                if muted { "Unmute" } else { "Mute" }
+                            ))
                         })
                         .into()
                     }
