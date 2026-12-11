@@ -1,4 +1,5 @@
 use super::*;
+use crate::library::catalog::SearchSection;
 
 pub(super) fn search_spinner(sz: f32, angle: f32, color: Hsla) -> impl IntoElement {
     canvas(
@@ -268,7 +269,7 @@ impl Desk {
                     }))
             });
         let body = div().flex().flex_col();
-        if self.found.is_empty() && self.found_artists.is_empty() && self.found_albums.is_empty() {
+        if self.search_results.is_empty() {
             let state = if self.search_query.is_empty() {
                 0usize
             } else if self.search_pending {
@@ -316,168 +317,34 @@ impl Desk {
             .gap(px(2.))
             .px(px(6.))
             .py(px(6.));
-        let (artist_count, album_count, found_len) = self.dropdown_result_counts();
-        if artist_count > 0 {
-            results = results.child(section_label("ARTISTS"));
-            for index in 0..artist_count {
-                let artist = self.found_artists[index].clone();
-                results = results.child(self.search_artist_row(
-                    &artist,
-                    self.search_selection == Some(index),
-                    window,
-                    cx,
-                ));
+        let show_labels = self.dropdown_search_sections().count() > 1;
+        let mut offset = 0;
+        for (section, count) in self.dropdown_search_sections() {
+            let title = match section {
+                SearchSection::Songs => "SONGS",
+                SearchSection::Artists => "ARTISTS",
+                SearchSection::Albums => "ALBUMS",
+            };
+            if show_labels {
+                results = results.child(section_label(title));
             }
-        }
-        if album_count > 0 {
-            results = results.child(section_label("ALBUMS"));
-            for index in 0..album_count {
-                results = results.child(self.search_album_row(
-                    self.found_albums[index].clone(),
-                    self.search_selection == Some(artist_count + index),
-                    window,
-                    cx,
-                ));
+            for index in 0..count {
+                let selected = self.search_selection == Some(offset + index);
+                results = match section {
+                    SearchSection::Songs => {
+                        results.child(self.search_song_option(index, selected, window, cx))
+                    }
+                    SearchSection::Artists => {
+                        let artist = self.search_results.artists[index].clone();
+                        results.child(self.search_artist_row(&artist, selected, window, cx))
+                    }
+                    SearchSection::Albums => {
+                        let album = self.search_results.albums[index].clone();
+                        results.child(self.search_album_row(album, selected, window, cx))
+                    }
+                };
             }
-        }
-        if found_len > 0 {
-            if artist_count + album_count > 0 {
-                results = results.child(section_label("SONGS"));
-            }
-            let current_id = self.state.track.as_ref().map(|t| t.id.clone());
-            for index in 0..found_len {
-                let track = self.found[index].clone();
-                let cover = self.covers.get(&track, window, cx);
-                let id = track.id.clone();
-                let title = track.title.clone();
-                let artist_links =
-                    Self::artist_links("search-option-artists", &track.credits_cow(), cx);
-                let menu_track = track.clone();
-                let selected = self.search_selection == Some(index + artist_count + album_count);
-                let is_current = current_id.as_deref() == Some(id.as_str());
-                let is_playing = is_current && self.state.can_pause();
-                let dur = (track.duration > 0).then(|| timestamp(track.duration as f64));
-                let suggestion = crate::social::SharedTrack::new(&track);
-                let row_group: SharedString = format!("dd-song-{index}").into();
-
-                results = results.child(
-                    div()
-                        .id(SharedString::from(format!("search-option-{id}")))
-                        .group(row_group.clone())
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .px(px(10.))
-                        .h(px(54.))
-                        .flex_shrink_0()
-                        .rounded(px(9.))
-                        .border_1()
-                        .border_color(rgba(if selected {
-                            accent_rgba(0x38)
-                        } else if is_current {
-                            accent_rgba(0x18)
-                        } else {
-                            0x00000000
-                        }))
-                        .when(selected, |el| el.bg(rgb(palette().active)))
-                        .when(!selected && is_current, |el| el.bg(rgba(accent_rgba(0x0c))))
-                        .hover(|s| s.bg(rgb(palette().hover)))
-                        .cursor_pointer()
-                        .on_mouse_up(
-                            MouseButton::Right,
-                            Self::search_track_menu(menu_track, Some((Page::Search, index)), cx),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |s, _, _, _| {
-                                let _ = s.player.send(Message::PrimeOutput);
-                                s.warm_track(track.clone());
-                            }),
-                        )
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            s.play_search_track(&id);
-                            cx.notify();
-                        }))
-                        .child(cover_tile(cover, 38., 6.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(if is_current || selected {
-                                            palette().accent
-                                        } else {
-                                            palette().text
-                                        }))
-                                        .truncate()
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(palette().muted))
-                                        .child(artist_links),
-                                ),
-                        )
-                        .when(
-                            self.room_accepts_suggestions() && suggestion.video.is_some(),
-                            |el| {
-                                el.child(pill_btn(
-                                    ("suggest-result", index),
-                                    "Suggest",
-                                    false,
-                                    cx.listener(move |s, _, _, cx| {
-                                        cx.stop_propagation();
-                                        s.suggest_to_room(suggestion.clone(), cx);
-                                    }),
-                                ))
-                            },
-                        )
-                        .when_some(dur, |el, dur| {
-                            el.child(
-                                div()
-                                    .text_size(text_px(11.5))
-                                    .text_color(rgb(palette().dim))
-                                    .flex_shrink_0()
-                                    .child(dur),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id("search-result-play-badge")
-                                .size(even_px(26.))
-                                .rounded_full()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .bg(rgba(if selected || is_playing {
-                                    accent_rgba(0x24)
-                                } else {
-                                    0xffffff12
-                                }))
-                                .when(!selected && !is_playing, |el| {
-                                    el.opacity(0.).group_hover(row_group, |s| s.opacity(1.))
-                                })
-                                .child(playback_glyph(
-                                    is_playing,
-                                    11.,
-                                    rgb(if selected || is_current {
-                                        palette().accent
-                                    } else {
-                                        palette().text
-                                    })
-                                    .into(),
-                                )),
-                        ),
-                );
-            }
+            offset += count;
         }
         let header_status = if self.search_pending {
             "Searching…".to_owned()
@@ -576,35 +443,152 @@ impl Desk {
         self.search_motion.frame(popup, body, size)
     }
 
+    fn search_song_option(
+        &mut self,
+        index: usize,
+        selected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let track = self.search_results.tracks[index].clone();
+        let cover = self.covers.get(&track, window, cx);
+        let id = track.id.clone();
+        let title = track.title.clone();
+        let artist_links = Self::artist_links("search-option-artists", &track.credits_cow(), cx);
+        let menu_track = track.clone();
+        let is_current = self.is_current_track(&id);
+        let is_playing = is_current && self.state.can_pause();
+        let dur = (track.duration > 0).then(|| timestamp(track.duration as f64));
+        let suggestion = crate::social::SharedTrack::new(&track);
+        let row_group: SharedString = format!("dd-song-{index}").into();
+
+        div()
+            .id(SharedString::from(format!("search-option-{id}")))
+            .group(row_group.clone())
+            .flex()
+            .items_center()
+            .gap_3()
+            .px(px(10.))
+            .h(px(54.))
+            .flex_shrink_0()
+            .rounded(px(9.))
+            .border_1()
+            .border_color(rgba(if selected {
+                accent_rgba(0x38)
+            } else if is_current {
+                accent_rgba(0x18)
+            } else {
+                0x00000000
+            }))
+            .when(selected, |el| el.bg(rgb(palette().active)))
+            .when(!selected && is_current, |el| el.bg(rgba(accent_rgba(0x0c))))
+            .hover(|s| s.bg(rgb(palette().hover)))
+            .cursor_pointer()
+            .on_mouse_up(
+                MouseButton::Right,
+                Self::search_track_menu(menu_track, Some((Page::Search, index)), cx),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, _, _, _| {
+                    let _ = s.player.send(Message::PrimeOutput);
+                    s.warm_track(track.clone());
+                }),
+            )
+            .on_click(cx.listener(move |s, _, _, cx| {
+                s.play_search_track(&id);
+                cx.notify();
+            }))
+            .child(cover_tile(cover, 38., 6.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(if is_current || selected {
+                                palette().accent
+                            } else {
+                                palette().text
+                            }))
+                            .truncate()
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette().muted))
+                            .child(artist_links),
+                    ),
+            )
+            .when(
+                self.room_accepts_suggestions() && suggestion.video.is_some(),
+                |el| {
+                    el.child(pill_btn(
+                        ("suggest-result", index),
+                        "Suggest",
+                        false,
+                        cx.listener(move |s, _, _, cx| {
+                            cx.stop_propagation();
+                            s.suggest_to_room(suggestion.clone(), cx);
+                        }),
+                    ))
+                },
+            )
+            .when_some(dur, |el, dur| {
+                el.child(
+                    div()
+                        .text_size(text_px(11.5))
+                        .text_color(rgb(palette().dim))
+                        .flex_shrink_0()
+                        .child(dur),
+                )
+            })
+            .child(
+                div()
+                    .id("search-result-play-badge")
+                    .size(even_px(26.))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgba(if selected || is_playing {
+                        accent_rgba(0x24)
+                    } else {
+                        0xffffff12
+                    }))
+                    .when(!selected && !is_playing, |el| {
+                        el.opacity(0.).group_hover(row_group, |s| s.opacity(1.))
+                    })
+                    .child(playback_glyph(
+                        is_playing,
+                        11.,
+                        rgb(if selected || is_current {
+                            palette().accent
+                        } else {
+                            palette().text
+                        })
+                        .into(),
+                    )),
+            )
+    }
+
     pub(super) fn render_search_results(
         &mut self,
         compact: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let artist_count = self.found_artists.len().min(8);
-        let mut artist_cards = Vec::with_capacity(artist_count);
-        for index in 0..artist_count {
-            let artist = self.found_artists[index].clone();
-            artist_cards.push(
-                self.search_artist_row(&artist, false, window, cx)
-                    .bg(rgb(palette().elevated))
-                    .border_1()
-                    .border_color(rgb(palette().border))
-                    .into_any_element(),
-            );
+        if self.search_results.is_empty() {
+            return self.render_search_empty(false, window, cx);
         }
-        let album_count = self.found_albums.len();
-        let album_cards = (0..album_count)
-            .map(|index| {
-                let hit = self.found_albums[index].clone();
-                keyboard_control(self.search_album_row(hit, false, window, cx))
-                    .bg(rgb(palette().elevated))
-                    .border_color(rgb(palette().border))
-                    .into_any_element()
-            })
-            .collect::<Vec<_>>();
-        let cards_section = |id, title, cards| {
+        let cards_section = |id, title, cards: Vec<AnyElement>| {
             div()
                 .id(id)
                 .px_6()
@@ -620,20 +604,85 @@ impl Desk {
                 )
                 .child(home::shelf(cards, if compact { 2 } else { 3 }, 6.))
         };
-        let has_cards = artist_count + album_count > 0;
-        let cards = div()
-            .when(album_count > 0, |el| {
-                el.child(cards_section("search-album-list", "Albums", album_cards))
-            })
-            .when(artist_count > 0, |el| {
-                el.child(cards_section("search-artist-list", "Artists", artist_cards))
-            });
-        let Some(first) = self.found.first().cloned() else {
-            if has_cards {
-                return cards.into_any_element();
+        let mut results = div().flex().flex_col().gap_2();
+        for (position, section) in self.search_results.sections().into_iter().enumerate() {
+            let count = self.search_results.count(section);
+            if count == 0 {
+                continue;
             }
-            return self.render_search_empty(false, window, cx);
-        };
+            results = match section {
+                SearchSection::Artists => {
+                    let cards = (0..count.min(8))
+                        .map(|index| {
+                            let artist = self.search_results.artists[index].clone();
+                            self.search_artist_row(&artist, false, window, cx)
+                                .bg(rgb(palette().elevated))
+                                .border_1()
+                                .border_color(rgb(palette().border))
+                                .into_any_element()
+                        })
+                        .collect();
+                    results.child(cards_section("search-artist-list", "Artists", cards))
+                }
+                SearchSection::Albums => {
+                    let cards = (0..count)
+                        .map(|index| {
+                            let album = self.search_results.albums[index].clone();
+                            keyboard_control(self.search_album_row(album, false, window, cx))
+                                .bg(rgb(palette().elevated))
+                                .border_color(rgb(palette().border))
+                                .into_any_element()
+                        })
+                        .collect();
+                    results.child(cards_section("search-album-list", "Albums", cards))
+                }
+                SearchSection::Songs => {
+                    let featured = position == 0;
+                    if featured {
+                        let first = self.search_results.tracks[0].clone();
+                        results = results.child(self.search_best_match(first, compact, window, cx));
+                    }
+                    let start = usize::from(featured);
+                    results.when(start < count, |results| {
+                        results.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .px_6()
+                                        .pt_3()
+                                        .pb_1()
+                                        .text_base()
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(if featured {
+                                            "More songs"
+                                        } else {
+                                            section.label()
+                                        }),
+                                )
+                                .child(self.render_collection_rows(
+                                    start..count,
+                                    compact,
+                                    None,
+                                    window,
+                                    cx,
+                                )),
+                        )
+                    })
+                }
+            };
+        }
+        results.into_any_element()
+    }
+
+    fn search_best_match(
+        &mut self,
+        first: Track,
+        compact: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let lead_cover = self.covers.get(&first, window, cx);
         let first_id = first.id.clone();
         let play_id = first_id.clone();
@@ -733,7 +782,8 @@ impl Desk {
                     palette().muted,
                     cx.listener(move |s, event: &ClickEvent, _, cx| {
                         if s.page == Page::Search
-                            && s.found
+                            && s.search_results
+                                .tracks
                                 .first()
                                 .is_some_and(|track| track.id == menu_track.id)
                         {
@@ -749,7 +799,7 @@ impl Desk {
                 .tooltip(control_tooltip("More options")),
             );
 
-        let mut results = div()
+        div()
             .flex()
             .flex_col()
             .gap_2()
@@ -760,13 +810,12 @@ impl Desk {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
-                        if self.search_pending {
-                            "Results"
-                        } else {
-                            "Best match"
-                        },
-                    ))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Best match"),
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -775,24 +824,6 @@ impl Desk {
                     ),
             )
             .child(first_card)
-            .when(has_cards, |el| el.child(cards));
-
-        let found_len = self.found.len();
-        if found_len > 1 {
-            let mut songs = div().flex().flex_col().child(
-                div()
-                    .px_6()
-                    .pt_3()
-                    .pb_1()
-                    .text_base()
-                    .font_weight(FontWeight::BOLD)
-                    .child("More songs"),
-            );
-            songs =
-                songs.child(self.render_collection_rows(1..found_len, compact, None, window, cx));
-            results = results.child(songs);
-        }
-        results.into_any_element()
     }
 
     fn render_search_empty(

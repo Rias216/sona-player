@@ -20,7 +20,10 @@ mod settings;
 mod social;
 
 use crate::{
-    catalog::{AlbumDetails, ArtistProfile, Catalog, SearchResults, Track},
+    catalog::{
+        AlbumDetails, ArtistProfile, Catalog, SearchPreferences, SearchResults, SearchSection,
+        Track,
+    },
     downloads::Downloads,
     library::{PlaybackPreferences, ThemePreset},
     media::{self, Snapshot},
@@ -192,7 +195,7 @@ impl Tab {
     }
 }
 
-fn scroll_element_id(tab: Tab, page: Option<Page>) -> (&'static str, usize) {
+fn scroll_element_id(tab: Tab, page: Option<Page>) -> (&'static str, u64) {
     match page {
         Some(Page::Settings) => ("scroll-page-settings", 0),
         Some(Page::Audio) => ("scroll-page-audio", 0),
@@ -208,9 +211,9 @@ fn scroll_element_id(tab: Tab, page: Option<Page>) -> (&'static str, usize) {
         Some(Page::ImportReview) => ("scroll-import-review", 0),
         Some(Page::ClearQueue) => ("scroll-clear-queue", 0),
         Some(Page::Appearance) => ("scroll-page-appearance", 0),
-        Some(Page::ThemeColor(role)) => ("scroll-theme-color", role as usize),
+        Some(Page::ThemeColor(role)) => ("scroll-theme-color", role as u64),
         Some(Page::SaveTheme) => ("scroll-theme-save", 0),
-        Some(Page::ThemeOptions(index)) => ("scroll-theme-options", index),
+        Some(Page::ThemeOptions(index)) => ("scroll-theme-options", index as u64),
         Some(Page::ProfileEdit) => ("scroll-page-profile-edit", 0),
         Some(Page::ProfileLayout) => ("scroll-page-profile-layout", 0),
         Some(Page::DeviceSync) => ("scroll-page-device-sync", 0),
@@ -220,7 +223,7 @@ fn scroll_element_id(tab: Tab, page: Option<Page>) -> (&'static str, usize) {
         Some(Page::History) => ("scroll-page-history", 0),
         Some(Page::Playlist(i)) => ("scroll-page-playlist", i),
         Some(Page::PlaylistPick) => ("scroll-page-playlist-pick", 0),
-        Some(Page::PlaylistEdit(i)) => ("scroll-page-playlist-edit", i.unwrap_or(usize::MAX)),
+        Some(Page::PlaylistEdit(i)) => ("scroll-page-playlist-edit", i.unwrap_or(0)),
         Some(Page::PlaylistDelete(i)) => ("scroll-page-playlist-delete", i),
         Some(Page::Artist) => ("scroll-page-artist", 0),
         Some(Page::Album) => ("scroll-page-album", 0),
@@ -229,11 +232,11 @@ fn scroll_element_id(tab: Tab, page: Option<Page>) -> (&'static str, usize) {
         Some(Page::Lyrics) => ("scroll-page-lyrics", 0),
         Some(Page::DailyMixes) => ("scroll-page-daily-mixes", 0),
         Some(Page::MixesRadio) => ("scroll-page-mixes-radio", 0),
-        Some(Page::Mix(i)) => ("scroll-page-mix", i),
+        Some(Page::Mix(i)) => ("scroll-page-mix", i as u64),
         Some(Page::TransitionMix) => ("scroll-page-transitions", 0),
         Some(Page::Stations) => ("scroll-page-stations", 0),
-        Some(Page::Station(i)) => ("scroll-page-station", i),
-        None => ("scroll-tab", tab.index() as usize),
+        Some(Page::Station(i)) => ("scroll-page-station", i as u64),
+        None => ("scroll-tab", tab.index() as u64),
     }
 }
 
@@ -263,10 +266,10 @@ enum Page {
     Liked,
     Downloads,
     History,
-    Playlist(usize),
+    Playlist(u64),
     PlaylistPick,
-    PlaylistEdit(Option<usize>),
-    PlaylistDelete(usize),
+    PlaylistEdit(Option<u64>),
+    PlaylistDelete(u64),
     Artist,
     Album,
     NowPlaying,
@@ -332,14 +335,6 @@ enum HomeFilter {
     All,
     Playlists,
     Releases,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SearchFilter {
-    All,
-    Songs,
-    Artists,
-    Albums,
 }
 
 struct QueueDrag {
@@ -448,6 +443,8 @@ struct Saved {
     search_history: Vec<crate::library::search_history::SearchHistoryEntry>,
     recent: Vec<Track>,
     playlists: Vec<Playlist>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collection_edits: Option<Arc<crate::device_sync::CollectionEdits>>,
     lyrics: HashMap<String, lyrics::Preference>,
     theater_look: lyrics::Look,
     theater_style: Option<crate::lyrics_data::Look>,
@@ -455,13 +452,7 @@ struct Saved {
     taste: crate::ranking::Taste,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct Playlist {
-    name: String,
-    tracks: Vec<Track>,
-    #[serde(default)]
-    favorite: bool,
-}
+type Playlist = crate::device_sync::Playlist;
 
 #[derive(Default)]
 struct LibraryWrites {
@@ -541,7 +532,7 @@ pub(crate) struct Sona {
     results: SearchResults,
     search_status: Option<String>,
     import_cancel: Option<Arc<AtomicBool>>,
-    search_filter: SearchFilter,
+    search_filter: Option<SearchSection>,
     detail_generation: u64,
     playback_artwork: VecDeque<AlbumArtwork>,
     artwork_request: bool,
@@ -783,7 +774,7 @@ impl Sona {
             results: SearchResults::default(),
             search_status: None,
             import_cancel: None,
-            search_filter: SearchFilter::All,
+            search_filter: None,
             detail_generation: 0,
             playback_artwork: VecDeque::new(),
             artwork_request: false,
@@ -861,6 +852,27 @@ impl Sona {
             }
         })
         .detach();
+    }
+
+    fn save_collection(&mut self, cx: &mut Context<Self>) {
+        self.capture_collection_edits();
+        self.save(cx);
+    }
+
+    fn capture_collection_edits(&mut self) {
+        if let Some(device) = &self.saved.device
+            && device.settings.local != 0
+        {
+            let edits = self
+                .saved
+                .collection_edits
+                .get_or_insert_with(Default::default);
+            Arc::make_mut(edits).capture(
+                device.settings.local,
+                &self.saved.liked,
+                &self.saved.playlists,
+            );
+        }
     }
 
     fn save_confirmed(&mut self) -> bool {
@@ -1022,10 +1034,11 @@ impl Sona {
                         .update(cx, |this, cx| {
                             let need_lyrics = this.current_page() == Some(Page::Lyrics)
                                 && !this.lyric_controls
-                                && (this.current_lyric_line() != this.lyric_emphasis.1
-                                    || this
-                                        .lyric_manual_until
-                                        .is_some_and(|until| Instant::now() >= until));
+                                && (this.lyric_at_playback().is_some_and(|(version, time)| {
+                                    version.active_line(time) != this.lyric_emphasis.1
+                                }) || this
+                                    .lyric_manual_until
+                                    .is_some_and(|until| Instant::now() >= until));
                             let need_player_clock = this.current_page() == Some(Page::NowPlaying)
                                 && !this.scrub.borrow().dragging;
                             let need_mini_progress = !matches!(
@@ -1190,6 +1203,14 @@ impl Sona {
             self.message = Some("The room DJ controls playback".into());
             return;
         }
+        if name == "next"
+            && self.room.active()
+            && let Some(local) = self.device.account
+            && self.room.advance_suggestions(local, &self.playback, true)
+        {
+            self.publish_device();
+            return;
+        }
         if let Err(error) = media::command(name, "", value) {
             log::error!("Playback command failed: {error:#}");
             self.message = Some("Playback controls are unavailable".into());
@@ -1231,7 +1252,7 @@ impl Sona {
             self.saved.liked.insert(0, track);
         }
         self.refresh_discovery(cx);
-        self.save(cx);
+        self.save_collection(cx);
     }
 
     fn download(&mut self, track: Track, cx: &mut Context<Self>) {
@@ -1296,7 +1317,7 @@ impl Sona {
         self.import_review = None;
         self.import_status = None;
         self.search_status = None;
-        self.search_filter = SearchFilter::All;
+        self.search_filter = None;
         self.query += 1;
         self.results = SearchResults::default();
         if let Ok(link) = PlaylistLink::parse(&query) {
@@ -1421,7 +1442,7 @@ impl Sona {
         self.query += 1;
         let request = self.query;
         self.search_status = None;
-        self.search_filter = SearchFilter::All;
+        self.search_filter = None;
         self.results = SearchResults::default();
         if query.chars().count() >= 2 && !query.contains("://") {
             self.search_status = Some("Searching…".into());
@@ -1459,11 +1480,20 @@ impl Sona {
             return;
         }
         match result {
-            Ok(results) => {
-                self.search_status = (results.tracks.is_empty()
-                    && results.albums.is_empty()
-                    && results.artists.is_empty())
-                .then(|| format!("No matches for “{}”", self.search.read(cx).value().trim()));
+            Ok(mut results) => {
+                let query = self.search.read(cx).value().trim();
+                results.rank(
+                    query,
+                    SearchPreferences {
+                        liked: &self.saved.liked,
+                        recent: &self.saved.recent,
+                        followed: &self.saved.followed_artists,
+                        plays: &self.saved.taste.plays,
+                    },
+                );
+                self.search_status = results
+                    .is_empty()
+                    .then(|| format!("No matches for “{query}”"));
                 self.results = results;
             }
             Err(error) => {
@@ -3411,13 +3441,9 @@ impl Sona {
             .get(&track.id)
             .map_or(self.saved.lyrics_offset_ms, |pref| pref.offset_ms);
         let lead = self.theater_look().lead_ms;
-        let time = (playback.elapsed() as f64 - f64::from(offset) + f64::from(lead)) / 1000.;
+        let elapsed = playback.elapsed() as f64 / 1000.;
+        let time = elapsed + (f64::from(lead) - f64::from(offset)) / 1000.;
         Some((version, time))
-    }
-
-    fn current_lyric_line(&self) -> Option<usize> {
-        let (version, time) = self.lyric_at_playback()?;
-        version.active_line(time)
     }
 
     fn next_lyric_poll(&self) -> u64 {
@@ -3458,7 +3484,10 @@ impl Sona {
         let offset = preference.map_or(self.saved.lyrics_offset_ms, |preference| {
             preference.offset_ms
         });
-        let active = self.current_lyric_line();
+        let lyric_playback = self.lyric_at_playback();
+        let active = lyric_playback
+            .as_ref()
+            .and_then(|(version, time)| version.active_line(*time));
         let look = self.theater_look();
         let wide = available.width >= px(620.) && available.width > available.height;
         let reading_width = if wide { 690. } else { 580. };
@@ -3505,8 +3534,8 @@ impl Sona {
             .into_iter()
             .flat_map(|entry| entry.versions().cloned())
             .collect();
-        let selected_version = self.lyrics_version(&track_id);
-        let (lines, versions) = match selected_version.as_ref() {
+        let selected_version = lyric_playback.as_ref().map(|(version, _)| version);
+        let (lines, versions) = match selected_version {
             Some(version) => {
                 let versions = &available_versions;
                 let lines = if version.instrumental {
@@ -3829,7 +3858,7 @@ impl Sona {
         let show_aurora = look.scene != crate::lyrics_data::Scene::Contrast;
         let opacity = (f32::from(look.artwork_opacity) / 100.).clamp(0., 1.);
         let shade = (f32::from(look.shade) / 100.).clamp(0., 1.);
-        let marks = lyric_marks(selected_version.as_deref(), offset);
+        let marks = lyric_marks(selected_version.map(Arc::as_ref), offset);
 
         let settings_sheet = self.lyric_controls.then(|| {
             let panel = div()
@@ -4744,6 +4773,7 @@ impl Sona {
             )
             .take(2)
         {
+            let id = list.id;
             shortcuts.push(
                 collection_link(
                     ("quick-playlist", index),
@@ -4753,7 +4783,7 @@ impl Sona {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     media::haptic(0);
-                    this.open(Page::Playlist(index));
+                    this.open(Page::Playlist(id));
                     cx.notify();
                 })),
             );
@@ -5185,6 +5215,7 @@ impl Sona {
 
     fn home_playlist_card(&self, index: usize, cx: &Context<Self>) -> AnyElement {
         let list = &self.saved.playlists[index];
+        let id = list.id;
         let count = list.tracks.len();
         let label = if count == 1 { "song" } else { "songs" };
         home_cover(
@@ -5195,7 +5226,7 @@ impl Sona {
         )
         .on_click(cx.listener(move |this, _, _, cx| {
             media::haptic(0);
-            this.open(Page::Playlist(index));
+            this.open(Page::Playlist(id));
             cx.notify();
         }))
         .into_any_element()
@@ -5301,9 +5332,6 @@ impl Sona {
         let query = self.search.read(cx).value().trim();
         let idle = query.is_empty();
         let filter = self.search_filter;
-        let has_results = !self.results.tracks.is_empty()
-            || !self.results.artists.is_empty()
-            || !self.results.albums.is_empty();
         div()
             .flex()
             .flex_col()
@@ -5451,161 +5479,172 @@ impl Sona {
                         })),
                 )
             })
-            .when(!idle && has_results, |content| {
-                content.child(
-                    div().flex().gap_2().children(
-                        [
-                            (SearchFilter::All, "All", true),
-                            (
-                                SearchFilter::Songs,
-                                "Songs",
-                                !self.results.tracks.is_empty(),
-                            ),
-                            (
-                                SearchFilter::Artists,
-                                "Artists",
-                                !self.results.artists.is_empty(),
-                            ),
-                            (
-                                SearchFilter::Albums,
-                                "Albums",
-                                !self.results.albums.is_empty(),
-                            ),
-                        ]
-                        .into_iter()
-                        .filter(|(_, _, show)| *show)
-                        .map(|(target, name, _)| {
-                            choice_chip(name, filter == target).on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    media::haptic(0);
-                                    this.search_filter = target;
-                                    this.tab_scrolls[Tab::Search.index() as usize]
-                                        .set_offset(point(px(0.), px(0.)));
-                                    cx.notify();
-                                },
-                            ))
-                        }),
-                    ),
-                )
+            .when(!idle && !self.results.is_empty(), |content| {
+                let filters = std::iter::once((None, "All")).chain(
+                    SearchSection::ALL.into_iter()
+                        .filter(|section| self.results.count(*section) > 0)
+                        .map(|section| (Some(section), section.label())),
+                );
+                content
+                    .child(div().flex().gap_2().children(filters.map(|(target, name)| {
+                        choice_chip(name, filter == target).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                media::haptic(0);
+                                this.search_filter = target;
+                                this.tab_scrolls[Tab::Search.index() as usize]
+                                    .set_offset(point(px(0.), px(0.)));
+                                cx.notify();
+                            },
+                        ))
+                    })))
+                    .children(self.results.sections().into_iter().enumerate().filter_map(
+                        |(position, section)| {
+                            (filter.is_none_or(|filter| filter == section)
+                                && self.results.count(section) > 0)
+                                .then(|| self.search_result_section(section, position, cx))
+                        },
+                    ))
             })
-            .when_some(
-                self.results.tracks.first().filter(|_| filter == SearchFilter::All),
-                |content, track| content.child(self.search_best_match(track, cx)),
-            )
-            .when(matches!(filter, SearchFilter::All | SearchFilter::Songs), |content| {
-                let all = filter == SearchFilter::All;
+    }
+
+    fn search_result_section(
+        &self,
+        section: SearchSection,
+        position: usize,
+        cx: &Context<Self>,
+    ) -> Div {
+        let show_all = self.search_filter.is_none();
+        let content = div().flex().flex_col();
+        match section {
+            SearchSection::Songs => {
+                let featured = show_all && position == 0;
                 let tracks = &self.results.tracks;
-                let start = usize::from(all && !tracks.is_empty());
-                let tracks = &tracks[start..];
-                content.when(!tracks.is_empty(), |content| {
-                    let count = if all { tracks.len().min(4) } else { tracks.len() };
-                    content.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .when(all, |section| section.child(section_title("More songs")))
-                            .child(self.visible_track_rows(tracks, count, false, cx)),
-                    )
+                let more = &tracks[usize::from(featured)..];
+                let count = if show_all {
+                    more.len().min(4)
+                } else {
+                    more.len()
+                };
+                content
+                    .gap_2()
+                    .when(featured, |content| {
+                        content.child(self.search_best_match(&tracks[0], cx))
+                    })
+                    .when(count > 0, |content| {
+                        content.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .when(show_all, |section| {
+                                    section.child(section_title(if featured {
+                                        "More songs"
+                                    } else {
+                                        "Songs"
+                                    }))
+                                })
+                                .child(self.visible_track_rows(more, count, false, cx)),
+                        )
+                    })
+            }
+            SearchSection::Artists => content
+                .when(show_all, |content| {
+                    content.child(section_title(section.label()))
                 })
-            })
-            .when(
-                !self.results.artists.is_empty()
-                    && matches!(filter, SearchFilter::All | SearchFilter::Artists),
-                |content| {
-                    content.when(filter == SearchFilter::All, |section| section.child(section_title("Artists"))).children(
-                        self.results
-                            .artists
-                            .iter()
-                            .enumerate()
-                            .map(|(index, artist)| {
-                                let id = artist.browse_id.clone();
-                                let name = artist.name.clone();
-                                div()
-                                    .id(("artist", index))
-                                    .h(px(60.))
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .px_2()
-                                    .child(
-                                        div()
-                                            .size(px(44.))
-                                            .rounded_full()
-                                            .overflow_hidden()
-                                            .flex_none()
-                                            .child(artist_portrait(artist.thumbnail.clone().into(), 44)),
-                                    )
-                                    .child(
-                                        title(artist.name.clone(), 15.)
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate(),
-                                    )
-                                    .child(icon("icons/forward.svg", palette().muted, 14.))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.artist(id.clone(), name.clone(), cx);
-                                        cx.notify();
-                                    }))
-                            }),
-                    )
-                },
-            )
-            .when(
-                !self.results.albums.is_empty()
-                    && matches!(filter, SearchFilter::All | SearchFilter::Albums),
-                |content| {
-                    content.when(filter == SearchFilter::All, |section| section.child(section_title("Albums"))).children(
-                        self.results
-                            .albums
-                            .iter()
-                            .enumerate()
-                            .map(|(index, album)| {
-                                let id = album.release.browse_id.clone();
-                                let name = album.release.title.clone();
-                                let artist = album.artist.clone();
-                                let thumbnail = album.release.thumbnail.clone();
-                                div()
-                                    .id(("album", index))
-                                    .h(px(60.))
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .px_2()
-                                    .child(
-                                        div()
-                                            .size(px(44.))
-                                            .rounded_md()
-                                            .overflow_hidden()
-                                            .flex_none()
-                                            .child(asset_artwork(thumbnail.clone().into(), CoverImage::Thumbnail(144))),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .child(title(name.clone(), 15.).truncate())
-                                            .child(
-                                                caption(album.release.subtitle.clone()).truncate(),
-                                            ),
-                                    )
-                                    .child(icon("icons/forward.svg", palette().muted, 14.))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.album(
-                                            id.clone(),
-                                            name.clone(),
-                                            artist.clone(),
-                                            thumbnail.clone(),
-                                            cx,
-                                        );
-                                        cx.notify();
-                                    }))
-                            }),
-                    )
-                },
-            )
+                .children(
+                    self.results
+                        .artists
+                        .iter()
+                        .enumerate()
+                        .map(|(index, artist)| {
+                            let id = artist.browse_id.clone();
+                            let name = artist.name.clone();
+                            div()
+                                .id(("artist", index))
+                                .h(px(60.))
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .px_2()
+                                .child(
+                                    div()
+                                        .size(px(44.))
+                                        .rounded_full()
+                                        .overflow_hidden()
+                                        .flex_none()
+                                        .child(artist_portrait(
+                                            artist.thumbnail.clone().into(),
+                                            44,
+                                        )),
+                                )
+                                .child(
+                                    title(artist.name.clone(), 15.)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate(),
+                                )
+                                .child(icon("icons/forward.svg", palette().muted, 14.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.artist(id.clone(), name.clone(), cx);
+                                    cx.notify();
+                                }))
+                        }),
+                ),
+            SearchSection::Albums => content
+                .when(show_all, |content| {
+                    content.child(section_title(section.label()))
+                })
+                .children(
+                    self.results
+                        .albums
+                        .iter()
+                        .enumerate()
+                        .map(|(index, album)| {
+                            let id = album.release.browse_id.clone();
+                            let name = album.release.title.clone();
+                            let artist = album.artist.clone();
+                            let thumbnail = album.release.thumbnail.clone();
+                            div()
+                                .id(("album", index))
+                                .h(px(60.))
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .px_2()
+                                .child(
+                                    div()
+                                        .size(px(44.))
+                                        .rounded_md()
+                                        .overflow_hidden()
+                                        .flex_none()
+                                        .child(asset_artwork(
+                                            thumbnail.clone().into(),
+                                            CoverImage::Thumbnail(144),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(title(name.clone(), 15.).truncate())
+                                        .child(caption(album.release.subtitle.clone()).truncate()),
+                                )
+                                .child(icon("icons/forward.svg", palette().muted, 14.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.album(
+                                        id.clone(),
+                                        name.clone(),
+                                        artist.clone(),
+                                        thumbnail.clone(),
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }))
+                        }),
+                ),
+        }
     }
 
     fn library_view(&self, cx: &Context<Self>) -> Div {
@@ -5712,6 +5751,7 @@ impl Sona {
 
     fn library_playlist_row(&self, index: usize, cx: &Context<Self>) -> AnyElement {
         let playlist = &self.saved.playlists[index];
+        let id = playlist.id;
         surface()
             .id(("playlist", index))
             .w_full()
@@ -5744,7 +5784,7 @@ impl Sona {
             .child(caption(song_count(playlist.tracks.len())).flex_none())
             .child(icon("icons/forward.svg", palette().muted, 14.))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.open(Page::Playlist(index));
+                this.open(Page::Playlist(id));
                 cx.notify();
             }))
             .into_any_element()
@@ -5763,10 +5803,11 @@ impl Sona {
                 Some(CatalogContent::Album(album)) => &album.tracks,
                 _ => &[],
             },
-            Page::Playlist(index) => self
+            Page::Playlist(id) => self
                 .saved
                 .playlists
-                .get(index)
+                .iter()
+                .find(|playlist| playlist.id == id)
                 .map_or(&[], |playlist| &playlist.tracks),
             _ => &[],
         }
@@ -7090,7 +7131,7 @@ impl Render for Sona {
                 motion::elastic_scroll(
                     (
                         "elastic",
-                        motion::hash_tag_index("elastic:", scroll_id.0, scroll_id.1),
+                        motion::hash_tag_id("elastic:", &scroll_id.into()),
                     ),
                     scroll_handle.clone(),
                     self.saved.reduce_motion,

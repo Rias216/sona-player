@@ -195,6 +195,7 @@ impl Sona {
     pub(super) fn suggest_in_room(&mut self, track: Track, cx: &mut Context<Self>) {
         if let Some(local) = self.device.account {
             self.room.suggest(local, Some(&track), None);
+            self.drive_room(cx);
             self.publish_device();
             self.message = Some("Suggestion added to the room".into());
             cx.notify();

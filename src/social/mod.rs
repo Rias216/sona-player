@@ -51,6 +51,8 @@ const DJ_RECOVERED: &str =
 pub(crate) struct Preferences {
     #[serde(skip_serializing_if = "Option::is_none")]
     device: Option<crate::device_sync::Settings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collection_edits: Option<Arc<crate::device_sync::CollectionEdits>>,
     pub enabled: bool,
     identity: Vec<u8>,
     pub contacts: BTreeMap<PublicKey, Contact>,
@@ -69,6 +71,7 @@ impl Preferences {
             && self.contacts.is_empty()
             && self.shares.is_empty()
             && self.device.is_none()
+            && self.collection_edits.is_none()
     }
 
     fn make_contact(&mut self, peer: PublicKey) -> Option<&mut Contact> {
@@ -197,6 +200,7 @@ pub(crate) struct Social {
     profile_built: Option<Instant>,
     had_friends: bool,
     turn_start: TurnStart,
+    pub(crate) room_track_ended: bool,
     following_track: Option<String>,
     player_in_room: bool,
     resume_dj_on_reconnect: bool,
@@ -1052,7 +1056,7 @@ impl Desk {
             {
                 *failed_track = self.state.track.as_ref().map(|track| track.id.clone());
             }
-        } else if matches!(self.social.turn_start, TurnStart::Starting(_)) {
+        } else if self.social.room.is_some() {
             self.social.turn_start = TurnStart::Waiting;
         }
     }
@@ -1244,12 +1248,14 @@ impl Desk {
     }
 
     pub(crate) fn start_dj_song(&mut self, track: &Track) {
-        if self.social.waiting_for_song() {
+        if self.social.room.is_some() && (self.social.waiting_for_song() || !self.state.can_pause())
+        {
             self.social.turn_start = TurnStart::Starting(track.id.clone());
         }
     }
 
     pub(crate) fn update_dj_song(&mut self) {
+        self.social.room_track_ended &= self.state.status == "Ended";
         if self.state.playing
             && let Some(Room::Following { failed_track, .. } | Room::Hosting { failed_track, .. }) =
                 &mut self.social.room
@@ -1262,6 +1268,32 @@ impl Desk {
         {
             self.social.turn_start = TurnStart::Live;
             self.sync_preload();
+        }
+    }
+
+    pub(crate) fn take_room_suggestion(&mut self) -> Option<Track> {
+        if self.social.is_following()
+            || self.social.playback_locked()
+            || matches!(self.social.turn_start, TurnStart::Starting(_))
+        {
+            return None;
+        }
+        match self.social.room.as_mut()? {
+            Room::Hosting { link, .. } => {
+                let item = link.next_suggestion(session::time_ms())?;
+                let track = item.track().playable()?;
+                let key = item.key();
+                link.remove_suggestion(key);
+                Some(track)
+            }
+            Room::Following {
+                link: Some(link), ..
+            } => {
+                let item = link.next_suggestion()?;
+                let track = item.track().playable()?;
+                link.remove_suggestion(item.key()).then_some(track)
+            }
+            _ => None,
         }
     }
 
@@ -1485,8 +1517,15 @@ impl Desk {
         self.sync_room_timeout();
         if self.social.is_following() {
             self.sync_room_playback();
-        } else if self.social.room.is_some() && self.state.playing {
-            let _ = self.player.send(Message::SampleRoom);
+        } else if self.social.room.is_some() {
+            if matches!(self.social.turn_start, TurnStart::Waiting)
+                || self.state.track.is_none()
+                || self.social.room_track_ended
+            {
+                self.play_next_room_suggestion(self.social.room_track_ended);
+            } else if self.state.playing {
+                let _ = self.player.send(Message::SampleRoom);
+            }
         }
         let has_friends = self
             .library

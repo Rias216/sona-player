@@ -2799,18 +2799,14 @@ impl Desk {
             .child(Self::settings_group(
                 "DEVICE SYNC",
                 vec![Self::group_row(
-                    if cfg!(target_os = "macos") {
-                        "Sync phone and Mac"
-                    } else {
-                        "Sync phone and PC"
-                    },
+                    "Sync devices",
                     self.device_status(),
                     action_button(
-                        "link-phone",
+                        "link-device",
                         if self.library.data.social.device_confirmed() {
                             "Link again"
                         } else {
-                            "Link phone"
+                            "Link device"
                         },
                         Some(Icon::QrCode),
                         if self.library.data.social.device_confirmed() {

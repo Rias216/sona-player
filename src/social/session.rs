@@ -731,6 +731,11 @@ impl HostLink {
         });
     }
 
+    pub(super) fn next_suggestion(&mut self, now: u64) -> Option<&RoomSuggestion> {
+        self.prune_suggestions(now);
+        self.queue.items.first()
+    }
+
     pub(super) fn clear_playing_suggestion(&mut self, playing: &Live) {
         if playing.playing
             && let Some(key) = playing.track.as_ref().and_then(suggestion_key)
@@ -1039,6 +1044,20 @@ impl GuestLink {
             queue.apply_order(order);
         }
         Some(queue)
+    }
+
+    pub(super) fn next_suggestion(&self) -> Option<RoomSuggestion> {
+        let queue = self.displayed_suggestions()?;
+        if !queue.can_remove
+            || queue.order_revision == u64::MAX
+            || self
+                .pending_order
+                .as_ref()
+                .is_some_and(|order| order.removed.len() >= MAX_SUGGESTIONS)
+        {
+            return None;
+        }
+        queue.items.into_iter().next()
     }
 
     pub(super) fn reorder_suggestions(&mut self, from: SuggestionKey, to: SuggestionKey) -> bool {

@@ -16,7 +16,12 @@ function Import-SonaUpdateSigner {
 
 function Get-SonaUpdatePublicKey($Signer) {
     $public = $Signer.ExportParameters($false)
-    if ($public.Curve.Oid.Value -ne '1.2.840.10045.3.1.7') {
+    # Windows CNG can omit the curve OID for a key stored with the ECDSA_P256 algorithm.
+    $curveOid = $public.Curve.Oid.Value
+    $isCngP256 = -not $curveOid -and $Signer -is [Security.Cryptography.ECDsaCng] -and
+        $Signer.Key.Algorithm.Algorithm -eq 'ECDSA_P256'
+    if (($curveOid -ne '1.2.840.10045.3.1.7' -and -not $isCngP256) -or
+        $public.Q.X.Length -ne 32 -or $public.Q.Y.Length -ne 32) {
         throw 'The update signing key must be an ECDSA P-256 key.'
     }
     [byte[]]$point = @(4) + $public.Q.X + $public.Q.Y

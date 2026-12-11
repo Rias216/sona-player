@@ -39,6 +39,7 @@ enum Link {
 pub(crate) struct Room {
     link: Option<Link>,
     playback_pending: Option<(String, Instant)>,
+    suggestion_pending: Option<(String, Instant)>,
     paused_for_host: bool,
     frames: BTreeMap<PublicKey, Arc<Packet>>,
     departures: BTreeMap<PublicKey, Arc<Packet>>,
@@ -224,6 +225,7 @@ impl Room {
             );
         }
         self.playback_pending = None;
+        self.suggestion_pending = None;
         self.paused_for_host = false;
         self.frames.clear();
     }
@@ -273,10 +275,12 @@ impl Room {
             }
         }
         if !self.locked(Some(local)) {
+            self.advance_suggestions(local, current, false);
             self.paused_for_host = false;
             self.playback_pending = None;
             return None;
         }
+        self.suggestion_pending = None;
         let frame = match &self.link {
             Some(Link::Host(host)) => host.playback.as_ref(),
             Some(Link::Guest(guest)) if !guest.passing_dj() => guest.playback.as_ref(),
@@ -324,6 +328,56 @@ impl Room {
             let _ = crate::media::command(if frame.live.playing { "play" } else { "pause" }, "", 0);
         }
         None
+    }
+
+    pub fn advance_suggestions(
+        &mut self,
+        local: PublicKey,
+        current: &Snapshot,
+        skip: bool,
+    ) -> bool {
+        if self.locked(Some(local)) || current.sampled_at.is_none() {
+            return false;
+        }
+        let now = Instant::now();
+        if let Some((id, sent)) = &self.suggestion_pending {
+            let confirmed = current.track().is_some_and(|track| track.id == *id)
+                && current.sampled_at.is_some_and(|sampled| sampled >= *sent);
+            if !confirmed && now.duration_since(*sent).as_secs() < 5 {
+                return true;
+            }
+            self.suggestion_pending = None;
+        }
+        let ready = if skip {
+            !current.has_next
+        } else {
+            !current.playing
+                && !current.buffering
+                && (current.track().is_none()
+                    || current.ended
+                    || current.error.is_some()
+                    || self.paused_for_host)
+        };
+        if !ready {
+            return false;
+        }
+        let item = match &mut self.link {
+            Some(Link::Host(host)) => host.next_suggestion(session::time_ms()).cloned(),
+            Some(Link::Guest(guest)) => guest.next_suggestion(),
+            None => None,
+        };
+        let Some((key, track)) = item.and_then(|item| Some((item.key(), item.track().playable()?)))
+        else {
+            return false;
+        };
+        let id = track.id.clone();
+        let json = serde_json::to_string(&[track]).expect("serializable room track");
+        if crate::media::command("replace", &json, 0).is_err() {
+            return false;
+        }
+        self.suggestion_pending = Some((id, now));
+        self.remove(key);
+        true
     }
 
     pub fn publish(

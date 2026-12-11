@@ -1,5 +1,5 @@
 use crate::{
-    library::{ThemeColors, ThemePreset, catalog::Track},
+    library::{ProfileImageBytes, Shared, ThemeColors, ThemePreset, catalog::Track},
     transport::Part,
 };
 use anyhow::{Result, ensure};
@@ -11,6 +11,7 @@ use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use nostr::prelude::{Keys, PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, HashMap},
     io::Read,
     sync::Arc,
@@ -64,7 +65,6 @@ pub(crate) fn qr_pairing_code(public: &PublicKey, desktop: u64, token: [u8; 8]) 
     code
 }
 
-#[cfg(any(target_os = "android", test))]
 pub(crate) fn qr_pairing_peer(code: &str) -> Option<(PublicKey, u64, [u8; 8])> {
     let code = code.trim().strip_prefix(QR_PREFIX)?;
     if code.len() != 64 {
@@ -131,6 +131,7 @@ impl Section {
     pub(crate) const FRIENDS: Self = Self(2);
     // The top three part IDs are used by pairing; history IDs encode listening weeks.
     pub(crate) const THEMES: Self = Self(u64::MAX - 3);
+    pub(crate) const COLLECTION: Self = Self(u64::MAX - 4);
 
     pub(crate) fn history(at: u64) -> Self {
         Self(at / WEEK_MS + 3)
@@ -205,6 +206,8 @@ pub(crate) struct Settings {
     pub peer: u64,
     pub confirmed: bool,
     pub themes_requested: bool,
+    #[cfg(not(target_os = "android"))]
+    pub art_from_peer: bool,
     pub name_at: u64,
     pub received: BTreeMap<Section, Version>,
 }
@@ -213,6 +216,282 @@ pub(crate) struct Settings {
 pub(crate) struct Version {
     at: u64,
     hash: [u8; 32],
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Playlist {
+    #[serde(default = "playlist_id")]
+    pub id: u64,
+    pub name: String,
+    pub tracks: Shared<Vec<Track>>,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default, skip_serializing_if = "ProfileImageBytes::is_empty")]
+    pub cover: ProfileImageBytes,
+}
+
+pub(crate) fn playlist_id() -> u64 {
+    fastrand::u64(1..)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct Edit {
+    at: u64,
+    device: u64,
+    // A missing digest records a deletion so a stale peer cannot restore the item.
+    digest: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct CollectionEdits {
+    liked: BTreeMap<String, Edit>,
+    playlists: BTreeMap<u64, Edit>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Item<T> {
+    edit: Edit,
+    value: Option<T>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Collection {
+    liked: BTreeMap<String, Item<Track>>,
+    playlists: BTreeMap<u64, Item<Playlist>>,
+}
+
+impl CollectionEdits {
+    pub(crate) fn capture(&mut self, device: u64, liked: &[Track], playlists: &[Playlist]) {
+        capture_edits(
+            &mut self.liked,
+            device,
+            liked.iter().rev().map(|track| (track.id.clone(), track)),
+        );
+        capture_edits(
+            &mut self.playlists,
+            device,
+            playlists.iter().map(|playlist| (playlist.id, playlist)),
+        );
+    }
+
+    pub(crate) fn snapshot(&self, liked: &[Track], playlists: &[Playlist]) -> Collection {
+        Collection {
+            liked: items(&self.liked, liked, |track| track.id.clone()),
+            playlists: items(&self.playlists, playlists, |playlist| playlist.id),
+        }
+    }
+
+    pub(crate) fn merge(
+        &mut self,
+        liked: &mut Vec<Track>,
+        playlists: &mut Vec<Playlist>,
+        incoming: Collection,
+    ) -> Result<bool> {
+        ensure!(
+            incoming.liked.iter().all(|(id, item)| {
+                !id.is_empty() && item.value.as_ref().is_none_or(|track| &track.id == id)
+            }),
+            "Invalid synced liked songs"
+        );
+        ensure!(
+            incoming.playlists.iter().all(|(&id, item)| {
+                id != 0
+                    && item.value.as_ref().is_none_or(|playlist| {
+                        playlist.id == id
+                            && !playlist.name.trim().is_empty()
+                            && playlist.tracks.iter().all(|track| !track.id.is_empty())
+                    })
+            }),
+            "Invalid synced playlists"
+        );
+        let changed_likes = merge_items(&mut self.liked, liked, incoming.liked, |track| {
+            track.id.clone()
+        });
+        if changed_likes {
+            liked.sort_by_key(|track| Reverse(self.liked.get(&track.id).copied()));
+        }
+        let changed_playlists = merge_items(
+            &mut self.playlists,
+            playlists,
+            incoming.playlists,
+            |playlist| playlist.id,
+        );
+        Ok(changed_likes || changed_playlists)
+    }
+}
+
+#[cfg(test)]
+mod collection_tests {
+    use super::*;
+    use crate::library::catalog::TrackData;
+
+    #[test]
+    fn collection_sync_merges_both_libraries_and_keeps_offline_deletions() {
+        let song = |id: &str| {
+            Track::from(TrackData {
+                id: id.into(),
+                ..Default::default()
+            })
+        };
+        let legacy = r#"{"name":"Local playlist","tracks":[]}"#;
+        let mut first_playlists = vec![serde_json::from_str::<Playlist>(legacy).unwrap()];
+        let mut second_playlists = vec![serde_json::from_str::<Playlist>(legacy).unwrap()];
+        let first_id = first_playlists[0].id;
+        let second_id = second_playlists[0].id;
+        let mut first_liked = vec![song("first")];
+        let mut second_liked = vec![song("second")];
+        let mut first = CollectionEdits::default();
+        let mut second = CollectionEdits::default();
+        first.capture(1, &first_liked, &first_playlists);
+        second.capture(2, &second_liked, &second_playlists);
+        let from_first = encode(&first.snapshot(&first_liked, &first_playlists)).unwrap();
+        let from_second = encode(&second.snapshot(&second_liked, &second_playlists)).unwrap();
+        first
+            .merge(
+                &mut first_liked,
+                &mut first_playlists,
+                decode(&from_second).unwrap(),
+            )
+            .unwrap();
+        second
+            .merge(
+                &mut second_liked,
+                &mut second_playlists,
+                decode(&from_first).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(first_liked, second_liked);
+        assert_eq!(first_playlists.len(), 2);
+        assert_eq!(second_playlists.len(), 2);
+
+        first_liked.retain(|track| track.id != "second");
+        first_playlists.retain(|playlist| playlist.id != second_id);
+        first.capture(1, &first_liked, &first_playlists);
+        second_liked.insert(0, song("third"));
+        let playlist = second_playlists
+            .iter_mut()
+            .find(|playlist| playlist.id == first_id)
+            .unwrap();
+        playlist.name = "Renamed on the other device".into();
+        playlist.tracks.push(song("third"));
+        second.capture(2, &second_liked, &second_playlists);
+        let stale = second.snapshot(&second_liked, &second_playlists);
+        let restarted = serde_json::to_vec(&first).unwrap();
+        first = serde_json::from_slice(&restarted).unwrap();
+        first
+            .merge(&mut first_liked, &mut first_playlists, stale)
+            .unwrap();
+        second
+            .merge(
+                &mut second_liked,
+                &mut second_playlists,
+                first.snapshot(&first_liked, &first_playlists),
+            )
+            .unwrap();
+        assert_eq!(first_liked, [song("third"), song("first")]);
+        assert_eq!(first_liked, second_liked);
+        assert_eq!(first_playlists.len(), 1);
+        assert_eq!(second_playlists.len(), 1);
+        assert_eq!(first_playlists[0].name, "Renamed on the other device");
+        assert_eq!(second_playlists[0].tracks.as_slice(), &[song("third")]);
+    }
+}
+
+fn fingerprint(value: &impl Serialize) -> [u8; 32] {
+    // Item values only contain strings, byte arrays and integers.
+    hash(&serde_json::to_vec(value).expect("serializable collection item"))
+}
+
+fn capture_edits<'a, K: Ord + Clone, T: Serialize + 'a>(
+    edits: &mut BTreeMap<K, Edit>,
+    device: u64,
+    values: impl Iterator<Item = (K, &'a T)>,
+) {
+    let mut at = now().max(edits.values().map(|edit| edit.at).max().unwrap_or(0));
+    let mut present = std::collections::BTreeSet::new();
+    for (key, value) in values {
+        present.insert(key.clone());
+        let digest = Some(fingerprint(value));
+        if edits.get(&key).is_none_or(|edit| edit.digest != digest) {
+            at = at.saturating_add(1);
+            edits.insert(key, Edit { at, device, digest });
+        }
+    }
+    for (key, edit) in edits {
+        if edit.digest.is_some() && !present.contains(key) {
+            at = at.saturating_add(1);
+            *edit = Edit {
+                at,
+                device,
+                digest: None,
+            };
+        }
+    }
+}
+
+fn items<K: Ord + Clone, T: Clone>(
+    edits: &BTreeMap<K, Edit>,
+    values: &[T],
+    key: impl Fn(&T) -> K,
+) -> BTreeMap<K, Item<T>> {
+    let mut result = BTreeMap::new();
+    for value in values {
+        let key = key(value);
+        if let Some(&edit) = edits.get(&key) {
+            result.insert(
+                key,
+                Item {
+                    edit,
+                    value: Some(value.clone()),
+                },
+            );
+        }
+    }
+    result.extend(
+        edits
+            .iter()
+            .filter(|(_, edit)| edit.digest.is_none())
+            .map(|(key, &edit)| (key.clone(), Item { edit, value: None })),
+    );
+    result
+}
+
+fn merge_items<K: Ord, T: Serialize>(
+    edits: &mut BTreeMap<K, Edit>,
+    values: &mut Vec<T>,
+    mut incoming: BTreeMap<K, Item<T>>,
+    key: impl Fn(&T) -> K,
+) -> bool {
+    incoming.retain(|key, item| {
+        edits.get(key).is_none_or(|current| item.edit > *current)
+            && item.edit.digest == item.value.as_ref().map(fingerprint)
+    });
+    if incoming.is_empty() {
+        return false;
+    }
+    values.retain_mut(|value| {
+        let key = key(value);
+        let Some(item) = incoming.remove(&key) else {
+            return true;
+        };
+        edits.insert(key, item.edit);
+        if let Some(remote) = item.value {
+            *value = remote;
+            true
+        } else {
+            false
+        }
+    });
+    let mut added = Vec::new();
+    for (key, item) in incoming {
+        edits.insert(key, item.edit);
+        if let Some(value) = item.value {
+            added.push((item.edit.at, value));
+        }
+    }
+    added.sort_by_key(|(at, _)| *at);
+    values.extend(added.into_iter().map(|(_, value)| value));
+    true
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -310,6 +589,8 @@ pub(crate) enum Wire {
         to: u64,
         #[serde(default)]
         themes: bool,
+        #[serde(default)]
+        collections: bool,
     },
     WatchPlayback {
         from: u64,
@@ -489,6 +770,11 @@ fn hash(bytes: &[u8]) -> [u8; 32] {
 pub(crate) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
     serde_json::to_writer(&mut encoder, value)?;
+    encoder.try_finish()?;
+    ensure!(
+        encoder.total_in() <= MAX_DECODED,
+        "Device sync item is too large"
+    );
     let bytes = encoder.finish()?;
     ensure!(bytes.len() <= MAX_SIZE, "Device sync item is too large");
     Ok(bytes)
@@ -593,10 +879,8 @@ impl Sync {
             .outgoing
             .iter_mut()
             .filter(|(_, transfer)| !transfer.complete);
-        // Keep profile and Friends changes moving while sending the newest listening weeks.
-        for (&section, transfer) in
-            pending.filter(|(section, _)| section.0 < 3 || **section == Section::THEMES)
-        {
+        // Keep library and profile updates moving while sending the newest listening weeks.
+        for (&section, transfer) in pending.filter(|(section, _)| section.range().is_none()) {
             Self::write_window(&mut frames, state, section, transfer, now);
         }
         for (&section, transfer) in self

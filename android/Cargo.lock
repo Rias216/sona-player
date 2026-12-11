@@ -4011,7 +4011,7 @@ dependencies = [
 
 [[package]]
 name = "sona-android"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "android-activity",
  "android_logger",
@@ -4043,6 +4043,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-rustls",
+ "unicode-normalization",
  "url",
  "webpki-roots 1.0.12",
 ]

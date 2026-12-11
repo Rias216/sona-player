@@ -615,34 +615,49 @@ impl Sona {
             return;
         }
         if let Some(imported) = self.import_review.take() {
+            let id = crate::device_sync::playlist_id();
             self.saved.playlists.push(Playlist {
+                id,
                 name,
-                tracks: imported.tracks,
+                tracks: imported.tracks.into(),
                 favorite: false,
+                cover: Default::default(),
             });
             self.import_status = None;
             self.back();
             if self.current_page() == Some(Page::ImportLink) {
                 self.back();
             }
-            self.open(Page::Playlist(self.saved.playlists.len() - 1));
-            self.save(cx);
+            self.open(Page::Playlist(id));
+            self.save_collection(cx);
             cx.notify();
         }
     }
 
-    pub(super) fn edit_playlist(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
-        let name = index
-            .and_then(|index| self.saved.playlists.get(index))
+    fn playlist_mut(&mut self, id: u64) -> Option<&mut Playlist> {
+        self.saved
+            .playlists
+            .iter_mut()
+            .find(|playlist| playlist.id == id)
+    }
+
+    pub(super) fn edit_playlist(&mut self, id: Option<u64>, cx: &mut Context<Self>) {
+        let name = id
+            .and_then(|id| {
+                self.saved
+                    .playlists
+                    .iter()
+                    .find(|playlist| playlist.id == id)
+            })
             .map_or_else(String::new, |playlist| playlist.name.clone());
         self.playlist_name
             .update(cx, |input, cx| input.set_value(name, cx));
-        self.open(Page::PlaylistEdit(index));
+        self.open(Page::PlaylistEdit(id));
         cx.notify();
     }
 
     pub(super) fn save_playlist(&mut self, cx: &mut Context<Self>) {
-        let Some(Page::PlaylistEdit(index)) = self.current_page() else {
+        let Some(Page::PlaylistEdit(id)) = self.current_page() else {
             return;
         };
         let name: String = self
@@ -658,41 +673,43 @@ impl Sona {
             cx.notify();
             return;
         }
-        let index = if let Some(index) = index {
-            let Some(playlist) = self.saved.playlists.get_mut(index) else {
+        let id = if let Some(id) = id {
+            let Some(playlist) = self.playlist_mut(id) else {
                 return;
             };
             playlist.name = name;
-            index
+            id
         } else {
-            let index = self.saved.playlists.len();
-            let tracks = self.playlist_seed.take().into_iter().collect();
+            let id = crate::device_sync::playlist_id();
+            let tracks = self.playlist_seed.take().into_iter().collect::<Vec<_>>();
             self.saved.playlists.push(Playlist {
+                id,
                 name,
-                tracks,
+                tracks: tracks.into(),
                 favorite: false,
+                cover: Default::default(),
             });
-            index
+            id
         };
         self.pages.pop();
         if self.current_page() == Some(Page::PlaylistPick) {
             self.pages.pop();
             self.message = Some("Song added to playlist".into());
         }
-        self.open(Page::Playlist(index));
-        self.save(cx);
+        self.open(Page::Playlist(id));
+        self.save_collection(cx);
         cx.notify();
     }
 
-    fn add_playlist_track(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(playlist) = self.saved.playlists.get_mut(index)
-            && let Some(track) = self.playlist_seed.take()
+    fn add_playlist_track(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(track) = self.playlist_seed.take()
+            && let Some(playlist) = self.playlist_mut(id)
         {
             self.message = if playlist.tracks.iter().any(|entry| entry.id == track.id) {
                 Some("This song is already in the playlist".into())
             } else {
                 playlist.tracks.push(track);
-                self.save(cx);
+                self.save_collection(cx);
                 Some("Song added to playlist".into())
             };
         }
@@ -700,10 +717,15 @@ impl Sona {
         cx.notify();
     }
 
-    pub(super) fn remove_playlist_track(&mut self, index: usize, id: &str, cx: &mut Context<Self>) {
-        if let Some(playlist) = self.saved.playlists.get_mut(index) {
-            playlist.tracks.retain(|entry| entry.id != id);
-            self.save(cx);
+    pub(super) fn remove_playlist_track(
+        &mut self,
+        id: u64,
+        track_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(playlist) = self.playlist_mut(id) {
+            playlist.tracks.retain(|entry| entry.id != track_id);
+            self.save_collection(cx);
         }
     }
 
@@ -717,36 +739,32 @@ impl Sona {
                     .self_start()
                     .on_click(cx.listener(|this, _, _, cx| this.edit_playlist(None, cx))),
             )
-            .children(
-                self.saved
-                    .playlists
-                    .iter()
-                    .enumerate()
-                    .map(|(index, playlist)| {
-                        div()
-                            .id(("choose-playlist", index))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .min_h(px(48.))
-                            .gap_2()
-                            .px_3()
-                            .bg(rgb(palette().panel))
-                            .rounded_lg()
-                            .child(title(playlist.name.clone(), 16.).truncate())
-                            .child(caption(format!("{} songs", playlist.tracks.len())))
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.add_playlist_track(index, cx)
-                                }),
-                            )
-                    }),
-            )
+            .children(self.saved.playlists.iter().map(|playlist| {
+                let id = playlist.id;
+                div()
+                    .id(("choose-playlist", id))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .min_h(px(48.))
+                    .gap_2()
+                    .px_3()
+                    .bg(rgb(palette().panel))
+                    .rounded_lg()
+                    .child(title(playlist.name.clone(), 16.).truncate())
+                    .child(caption(format!("{} songs", playlist.tracks.len())))
+                    .on_click(cx.listener(move |this, _, _, cx| this.add_playlist_track(id, cx)))
+            }))
             .into_any_element()
     }
 
-    pub(super) fn playlist_page(&self, index: usize, cx: &Context<Self>) -> AnyElement {
-        let Some(playlist) = self.saved.playlists.get(index) else {
+    pub(super) fn playlist_page(&self, id: u64, cx: &Context<Self>) -> AnyElement {
+        let Some(playlist) = self
+            .saved
+            .playlists
+            .iter()
+            .find(|playlist| playlist.id == id)
+        else {
             return div().into_any_element();
         };
         div()
@@ -803,7 +821,7 @@ impl Sona {
                                 .px(px(9.))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     crate::media::haptic(1);
-                                    this.play_page(Page::Playlist(index), 0);
+                                    this.play_page(Page::Playlist(id), 0);
                                     cx.notify();
                                 })),
                         )
@@ -825,10 +843,10 @@ impl Sona {
                         )
                         .px(px(9.))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(playlist) = this.saved.playlists.get_mut(index) {
+                            if let Some(playlist) = this.playlist_mut(id) {
                                 playlist.favorite = !playlist.favorite;
                                 crate::media::haptic(0);
-                                this.save(cx);
+                                this.save_collection(cx);
                                 cx.notify();
                             }
                         })),
@@ -838,21 +856,21 @@ impl Sona {
                         super::control("rename-list", "icons/edit.svg", palette().muted)
                             .rounded_lg()
                             .bg(rgb(palette().surface))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.edit_playlist(Some(index), cx)
-                            })),
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.edit_playlist(Some(id), cx)),
+                            ),
                     )
                     .child(
                         super::control("delete-list", "icons/trash.svg", palette().muted)
                             .rounded_lg()
                             .bg(rgb(palette().surface))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open(Page::PlaylistDelete(index));
+                                this.open(Page::PlaylistDelete(id));
                                 cx.notify();
                             })),
                     ),
             )
-            .child(self.track_page(Page::Playlist(index), cx))
+            .child(self.track_page(Page::Playlist(id), cx))
             .into_any_element()
     }
 
@@ -878,8 +896,13 @@ impl Sona {
             .into_any_element()
     }
 
-    pub(super) fn playlist_delete(&self, index: usize, cx: &Context<Self>) -> AnyElement {
-        let Some(playlist) = self.saved.playlists.get(index) else {
+    pub(super) fn playlist_delete(&self, id: u64, cx: &Context<Self>) -> AnyElement {
+        let Some(playlist) = self
+            .saved
+            .playlists
+            .iter()
+            .find(|playlist| playlist.id == id)
+        else {
             return div().into_any_element();
         };
         div()
@@ -903,10 +926,8 @@ impl Sona {
                         pill("confirm-delete", "Delete playlist", "icons/trash.svg", true)
                             .bg(rgb(palette().accent))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if index < this.saved.playlists.len() {
-                                    this.saved.playlists.remove(index);
-                                    this.save(cx);
-                                }
+                                this.saved.playlists.retain(|playlist| playlist.id != id);
+                                this.save_collection(cx);
                                 this.pages.clear();
                                 this.update_back();
                                 cx.notify();

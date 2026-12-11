@@ -55,19 +55,26 @@ breakdowns, rankings, and recent plays. Each card can be reordered or
 resized. Switch between 7 days, 30 days, and all time to see how your
 listening changes.
 
-## Sync your phone and desktop
+## Sync devices
 
-On Windows or macOS, go to **Settings → Integrations** and select
-**Link phone** under **Device Sync** to display a pairing QR code. On Android, open
-**Profile → Sync devices** and tap **Scan QR code** to scan the screen.
-You can also copy or paste a manual pairing code if needed. Pairing codes
-expire after five minutes.
+On Windows or macOS, go to **Settings → Integrations → Device Sync** and select
+**Link device**. To link two computers, choose **Copy pairing code** on the
+first computer and **Paste pairing code** on the second. The second computer
+uses the first computer’s Friends identity and profile artwork.
 
-Linked devices share listening history and time, your display name, desktop
-profile artwork, and Friends approvals. Android also lets you choose local
+To link Android, open **Profile → Sync devices** and tap **Scan QR code**.
+You can also transfer the pairing code manually. Pairing codes expire after
+five minutes. Each device syncs with one linked device at a time.
+
+Linked devices share playlists, liked songs, listening history and time, your
+display name, desktop profile artwork, and Friends approvals. Update both apps
+to sync playlists and liked songs. Collection edits and deletions sync in both
+directions when the devices are online. Android also lets you choose local
 profile artwork through the system image picker. Both apps use your existing
 Friends identity to update profiles for approved friends. Open both apps online
 to complete the first sync.
+
+When two devices edit the same playlist before syncing, the latest edit wins.
 
 On Android, open **Now Playing** or **Lyrics Theater** and use the device
 picker to switch between your phone and the linked desktop. The player

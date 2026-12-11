@@ -422,6 +422,8 @@ pub struct ResumePoint {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Playlist {
     pub id: u64,
+    #[serde(default)]
+    pub(crate) sync_id: u64,
     pub name: String,
     pub tracks: Shared<Vec<Track>>,
     #[serde(default)]
@@ -442,6 +444,17 @@ impl PlaylistCover {
     pub fn new(bytes: Vec<u8>) -> Self {
         Self {
             bytes: bytes.into(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn sync_bytes(&self) -> ProfileImageBytes {
+        self.bytes.clone()
+    }
+
+    pub(crate) fn from_sync(bytes: ProfileImageBytes) -> Self {
+        Self {
+            bytes,
             ..Self::default()
         }
     }
@@ -619,7 +632,7 @@ impl Collection {
         };
         if external_change {
             let mut data = Self::read(&self.path)?;
-            let result = change(&mut data)?;
+            let result = Self::apply_edit(&mut data, change)?;
             let stamp = Self::write(
                 &data,
                 &self.path,
@@ -633,7 +646,7 @@ impl Collection {
             return Ok(result);
         }
 
-        let result = change(&mut self.data)?;
+        let result = Self::apply_edit(&mut self.data, change)?;
         self.revision = self.revision.wrapping_add(1);
         let snapshot = self.data.clone();
         let mut g = self.writer.0.lock().unwrap();
@@ -644,6 +657,19 @@ impl Collection {
         if previous.is_none() {
             self.writer.1.notify_one();
         }
+        Ok(result)
+    }
+
+    fn apply_edit<T>(
+        data: &mut Library,
+        change: impl FnOnce(&mut Library) -> Result<T>,
+    ) -> Result<T> {
+        let liked = data.liked.clone();
+        let playlists = data.playlists.clone();
+        let result = change(data)?;
+        data.capture_collection_edits(
+            !liked.same_snapshot(&data.liked) || !playlists.same_snapshot(&data.playlists),
+        );
         Ok(result)
     }
 }
@@ -724,6 +750,7 @@ impl Library {
             .context("Too many playlists")?;
         self.playlists.push(Playlist {
             id,
+            sync_id: crate::device_sync::playlist_id(),
             name: name.trim().into(),
             tracks: tracks.into_iter().collect::<Vec<_>>().into(),
             favorite: false,

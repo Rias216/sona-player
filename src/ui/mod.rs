@@ -265,9 +265,9 @@ impl DeskPanes {
                     .feed(&desk.search_failed)
                     .feed(&desk.search_selection)
                     .feed(&(
-                        desk.found.len(),
-                        desk.found_artists.len(),
-                        desk.found_albums.len(),
+                        desk.search_results.tracks.len(),
+                        desk.search_results.artists.len(),
+                        desk.search_results.albums.len(),
                         desk.dialog.is_some(),
                         matches!(desk.dialog, Some(Dialog::Notifications)),
                         desk.dialog_motion.is_some(),

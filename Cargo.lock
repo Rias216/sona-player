@@ -4675,7 +4675,7 @@ dependencies = [
 
 [[package]]
 name = "sona"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
@@ -4707,6 +4707,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "unicode-linebreak",
+ "unicode-normalization",
  "unicode-segmentation",
  "url",
  "webpki-roots 1.0.12",

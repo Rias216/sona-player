@@ -6,8 +6,8 @@ use crate::{
         self, Collection, FollowedArtist, Library, PlaybackPreferences, Repeat, ResumePoint,
         SearchHistoryEntry, ShuffleMode,
         catalog::{
-            self, AlbumDetails, AlbumHit, ArtistProfile, ArtistRelease, Catalog, RelatedArtist,
-            SearchResults, Track,
+            self, AlbumDetails, AlbumHit, ArtistProfile, ArtistRelease, Catalog, SearchPreferences,
+            SearchResults, SearchSection, Track,
         },
         downloads, playlist_import,
     },
@@ -272,9 +272,7 @@ pub(crate) struct Desk {
     pub(crate) app_update: update::State,
     pub(crate) share_media: Option<ui::ShareMedia>,
     last_listened: Option<String>,
-    pub(crate) found: Vec<Track>,
-    pub(crate) found_artists: Vec<RelatedArtist>,
-    pub(crate) found_albums: Vec<AlbumHit>,
+    pub(crate) search_results: SearchResults,
     pub(crate) library: Collection,
     pub(crate) library_index: ui::LibraryIndex,
     pub(crate) liked_ids: HashSet<String>,
@@ -1309,7 +1307,7 @@ impl Desk {
                 .map(Vec::as_slice)
                 .unwrap_or_default(),
             Page::Downloads => &self.offline_tracks,
-            Page::Search => &self.found,
+            Page::Search => &self.search_results.tracks,
             Page::Liked => &self.library.data.liked,
             Page::Playlist(id) => self
                 .library
@@ -1642,6 +1640,9 @@ impl Desk {
         );
     }
     pub(crate) fn next(&mut self, ended: bool) {
+        if ended {
+            self.social.room_track_ended = true;
+        }
         if (ended && (self.social.is_following() || self.social.waiting_for_song()))
             || !self.take_playback_control()
         {
@@ -1659,6 +1660,9 @@ impl Desk {
             return;
         }
         if self.shuffle == ShuffleMode::Endless {
+            if self.play_next_room_suggestion(ended) {
+                return;
+            }
             if let Some(old) = self.state.track.clone() {
                 self.record_track_outcome(&old, ended);
             }
@@ -1688,10 +1692,20 @@ impl Desk {
             }
             let track = self.upcoming.remove(0);
             self.play_at_with(track, 0., Some(ended), false);
-        } else if matches!(self.context, Page::Station(_)) {
+        } else if !self.play_next_room_suggestion(ended) && matches!(self.context, Page::Station(_))
+        {
             self.play_from(self.context, 0);
         }
     }
+
+    pub(crate) fn play_next_room_suggestion(&mut self, ended: bool) -> bool {
+        let Some(track) = self.take_room_suggestion() else {
+            return false;
+        };
+        self.play_at_with(track, 0., Some(ended), false);
+        true
+    }
+
     pub(crate) fn previous(&mut self) {
         if !self.take_playback_control() || self.social.waiting_for_song() {
             return;
@@ -2185,7 +2199,8 @@ impl Desk {
     }
     fn warm_search_results(&mut self) {
         let ids = self
-            .found
+            .search_results
+            .tracks
             .iter()
             .take(SEARCH_PRELOAD_COUNT)
             .map(|track| track.id.clone())
@@ -2193,7 +2208,8 @@ impl Desk {
         let _ = self.player.send(Message::WarmSearch(ids));
 
         let albums: Vec<_> = self
-            .found_albums
+            .search_results
+            .albums
             .iter()
             .take(ALBUM_PRELOAD_COUNT)
             .cloned()
@@ -2202,16 +2218,19 @@ impl Desk {
             self.preload_album(hit.release, hit.artist);
         }
         if let Some(artist) = self
-            .found_artists
+            .search_results
+            .artists
             .first()
             .filter(|artist| {
-                self.found.is_empty() || artist.name.eq_ignore_ascii_case(&self.search_query)
+                self.search_results.sections()[0] == SearchSection::Artists
+                    || artist.name.eq_ignore_ascii_case(&self.search_query)
             })
             .cloned()
         {
             self.preload_artist(artist.name, Some(artist.browse_id), Some(artist.thumbnail));
         } else if let Some(first) = self
-            .found
+            .search_results
+            .tracks
             .first()
             .filter(|track| !track.artist.is_empty())
             .cloned()
@@ -2235,9 +2254,7 @@ impl Desk {
         self.search_debounce = None;
         self.search_failed = false;
         self.search_selection = None;
-        self.found.clear();
-        self.found_artists.clear();
-        self.found_albums.clear();
+        self.search_results = SearchResults::default();
         self.search_results_at = None;
         self.search_scroll.set_offset(point(px(0.), px(0.)));
         self.hover_warm = None;
@@ -2369,12 +2386,16 @@ impl Desk {
     }
     pub(crate) fn play_search_track(&mut self, id: &str) {
         if (self.editing_search || self.page == Page::Search)
-            && let Some(index) = self.found.iter().position(|track| track.id == id)
+            && let Some(index) = self
+                .search_results
+                .tracks
+                .iter()
+                .position(|track| track.id == id)
         {
             if !self.is_current_track(id) {
                 self.record_search_entry(SearchHistoryEntry {
                     query: self.search_query.clone(),
-                    track: Some(self.found[index].clone()),
+                    track: Some(self.search_results.tracks[index].clone()),
                     artist: None,
                 });
             }
@@ -2383,12 +2404,24 @@ impl Desk {
         }
     }
 
-    pub(crate) fn dropdown_result_counts(&self) -> (usize, usize, usize) {
-        (
-            self.found_artists.len().min(3),
-            self.found_albums.len().min(3),
-            self.found.len(),
-        )
+    pub(crate) fn dropdown_search_sections(
+        &self,
+    ) -> impl Iterator<Item = (SearchSection, usize)> + use<> {
+        self.search_results
+            .sections()
+            .map(|section| {
+                let count = self.search_results.count(section);
+                (
+                    section,
+                    if section == SearchSection::Songs {
+                        count
+                    } else {
+                        count.min(3)
+                    },
+                )
+            })
+            .into_iter()
+            .filter(|(_, count)| *count > 0)
     }
 
     pub(crate) fn open_search_album(&mut self, hit: AlbumHit, cx: &mut Context<Self>) {
@@ -2397,25 +2430,36 @@ impl Desk {
         self.open_album(hit.release, hit.artist, cx);
     }
 
-    fn open_search_result(&mut self, index: usize, cx: &mut Context<Self>) {
-        let (artists, albums, _) = self.dropdown_result_counts();
-        if index < artists {
-            let artist = self.found_artists[index].clone();
-            self.record_search_entry(SearchHistoryEntry {
-                query: self.search_query.clone(),
-                track: None,
-                artist: Some(artist.clone()),
-            });
-            self.open_artist(
-                artist.name,
-                Some(artist.browse_id),
-                Some(artist.thumbnail),
-                cx,
-            );
-        } else if index < artists + albums {
-            self.open_search_album(self.found_albums[index - artists].clone(), cx);
-        } else if let Some(track) = self.found.get(index - artists - albums).cloned() {
-            self.play_search_track(&track.id);
+    fn open_search_result(&mut self, mut index: usize, cx: &mut Context<Self>) {
+        for (section, count) in self.dropdown_search_sections() {
+            if index >= count {
+                index -= count;
+                continue;
+            }
+            match section {
+                SearchSection::Songs => {
+                    let id = self.search_results.tracks[index].id.clone();
+                    self.play_search_track(&id);
+                }
+                SearchSection::Artists => {
+                    let artist = self.search_results.artists[index].clone();
+                    self.record_search_entry(SearchHistoryEntry {
+                        query: self.search_query.clone(),
+                        track: None,
+                        artist: Some(artist.clone()),
+                    });
+                    self.open_artist(
+                        artist.name,
+                        Some(artist.browse_id),
+                        Some(artist.thumbnail),
+                        cx,
+                    );
+                }
+                SearchSection::Albums => {
+                    self.open_search_album(self.search_results.albums[index].clone(), cx);
+                }
+            }
+            return;
         }
     }
 
@@ -2427,11 +2471,19 @@ impl Desk {
         self.search_scroll.set_offset(point(px(0.), px(0.)));
         self.hover_warm = None;
         match result {
-            Ok(SearchResults {
-                tracks,
-                artists,
-                albums,
-            }) => {
+            Ok(mut results) => {
+                let library = &self.library.data;
+                results.rank(
+                    &self.search_query,
+                    SearchPreferences {
+                        liked: &library.liked,
+                        recent: &library.recent,
+                        followed: &library.followed_artists,
+                        plays: &library.taste.plays,
+                    },
+                );
+                let (tracks, artists, albums) =
+                    (&results.tracks, &results.artists, &results.albums);
                 self.notice = format!(
                     "{} {} · {} {}",
                     tracks.len(),
@@ -2448,9 +2500,7 @@ impl Desk {
                     self.notice
                         .push_str(&format!(" · {} {label}", albums.len()));
                 }
-                self.found = tracks;
-                self.found_artists = artists;
-                self.found_albums = albums;
+                self.search_results = results;
                 if self.editing_search || self.page == Page::Search {
                     self.warm_search_results();
                 }
@@ -2459,9 +2509,7 @@ impl Desk {
                 self.search_failed = true;
                 eprintln!("Search failed: {error}");
                 self.notice = "Couldn’t load search results.".into();
-                self.found.clear();
-                self.found_artists.clear();
-                self.found_albums.clear();
+                self.search_results = SearchResults::default();
             }
         }
         if self.page == Page::Search {
@@ -2469,7 +2517,6 @@ impl Desk {
         }
     }
     fn move_search_selection(&mut self, down: bool, window: &Window, cx: &Context<Self>) {
-        let (artists, albums, songs) = self.dropdown_result_counts();
         let suggestions = self.search_query.is_empty();
         let count = if suggestions {
             if self.library.data.search_history.is_empty() {
@@ -2482,7 +2529,9 @@ impl Desk {
                     .min(SEARCH_HISTORY_LIMIT)
             }
         } else {
-            artists + albums + songs
+            self.dropdown_search_sections()
+                .map(|(_, count)| count)
+                .sum()
         };
         if count == 0 || self.search_pending {
             return;
@@ -2495,14 +2544,17 @@ impl Desk {
             (Some(index), false) => index.saturating_sub(1),
         };
         self.search_selection = Some(index);
-        let section_headers = if suggestions {
-            0
-        } else {
-            usize::from(artists > 0)
-                + usize::from(albums > 0 && index >= artists)
-                + usize::from(artists + albums > 0 && index >= artists + albums)
-        };
-        let item = index + section_headers;
+        let mut item = index;
+        if !suggestions && self.dropdown_search_sections().count() > 1 {
+            let mut remaining = index;
+            for (_, count) in self.dropdown_search_sections() {
+                item += 1;
+                if remaining < count {
+                    break;
+                }
+                remaining -= count;
+            }
+        }
         self.search_scroll.scroll_to_item(item);
         if self.search_scroll.bounds_for_item(item).is_none() {
             // A keystroke can arrive before the first layout has initialized the scroll viewport.

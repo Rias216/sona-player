@@ -533,6 +533,8 @@ public final class SonaActivity extends GpuiInputActivity {
             state.put("playing", player.isPlaying());
             state.put("wants_play", player.getPlayWhenReady());
             state.put("buffering", player.getPlaybackState() == Player.STATE_BUFFERING);
+            state.put("ended", player.getPlaybackState() == Player.STATE_ENDED);
+            state.put("has_next", player.hasNextMediaItem());
             state.put("position", Math.max(0L, player.getCurrentPosition()));
             state.put("duration", Math.max(0L, player.getDuration()));
             state.put("shuffle", player.getShuffleModeEnabled());

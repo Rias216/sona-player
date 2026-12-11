@@ -63,6 +63,8 @@ pub(crate) struct Snapshot {
     pub playing: bool,
     pub wants_play: bool,
     pub buffering: bool,
+    pub ended: bool,
+    pub has_next: bool,
     pub position: u64,
     pub duration: u64,
     pub shuffle: bool,

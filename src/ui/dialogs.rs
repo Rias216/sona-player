@@ -1938,13 +1938,13 @@ impl Desk {
                     .into_any_element()
             }
             Dialog::Confirm(Confirmation::DeletePlaylist(id)) => {
-                let device = if cfg!(target_os = "macos") {
-                    "Mac"
+                let location = if self.library.data.social.device_confirmed() {
+                    "Your Library on both linked devices"
                 } else {
-                    "PC"
+                    "Your Library"
                 };
                 let detail = format!(
-                    "This will delete “{}” from Your Library on this {device}.",
+                    "This will delete “{}” from {location}.",
                     self.page_title(Page::Playlist(id)),
                 );
                 let confirm = modal_button(
@@ -2060,12 +2060,12 @@ impl Desk {
                             qr.remaining_secs % 60
                         ),
                         crate::social::QrPairingStage::WaitingForScan => format!(
-                            "Ready to scan · expires in {}:{:02}",
+                            "Code ready · expires in {}:{:02}",
                             qr.remaining_secs / 60,
                             qr.remaining_secs % 60
                         ),
                         crate::social::QrPairingStage::Handshaking => {
-                            "QR scanned! Finishing encrypted link…".to_owned()
+                            "Finishing the device link…".to_owned()
                         }
                         crate::social::QrPairingStage::Expired => {
                             "This QR code expired. Generate a new one to continue.".to_owned()
@@ -2188,36 +2188,28 @@ impl Desk {
                         .justify_center()
                         .text_sm()
                         .text_color(rgb(palette().muted))
-                        .child("Phone linked. Sync is on.")
+                        .text_center()
+                        .child(self.device_status())
                         .into_any_element()
                 };
                 let mut footer = modal_footer().justify_between().child(register(
                     "qr-paste-code".into(),
                     modal_button(
                         "qr-paste-code",
-                        "Paste phone code",
+                        "Paste pairing code",
                         Some(Icon::Clipboard),
                         ButtonTone::Secondary,
-                        cx.listener(|s, _, _, cx| {
-                            if s.link_phone(cx) {
-                                s.close_device_sync();
-                                s.show_action_notice("Waiting for your phone…", cx);
-                            } else {
-                                s.feedback =
-                                    "Copy the current device code from your phone first.".into();
-                            }
-                            cx.notify();
-                        }),
+                        cx.listener(|s, _, window, cx| s.paste_device_code(window, cx)),
                     ),
                     None,
                 ));
                 let mut right = div().flex().items_center().gap(px(8.));
-                if expired {
+                if expired || (self.device_qr().is_none() && !self.joining_computer()) {
                     right = right.child(register(
                         "qr-refresh".into(),
                         modal_button(
                             "qr-refresh",
-                            "New QR code",
+                            "New code",
                             Some(Icon::QrCode),
                             ButtonTone::Primary,
                             cx.listener(|s, _, _, cx| {
@@ -2250,8 +2242,8 @@ impl Desk {
                     .max_w(window.viewport_size().width - px(24.))
                     .child(modal_header(
                         Icon::QrCode,
-                        "Link your phone",
-                        "Open Sona on your phone → Profile → Sync devices, then scan this QR code.",
+                        "Link a device",
+                        "On Android, scan this QR code from Profile → Sync devices. To link two computers, copy the pairing code here and paste it in Device Sync on the other computer.",
                         palette().accent,
                     ))
                     .child(body)

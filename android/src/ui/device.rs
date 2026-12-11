@@ -53,6 +53,7 @@ pub(super) struct Device {
     pub(super) connected: bool,
     hint: Option<SharedString>,
     sync: sync::Sync,
+    collections: bool,
     profile: Option<(u64, Arc<Profile>)>,
     art_banner: Option<Arc<Image>>,
     art_avatar: Option<Arc<Image>>,
@@ -220,6 +221,12 @@ impl Sona {
             return;
         };
         let identity = saved.identity.clone();
+        if self.saved.collection_edits.is_none() {
+            self.capture_collection_edits();
+            if self.saved.collection_edits.is_some() && !self.save_confirmed() {
+                self.saved.collection_edits = None;
+            }
+        }
         let result = (|| {
             let payload = protected_identity(&identity, false)?;
             let mut plain = STANDARD.decode(payload)?;
@@ -409,8 +416,11 @@ impl Sona {
         saved.settings.peer = desktop;
         saved.settings.confirmed = false;
         self.saved.device = Some(saved);
+        let previous_edits = self.saved.collection_edits.clone();
+        self.capture_collection_edits();
         if !self.save_confirmed() {
             self.saved.device = previous;
+            self.saved.collection_edits = previous_edits;
             self.device.hint = Some("Couldn’t save the device connection.".into());
             cx.notify();
             return;
@@ -455,6 +465,18 @@ impl Sona {
             let contacts = saved.contacts.clone();
             let remote = saved.history.values().cloned().collect::<Vec<_>>();
             let liked = self.saved.liked.len();
+            let collection = self
+                .saved
+                .collection_edits
+                .as_ref()
+                .filter(|_| self.device.collections)
+                .map(|edits| {
+                    (
+                        edits.clone(),
+                        self.saved.liked.clone(),
+                        self.saved.playlists.clone(),
+                    )
+                });
             let playlists = self
                 .saved
                 .playlists
@@ -467,11 +489,20 @@ impl Sona {
                 let mut values = BTreeMap::new();
                 values.insert(Section::NAME, sync::encode(&(name_at, &name))?);
                 values.insert(Section::FRIENDS, sync::encode(&contacts)?);
+                let mut collection_too_large = false;
+                if let Some((edits, liked, playlists)) = collection {
+                    match sync::encode(&edits.snapshot(&liked, &playlists)) {
+                        Ok(bytes) => {
+                            values.insert(Section::COLLECTION, bytes);
+                        }
+                        Err(_) => collection_too_large = true,
+                    }
+                }
                 for (week, data) in history::sync_history(&directory) {
                     values.insert(week, sync::encode(&data)?);
                 }
                 if !contacts.values().any(Contact::mutual) {
-                    return Ok((values, None));
+                    return Ok((values, None, collection_too_large));
                 }
                 let overviews = history::synced_overviews(
                     &directory,
@@ -526,14 +557,23 @@ impl Sona {
                     ..Profile::default()
                 }
                 .fit();
-                Ok::<_, anyhow::Error>((values, Some(profile)))
+                Ok::<_, anyhow::Error>((values, Some(profile), collection_too_large))
             });
             self.device.work = Some(cx.spawn(async move |entity, cx| {
                 let result = task.await;
                 let _ = entity.update(cx, |this, cx| {
                     this.device.work.take();
-                    if let Ok((values, profile)) = result {
+                    if let Ok((values, profile, collection_too_large)) = result {
                         this.device.sync.update(values);
+                        const COLLECTION_ERROR: &str =
+                            "Your playlists and liked songs are too large to sync.";
+                        if collection_too_large {
+                            this.device.hint = Some(COLLECTION_ERROR.into());
+                            cx.notify();
+                        } else if this.device.hint.as_deref() == Some(COLLECTION_ERROR) {
+                            this.device.hint = None;
+                            cx.notify();
+                        }
                         let now = sync::now();
                         if let Some(profile) = profile
                             && this.device.profile.as_ref().is_none_or(|(at, old)| {
@@ -603,19 +643,18 @@ impl Sona {
                     )
                 })
                 .collect();
-            if !state.confirmed || saved.themes.is_none() {
-                outbox.push((
-                    key,
-                    Arc::new(Packet {
-                        at: now / sync::MINUTE * sync::MINUTE,
-                        body: Body::Device(Wire::Ready {
-                            from: state.local,
-                            to: state.peer,
-                            themes: true,
-                        }),
+            outbox.push((
+                key,
+                Arc::new(Packet {
+                    at: now / sync::MINUTE * sync::MINUTE,
+                    body: Body::Device(Wire::Ready {
+                        from: state.local,
+                        to: state.peer,
+                        themes: !state.confirmed || saved.themes.is_none(),
+                        collections: true,
                     }),
-                ));
-            }
+                }),
+            ));
             if now.saturating_sub(self.device.pc_watch_at) < sync::PLAYBACK_LEASE {
                 outbox.push((
                     key,
@@ -744,12 +783,19 @@ impl Sona {
                 {
                     return;
                 }
-                if matches!(message, Wire::Ready { .. }) && !saved.settings.confirmed {
-                    saved.settings.confirmed = true;
-                    if !self.save_confirmed() {
-                        self.saved.device.as_mut().unwrap().settings.confirmed = false;
+                if let Wire::Ready { collections, .. } = message {
+                    if !saved.settings.confirmed {
+                        saved.settings.confirmed = true;
+                        if !self.save_confirmed() {
+                            self.saved.device.as_mut().unwrap().settings.confirmed = false;
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
+                    if collections && !self.device.collections {
+                        self.device.collections = true;
+                        self.device.work = None;
+                        self.device_tick(cx);
+                    }
                     return;
                 }
                 if message.is_playback() {
@@ -768,6 +814,14 @@ impl Sona {
                 };
                 let previous = saved.clone();
                 let previous_name = self.saved.listener_name.clone();
+                let previous_collection = (section == Section::COLLECTION).then(|| {
+                    (
+                        self.saved.collection_edits.clone(),
+                        self.saved.liked.clone(),
+                        self.saved.playlists.clone(),
+                    )
+                });
+                let mut collection_changed = false;
                 let applied = (|| -> Result<()> {
                     match section {
                         Section::NAME => {
@@ -794,6 +848,27 @@ impl Sona {
                             }
                         }
                         Section::ART => saved.art = Arc::new(sync::decode(&bytes)?),
+                        Section::COLLECTION => {
+                            let incoming = sync::decode(&bytes)?;
+                            let needs_capture = self.saved.collection_edits.is_none();
+                            let edits = self
+                                .saved
+                                .collection_edits
+                                .get_or_insert_with(Default::default);
+                            let edits = Arc::make_mut(edits);
+                            if needs_capture {
+                                edits.capture(
+                                    saved.settings.local,
+                                    &self.saved.liked,
+                                    &self.saved.playlists,
+                                );
+                            }
+                            collection_changed = edits.merge(
+                                &mut self.saved.liked,
+                                &mut self.saved.playlists,
+                                incoming,
+                            )?;
+                        }
                         Section::THEMES => {
                             let themes: sync::Themes = sync::decode(&bytes)?;
                             ensure!(themes.valid(), "Invalid Windows themes");
@@ -818,9 +893,28 @@ impl Sona {
                     if section.range().is_some() {
                         self.refresh_profile(cx);
                     }
+                    if collection_changed {
+                        self.pages.retain(|entry| match entry.page {
+                            super::Page::Playlist(id)
+                            | super::Page::PlaylistEdit(Some(id))
+                            | super::Page::PlaylistDelete(id) => self
+                                .saved
+                                .playlists
+                                .iter()
+                                .any(|playlist| playlist.id == id),
+                            _ => true,
+                        });
+                        self.update_back();
+                        self.refresh_discovery(cx);
+                    }
                 } else {
                     self.saved.device = Some(previous);
                     self.saved.listener_name = previous_name;
+                    if let Some((edits, liked, playlists)) = previous_collection {
+                        self.saved.collection_edits = edits;
+                        self.saved.liked = liked;
+                        self.saved.playlists = playlists;
+                    }
                 }
             }
             Body::Contact(action) if saved.friends => {
@@ -1380,7 +1474,7 @@ impl Sona {
                     }
                     Some(_) => "Waiting for your PC to confirm the connection.",
                     None => {
-                        "On your PC, open Settings → Integrations → Sync phone and PC, select Link phone, and scan the QR code."
+                        "On your computer, open Settings → Integrations → Device Sync, select Link device, and scan the QR code."
                     }
                 }
             }
@@ -1421,7 +1515,7 @@ impl Sona {
                 let code = sync::pairing_code(keys, *phone);
                 let (first, second) = code.split_at(code.len() / 2);
                 panel = panel
-                    .child(caption("On your PC, open Settings → Integrations → Sync phone and PC → Link phone, then choose Paste phone code. This private code expires after five minutes."))
+                    .child(caption("On your computer, open Settings → Integrations → Device Sync → Link device, then choose Paste pairing code. This private code expires after five minutes."))
                     .child(title(format!("{first}\n{second}"), 13.))
                     .child(pill("copy-device", "Copy device code", "icons/copy.svg", true).self_start()
                         .on_click(cx.listener(|this, _, _, cx| {

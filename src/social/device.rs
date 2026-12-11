@@ -2,13 +2,16 @@ use super::{Body, Contact, Desk, Packet, PublicKey, SecretKey, protect, relay};
 use crate::{
     core::app::Dialog,
     device_sync::{self as sync, Art, History, Playback, PlaybackAction, Section, Settings, Wire},
-    library::{Library, Listen, ListenerBanner, PlaybackSpan, Repeat, ShuffleMode},
+    library::{
+        Library, Listen, ListenerBanner, PlaybackSpan, Playlist, PlaylistCover, Repeat, ShuffleMode,
+    },
     playback::player::Message,
     transport,
 };
 use anyhow::Result;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use gpui::{Context, Task};
+use futures_util::future::{Either, select};
+use gpui::{Context, PromptLevel, Task, Window};
 use nostr::prelude::Keys;
 use qrcode::{Color, QrCode};
 use std::{
@@ -52,7 +55,8 @@ pub(super) struct Device {
     pending: Option<(u64, PublicKey, Wire)>,
     qr: Option<QrPairing>,
     qr_generation: u64,
-    ready: Option<u64>,
+    join: Option<DeviceJoin>,
+    collections: bool,
     watch_at: Option<(u64, Instant)>,
     playback_session: Option<u64>,
     playback: Option<Arc<Packet>>,
@@ -60,6 +64,14 @@ pub(super) struct Device {
     work: Option<Task<()>>,
     built: Option<Instant>,
     pub hint: Option<&'static str>,
+}
+
+struct DeviceJoin {
+    created: u64,
+    local: u64,
+    host: u64,
+    _service: transport::Service<Packet>,
+    _reader: Task<()>,
 }
 
 impl super::Preferences {
@@ -70,7 +82,104 @@ impl super::Preferences {
     }
 }
 
-fn snapshot(library: &Library, name_at: u64) -> Result<BTreeMap<Section, Vec<u8>>> {
+impl Library {
+    fn sync_playlists(&self) -> Vec<sync::Playlist> {
+        self.playlists
+            .iter()
+            .map(|playlist| sync::Playlist {
+                id: playlist.sync_id,
+                name: playlist.name.clone(),
+                tracks: playlist.tracks.clone(),
+                favorite: playlist.favorite,
+                cover: playlist.cover.sync_bytes(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn capture_collection_edits(&mut self, changed: bool) {
+        let Some(device) = self.social.device.as_ref() else {
+            return;
+        };
+        if !changed && self.social.collection_edits.is_some() {
+            return;
+        }
+        let local = device.local;
+        if self.playlists.iter().any(|playlist| playlist.sync_id == 0) {
+            for playlist in self
+                .playlists
+                .iter_mut()
+                .filter(|playlist| playlist.sync_id == 0)
+            {
+                playlist.sync_id = sync::playlist_id();
+            }
+        }
+        let playlists = self.sync_playlists();
+        let edits = Arc::make_mut(&mut self.social)
+            .collection_edits
+            .get_or_insert_with(Default::default);
+        Arc::make_mut(edits).capture(local, &self.liked, &playlists);
+    }
+
+    fn merge_collection(&mut self, incoming: sync::Collection) -> Result<bool> {
+        let mut liked = self.liked.to_vec();
+        let mut playlists = self.sync_playlists();
+        let mut edits = self.social.collection_edits.clone().unwrap_or_default();
+        if !Arc::make_mut(&mut edits).merge(&mut liked, &mut playlists, incoming)? {
+            return Ok(false);
+        }
+        let existing: BTreeMap<_, _> = self
+            .playlists
+            .iter()
+            .map(|playlist| (playlist.sync_id, playlist))
+            .collect();
+        let mut last_id = self
+            .playlists
+            .iter()
+            .map(|playlist| playlist.id)
+            .max()
+            .unwrap_or(0);
+        let playlists = playlists
+            .into_iter()
+            .map(|playlist| {
+                let old = existing.get(&playlist.id);
+                let id = if let Some(old) = old {
+                    old.id
+                } else {
+                    last_id = last_id
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow::anyhow!("Too many playlists"))?;
+                    last_id
+                };
+                let cover = old
+                    .filter(|old| old.cover.sync_bytes().bytes() == playlist.cover.bytes())
+                    .map_or_else(
+                        || PlaylistCover::from_sync(playlist.cover),
+                        |old| old.cover.clone(),
+                    );
+                Ok(Playlist {
+                    id,
+                    sync_id: playlist.id,
+                    name: playlist.name,
+                    tracks: playlist.tracks,
+                    favorite: playlist.favorite,
+                    cover,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if liked != *self.liked {
+            self.liked = liked.into();
+        }
+        self.playlists = playlists.into();
+        Arc::make_mut(&mut self.social).collection_edits = Some(edits);
+        Ok(true)
+    }
+}
+
+fn snapshot(
+    library: &Library,
+    state: &Settings,
+    collections: bool,
+) -> Result<(BTreeMap<Section, Vec<u8>>, bool)> {
     let own = &library.listener;
     let art = Art {
         avatar: STANDARD.encode(own.avatar.bytes()),
@@ -87,16 +196,16 @@ fn snapshot(library: &Library, name_at: u64) -> Result<BTreeMap<Section, Vec<u8>
         .map(|value| (value.clamp(0., 1.) * 10_000.).round() as u16),
     };
     let mut snapshot = BTreeMap::new();
-    snapshot.insert(Section::NAME, sync::encode(&(name_at, &own.username))?);
-    snapshot.insert(Section::ART, sync::encode(&art)?);
+    snapshot.insert(
+        Section::NAME,
+        sync::encode(&(state.name_at, &own.username))?,
+    );
+    if !state.art_from_peer {
+        snapshot.insert(Section::ART, sync::encode(&art)?);
+    }
     let contacts = &library.social.contacts;
     snapshot.insert(Section::FRIENDS, sync::encode(contacts)?);
-    if library
-        .social
-        .device
-        .as_ref()
-        .is_some_and(|device| device.themes_requested)
-    {
+    if state.themes_requested {
         let current = crate::library::ThemeColors::capture(
             library.theme,
             library.custom_theme,
@@ -109,6 +218,15 @@ fn snapshot(library: &Library, name_at: u64) -> Result<BTreeMap<Section, Vec<u8>
                 presets: library.theme_presets.to_vec(),
             })?,
         );
+    }
+    let mut collection_too_large = false;
+    if collections && let Some(edits) = &library.social.collection_edits {
+        match sync::encode(&edits.snapshot(&library.liked, &library.sync_playlists())) {
+            Ok(bytes) => {
+                snapshot.insert(Section::COLLECTION, bytes);
+            }
+            Err(_) => collection_too_large = true,
+        }
     }
     let mut history: BTreeMap<Section, History> = BTreeMap::new();
     for listen in own.listens.iter().filter(|listen| listen.origin == 0) {
@@ -142,7 +260,7 @@ fn snapshot(library: &Library, name_at: u64) -> Result<BTreeMap<Section, Vec<u8>
         data.spans.sort_unstable();
         snapshot.insert(week, sync::encode(&data)?);
     }
-    Ok(snapshot)
+    Ok((snapshot, collection_too_large))
 }
 
 fn build_offer(identity: &[u8], desktop: u64, phone: u64) -> Result<Wire> {
@@ -165,9 +283,10 @@ impl Desk {
             Some(state) if state.confirmed && !self.library.data.social.enabled => {
                 "Sync is paused while Friends is off."
             }
-            Some(state) if state.confirmed && self.social.connected => "Phone linked. Sync is on.",
-            Some(state) if state.confirmed => "Phone linked. Connecting to relays…",
-            _ => "Scan a QR code with your phone or paste a device code.",
+            Some(state) if state.confirmed && self.social.connected => "Device linked. Sync is on.",
+            Some(state) if state.confirmed => "Device linked. Connecting to relays…",
+            Some(_) => "Waiting for the other computer to confirm the link…",
+            None => "Link another computer or an Android phone.",
         }
     }
 
@@ -184,12 +303,14 @@ impl Desk {
     }
 
     pub(crate) fn open_device_sync(&mut self, cx: &mut Context<Self>) {
+        self.feedback.clear();
+        self.dialog = Some(Dialog::DeviceSync);
         self.start_device_qr(cx);
-        if self.social.device.qr.is_some() {
-            self.feedback.clear();
-            self.dialog = Some(Dialog::DeviceSync);
-            cx.notify();
-        }
+        cx.notify();
+    }
+
+    pub(crate) fn joining_computer(&self) -> bool {
+        self.social.device.join.is_some()
     }
 
     pub(crate) fn close_device_sync(&mut self) {
@@ -201,6 +322,7 @@ impl Desk {
     }
 
     pub(crate) fn stop_device_qr(&mut self) {
+        self.social.device.join = None;
         self.social.device.qr = None;
         self.social.device.qr_generation = self.social.device.qr_generation.wrapping_add(1);
     }
@@ -221,6 +343,7 @@ impl Desk {
     }
 
     pub(crate) fn start_device_qr(&mut self, cx: &mut Context<Self>) {
+        self.stop_device_qr();
         if !self.library.data.social.enabled {
             self.set_social_enabled(true, cx);
         }
@@ -340,7 +463,7 @@ impl Desk {
                 }
                 if at.saturating_add(sync::MINUTE) < qr.created
                     || desktop != qr.desktop
-                    || phone == 0
+                    || phone == desktop
                     || !sync::token_matches(&qr.token, &token)
                     || qr.claimed.is_some_and(|claimed| claimed != (peer, phone))
                 {
@@ -374,16 +497,229 @@ impl Desk {
         }
     }
 
-    pub(crate) fn link_phone(&mut self, cx: &mut Context<Self>) -> bool {
-        let peer = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .and_then(|code| sync::pairing_peer(&code));
-        let Some((peer, phone)) = peer else {
-            self.social.device.hint = Some("Copy the current device code from your phone first.");
+    pub(crate) fn paste_device_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let code = cx.read_from_clipboard().and_then(|item| item.text());
+        let Some(code) = code else {
+            self.feedback = "Copy a current pairing code first.".into();
             cx.notify();
-            return false;
+            return;
         };
+        if let Some(target) = sync::qr_pairing_peer(&code) {
+            let own_code = self
+                .social
+                .device
+                .qr
+                .as_ref()
+                .is_some_and(|qr| qr.desktop == target.1)
+                || self
+                    .library
+                    .data
+                    .social
+                    .device
+                    .as_ref()
+                    .is_some_and(|state| state.local == target.1);
+            if own_code {
+                self.feedback = "Copy the pairing code from the other computer.".into();
+                cx.notify();
+            } else if !self.library.data.social.contacts.is_empty()
+                || !self.library.data.social.shares.is_empty()
+                || self.library.data.social.device.is_some()
+            {
+                let generation = self.social.device.qr_generation;
+                let answer = window.prompt(
+                    PromptLevel::Warning,
+                    "Link this computer?",
+                    Some("This switches the linked device on both computers. If their Friends identities differ, this computer adopts the other computer’s Friends profile and replaces its current Friends connections and shares."),
+                    &["Link computer", "Cancel"],
+                    cx,
+                );
+                cx.spawn(async move |entity, cx| {
+                    if answer.await.ok() == Some(0) {
+                        let _ = entity.update(cx, |desk, cx| {
+                            if matches!(desk.dialog, Some(Dialog::DeviceSync))
+                                && desk.social.device.qr_generation == generation
+                            {
+                                desk.join_computer(target, cx);
+                            }
+                        });
+                    }
+                })
+                .detach();
+            } else {
+                self.join_computer(target, cx);
+            }
+        } else if let Some((peer, phone)) = sync::pairing_peer(&code) {
+            self.link_phone(peer, phone, cx);
+        } else {
+            self.feedback = "Copy a current Sona pairing code from the other device.".into();
+            cx.notify();
+        }
+    }
+
+    fn join_computer(
+        &mut self,
+        (peer, host, token): (PublicKey, u64, [u8; 8]),
+        cx: &mut Context<Self>,
+    ) {
+        let (tx, rx) = async_channel::unbounded();
+        let Ok(service) = relay::Service::start_pairing(Keys::generate(), tx) else {
+            self.feedback = "Couldn’t connect to the sync relays.".into();
+            cx.notify();
+            return;
+        };
+        self.stop_device_qr();
+        self.social.device.pending = None;
+        let generation = self.social.device.qr_generation;
+        let created = sync::now();
+        let local = self
+            .library
+            .data
+            .social
+            .device
+            .as_ref()
+            .map(|state| state.local)
+            .filter(|&id| id != 0 && id != host)
+            .unwrap_or_else(|| loop {
+                let id = fastrand::u64(1..);
+                if id != host {
+                    break id;
+                }
+            });
+        service.outbox.send_replace(vec![(
+            peer,
+            Arc::new(Packet {
+                at: created,
+                body: Body::Device(Wire::PairRequest {
+                    desktop: host,
+                    phone: local,
+                    token,
+                }),
+            }),
+        )]);
+        let reader = cx.spawn(async move |entity, cx| {
+            let mut timeout = Box::pin(cx.background_executor().timer(Duration::from_millis(sync::PAIR_TTL)));
+            loop {
+                match select(Box::pin(rx.recv()), timeout.as_mut()).await {
+                    Either::Left((Ok(super::NetworkEvent::Incoming(sender, packet)), _)) => {
+                        if entity.update(cx, |desk, cx| desk.receive_computer_offer(generation, sender, packet, cx)).is_err() {
+                            break;
+                        }
+                    }
+                    Either::Left((Ok(_), _)) => {}
+                    _ => {
+                        let _ = entity.update(cx, |desk, cx| {
+                            if desk.social.device.qr_generation == generation {
+                                desk.stop_device_qr();
+                                desk.social.device.hint = Some("Connection timed out. Copy a new pairing code from the other computer.");
+                                cx.notify();
+                            }
+                        });
+                        break;
+                    }
+                }
+            }
+        });
+        self.social.device.join = Some(DeviceJoin {
+            created,
+            local,
+            host,
+            _service: service,
+            _reader: reader,
+        });
+        self.social.device.hint =
+            Some("Waiting for the other computer. Keep its Device Sync window open.");
+        self.feedback.clear();
+        cx.notify();
+    }
+
+    fn receive_computer_offer(
+        &mut self,
+        generation: u64,
+        sender: PublicKey,
+        packet: Packet,
+        cx: &mut Context<Self>,
+    ) {
+        if self.social.device.qr_generation != generation
+            || !matches!(self.dialog, Some(Dialog::DeviceSync))
+        {
+            return;
+        }
+        let Some(join) = &self.social.device.join else {
+            return;
+        };
+        let Body::Device(Wire::Offer {
+            desktop,
+            phone,
+            mut secret,
+        }) = packet.body
+        else {
+            return;
+        };
+        let keys = SecretKey::from_slice(&secret).map(Keys::new);
+        secret.fill(0);
+        let Ok(keys) = keys else { return };
+        if (desktop, phone) != (join.host, join.local)
+            || packet.at.saturating_add(sync::MINUTE) < join.created
+            || sync::now().saturating_sub(join.created) >= sync::PAIR_TTL
+            || keys.public_key() != sender
+        {
+            return;
+        }
+        let Ok(identity) = protect(keys.secret_key().as_secret_bytes(), true) else {
+            self.feedback = "Couldn’t save your Friends identity.".into();
+            cx.notify();
+            return;
+        };
+        let prefs = &self.library.data.social;
+        let matches_identity = self.social.key == Some(sender)
+            || protect(&prefs.identity, false).is_ok_and(|mut plain| {
+                let matches = plain == keys.secret_key().as_secret_bytes();
+                plain.fill(0);
+                matches
+            });
+        if self
+            .edit(move |library| {
+                let prefs = Arc::make_mut(&mut library.social);
+                if !matches_identity {
+                    prefs.contacts.clear();
+                    prefs.shares = Default::default();
+                }
+                prefs.identity = identity;
+                prefs.enabled = true;
+                let same_peer = matches_identity
+                    && prefs.device.as_ref().is_some_and(|state| {
+                        state.local == phone && state.peer == desktop && state.art_from_peer
+                    });
+                let mut settings = if same_peer {
+                    prefs.device.take().unwrap()
+                } else {
+                    prefs.collection_edits = None;
+                    Settings::default()
+                };
+                settings.local = phone;
+                settings.peer = desktop;
+                settings.confirmed = false;
+                settings.art_from_peer = true;
+                prefs.device = Some(settings);
+                Ok(())
+            })
+            .is_some()
+        {
+            if !matches_identity {
+                self.stop_social();
+            } else {
+                self.social.device = Device {
+                    qr_generation: generation.wrapping_add(1),
+                    ..Device::default()
+                };
+            }
+            self.start_social(cx);
+            self.publish_social();
+        }
+        cx.notify();
+    }
+
+    fn link_phone(&mut self, peer: PublicKey, phone: u64, cx: &mut Context<Self>) {
         if !self.library.data.social.enabled {
             self.set_social_enabled(true, cx);
         }
@@ -400,17 +736,19 @@ impl Desk {
                 Some("Waiting for your phone. Keep its Sync devices screen open.");
             self.publish_social();
             cx.notify();
-            true
+            self.close_device_sync();
+            self.show_action_notice("Waiting for your phone…", cx);
         } else {
             self.social.device.hint =
                 Some("Couldn’t open your Friends identity. Check the Friends setting.");
             cx.notify();
-            false
         }
     }
 
     pub(super) fn refresh_device(&mut self, cx: &mut Context<Self>) {
-        if self.social.device.qr.is_some() && !matches!(self.dialog, Some(Dialog::DeviceSync)) {
+        if (self.social.device.qr.is_some() || self.social.device.join.is_some())
+            && !matches!(self.dialog, Some(Dialog::DeviceSync))
+        {
             self.stop_device_qr();
         }
         if let Some(qr) = self.social.device.qr.as_mut()
@@ -430,8 +768,13 @@ impl Desk {
             .is_some_and(|(at, _, _)| sync::now().saturating_sub(*at) >= sync::PAIR_TTL)
         {
             self.social.device.pending = None;
-            self.social.device.hint = Some("The code expired. Create a new code on your phone.");
+            self.social.device.hint = Some("The code expired. Open Device Sync to try again.");
             cx.notify();
+        }
+        if self.library.data.social.device.is_some()
+            && self.library.data.social.collection_edits.is_none()
+        {
+            self.edit(|_| Ok(()));
         }
         let Some(state) = self
             .library
@@ -452,12 +795,13 @@ impl Desk {
             return;
         }
         let library = self.library.data.clone();
-        let name_at = state.name_at;
+        let state = state.clone();
+        let collections = device.collections;
         let generation = self.social.generation;
         device.work = Some(cx.spawn(async move |entity, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { snapshot(&library, name_at) })
+                .spawn(async move { snapshot(&library, &state, collections) })
                 .await;
             let _ = entity.update(cx, |desk, cx| {
                 if desk.social.generation != generation {
@@ -467,7 +811,18 @@ impl Desk {
                 device.work.take();
                 device.built = Some(Instant::now());
                 match result {
-                    Ok(snapshot) => device.sync.update(snapshot),
+                    Ok((snapshot, collection_too_large)) => {
+                        device.sync.update(snapshot);
+                        const COLLECTION_ERROR: &str =
+                            "Your playlists and liked songs are too large to sync.";
+                        if collection_too_large {
+                            device.hint = Some(COLLECTION_ERROR);
+                            cx.notify();
+                        } else if device.hint == Some(COLLECTION_ERROR) {
+                            device.hint = None;
+                            cx.notify();
+                        }
+                    }
                     Err(_) => {
                         device.hint =
                             Some("Couldn’t prepare your profile or listening history for sync.");
@@ -499,25 +854,22 @@ impl Desk {
             .social
             .device
             .as_ref()
-            .filter(|state| state.confirmed)
+            .filter(|state| state.local != 0 && state.peer != 0)
         {
-            if let Some(at) = self
-                .social
-                .device
-                .ready
-                .filter(|at| now.saturating_sub(*at) < sync::PAIR_TTL)
-            {
-                outbox.push((
-                    key,
-                    Arc::new(Packet {
-                        at,
-                        body: Body::Device(Wire::Ready {
-                            from: state.local,
-                            to: state.peer,
-                            themes: false,
-                        }),
+            outbox.push((
+                key,
+                Arc::new(Packet {
+                    at: now / sync::MINUTE * sync::MINUTE,
+                    body: Body::Device(Wire::Ready {
+                        from: state.local,
+                        to: state.peer,
+                        themes: false,
+                        collections: true,
                     }),
-                ));
+                }),
+            ));
+            if !state.confirmed {
+                return;
             }
             outbox.extend(self.social.device.sync.frames(state).into_iter().map(
                 |(at, message)| {
@@ -655,47 +1007,14 @@ impl Desk {
         if Some(peer) != self.social.key {
             return;
         }
-        if let Wire::Ready { from, to, themes } = message {
-            if self.social.device.pending.as_ref().is_some_and(|(issued, _, offer)| {
-                sync::now().saturating_sub(*issued) < sync::PAIR_TTL
-                    && matches!(offer, Wire::Offer { desktop, phone, .. } if (*desktop, *phone) == (to, from))
-            }) && self.edit(|library| {
-                let preferences = Arc::make_mut(&mut library.social);
-                preferences.device = Some(Settings {
-                    local: to,
-                    peer: from,
-                    confirmed: true,
-                    themes_requested: themes,
-                    name_at: if library.listener.username.is_empty() { 0 } else { sync::now() },
-                    ..Settings::default()
-                });
-                Ok(())
-            }).is_some() {
-                let qr_generation = self.social.device.qr_generation.wrapping_add(1);
-                self.social.device = Device {
-                    ready: Some(sync::now()),
-                    qr_generation,
-                    ..Device::default()
-                };
-                if matches!(self.dialog, Some(Dialog::DeviceSync)) {
-                    self.dialog = None;
-                    self.feedback.clear();
-                    self.show_action_notice("Phone linked. Sync is on.", cx);
-                }
-                self.refresh_device(cx);
-                cx.notify();
-            } else if themes && self.library.data.social.device.as_ref().is_some_and(|state| {
-                state.confirmed && state.peer == from && state.local == to && !state.themes_requested
-            }) && self.edit(|library| {
-                if let Some(state) = Arc::make_mut(&mut library.social).device.as_mut() {
-                    state.themes_requested = true;
-                }
-                Ok(())
-            }).is_some() {
-                self.social.device.built = None;
-                self.refresh_device(cx);
-                cx.notify();
-            }
+        if let Wire::Ready {
+            from,
+            to,
+            themes,
+            collections,
+        } = message
+        {
+            self.device_ready(from, to, themes, collections, cx);
             return;
         }
         let Some(state) = self
@@ -704,7 +1023,7 @@ impl Desk {
             .social
             .device
             .as_ref()
-            .filter(|state| message.addressed_to(state))
+            .filter(|state| state.confirmed && message.addressed_to(state))
         else {
             return;
         };
@@ -739,12 +1058,14 @@ impl Desk {
             return;
         }
         let origin = state.peer;
+        let art_from_peer = state.art_from_peer;
         let Some((section, version, bytes)) = self.social.device.sync.receive(state, at, message)
         else {
             return;
         };
         let own_key = self.social.key;
         let result = self.edit(move |library| {
+            let mut collection_changed = false;
             match section {
                 Section::NAME => {
                     let (at, name): (u64, String) = sync::decode(&bytes)?;
@@ -771,10 +1092,31 @@ impl Desk {
                         }
                     }
                 }
+                Section::ART if art_from_peer => {
+                    let art: Art = sync::decode(&bytes)?;
+                    let avatar = STANDARD.decode(&art.avatar)?;
+                    let banner = STANDARD.decode(&art.banner)?;
+                    let listener = Arc::make_mut(&mut library.listener);
+                    listener.avatar = avatar.into();
+                    listener.banner_style = Some(if banner.is_empty() {
+                        ListenerBanner::Default
+                    } else {
+                        ListenerBanner::Uploaded
+                    });
+                    listener.banner = banner.into();
+                    listener.banner_position =
+                        Some(art.position.map(|p| f32::from(p.min(10_000)) / 10_000.));
+                }
                 Section::ART => {}
+                Section::COLLECTION => {
+                    collection_changed = library.merge_collection(sync::decode(&bytes)?)?
+                }
                 week => {
                     let history: History = sync::decode(&bytes)?;
-                    anyhow::ensure!(history.valid(week), "Invalid listening history from phone");
+                    anyhow::ensure!(
+                        history.valid(week),
+                        "Invalid listening history from linked device"
+                    );
                     import_history(library, origin, week, history);
                 }
             }
@@ -784,11 +1126,34 @@ impl Desk {
                 .unwrap()
                 .received
                 .insert(section, version);
-            Ok(())
+            Ok(collection_changed)
         });
-        if result.is_some() {
+        if let Some(collection_changed) = result {
+            if collection_changed {
+                self.liked_ids = self
+                    .library
+                    .data
+                    .liked
+                    .iter()
+                    .map(|track| track.id.clone())
+                    .collect();
+                if let crate::core::app::Page::Playlist(id) = self.page
+                    && !self
+                        .library
+                        .data
+                        .playlists
+                        .iter()
+                        .any(|playlist| playlist.id == id)
+                {
+                    self.navigate(crate::core::app::Page::Playlists);
+                }
+            }
             if section.range().is_some() {
                 self.listener_view.invalidate();
+            }
+            if section == Section::ART && art_from_peer {
+                self.clear_profile_avatar();
+                self.clear_profile_banner();
             }
             if section == Section::FRIENDS {
                 let revoked: Vec<_> = self
@@ -813,6 +1178,82 @@ impl Desk {
             let state = self.library.data.social.device.as_ref().unwrap();
             self.social.device.sync.committed(state, section, version);
             cx.notify();
+        }
+    }
+
+    fn device_ready(
+        &mut self,
+        from: u64,
+        to: u64,
+        themes: bool,
+        collections: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let pending = self.social.device.pending.as_ref().is_some_and(|(issued, _, offer)| {
+            sync::now().saturating_sub(*issued) < sync::PAIR_TTL
+                && matches!(offer, Wire::Offer { desktop, phone, .. } if (*desktop, *phone) == (to, from))
+        });
+        let state = self
+            .library
+            .data
+            .social
+            .device
+            .as_ref()
+            .filter(|state| (state.peer, state.local) == (from, to));
+        if !pending && state.is_none() {
+            return;
+        }
+        let linked = pending || state.is_some_and(|state| !state.confirmed);
+        let new_themes = themes && state.is_some_and(|state| !state.themes_requested);
+        if (linked || new_themes)
+            && self
+                .edit(|library| {
+                    let prefs = Arc::make_mut(&mut library.social);
+                    if pending
+                        && prefs.device.as_ref().is_none_or(|state| {
+                            (state.peer, state.local) != (from, to) || state.art_from_peer
+                        })
+                    {
+                        prefs.collection_edits = None;
+                        prefs.device = Some(Settings {
+                            local: to,
+                            peer: from,
+                            name_at: if library.listener.username.is_empty() {
+                                0
+                            } else {
+                                sync::now()
+                            },
+                            ..Settings::default()
+                        });
+                    }
+                    let state = prefs.device.as_mut().unwrap();
+                    state.confirmed = true;
+                    state.themes_requested |= themes;
+                    Ok(())
+                })
+                .is_none()
+        {
+            return;
+        }
+        if pending {
+            self.social.device = Device {
+                qr_generation: self.social.device.qr_generation.wrapping_add(1),
+                ..Device::default()
+            };
+        }
+        let device = &mut self.social.device;
+        let new_collections = collections && !device.collections;
+        device.collections |= collections;
+        if linked || new_themes || new_collections {
+            device.work = None;
+            device.built = None;
+            self.refresh_device(cx);
+            self.publish_social();
+            cx.notify();
+        }
+        if linked && matches!(self.dialog, Some(Dialog::DeviceSync)) {
+            self.close_device_sync();
+            self.show_action_notice("Device linked. Sync is on.", cx);
         }
     }
 }
@@ -1173,5 +1614,331 @@ mod tests {
             watch_remote,
             Duration::ZERO
         ));
+    }
+
+    #[test]
+    fn computer_to_computer_pairing_and_two_way_sync_converge() {
+        use super::{import_history, snapshot};
+        use crate::library::{
+            Library, Listen, ListenerBanner, PlaybackSpan, Playlist, PlaylistCover,
+            catalog::TrackData,
+        };
+        use crate::social::protect;
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let song = |id: &str, title: &str| {
+            crate::library::catalog::Track::from(TrackData {
+                id: id.into(),
+                title: title.into(),
+                artist: "Artist".into(),
+                duration: 180,
+                ..TrackData::default()
+            })
+        };
+
+        // Computer A (e.g. Windows PC) generates the pairing code and owns artwork & Friends identity.
+        let pc_account = Keys::generate();
+        let pc_ephemeral = Keys::generate();
+        let pc_device_id = 101u64;
+        let mut token = [0u8; 8];
+        fastrand::fill(&mut token);
+        let pairing_code = qr_pairing_code(&pc_ephemeral.public_key(), pc_device_id, token);
+
+        // Computer B (e.g. Mac) parses the pairing code and sends PairRequest.
+        let (peer_pub, host_id, parsed_token) = qr_pairing_peer(&pairing_code).unwrap();
+        assert_eq!(peer_pub, pc_ephemeral.public_key());
+        assert_eq!(host_id, pc_device_id);
+        let mac_ephemeral = Keys::generate();
+        let mac_device_id = 202u64;
+        let pair_req = Packet {
+            at: now(),
+            body: Body::Device(Wire::PairRequest {
+                desktop: host_id,
+                phone: mac_device_id,
+                token: parsed_token,
+            }),
+        };
+        let req_event = transport::wrap(&mac_ephemeral, peer_pub, &pair_req).unwrap();
+        let (req_sender, req_packet) =
+            transport::unwrap::<Packet>(&pc_ephemeral, &req_event).unwrap();
+        assert_eq!(req_sender, mac_ephemeral.public_key());
+        let Body::Device(Wire::PairRequest {
+            desktop,
+            phone,
+            token: recv_token,
+        }) = req_packet.body
+        else {
+            panic!("expected PairRequest");
+        };
+        assert!(token_matches(&token, &recv_token));
+        assert_ne!(phone, desktop);
+
+        // Computer A seals its Friends identity inside Offer.
+        let sealed_pc_id = protect(pc_account.secret_key().as_secret_bytes(), true).unwrap();
+        let offer = super::build_offer(&sealed_pc_id, desktop, phone).unwrap();
+        let offer_event = transport::wrap(
+            &pc_account,
+            req_sender,
+            &Packet {
+                at: now(),
+                body: Body::Device(offer),
+            },
+        )
+        .unwrap();
+        let (offer_sender, offer_packet) =
+            transport::unwrap::<Packet>(&mac_ephemeral, &offer_event).unwrap();
+        assert_eq!(offer_sender, pc_account.public_key());
+        let Body::Device(Wire::Offer {
+            desktop: off_desktop,
+            phone: off_phone,
+            secret,
+        }) = offer_packet.body
+        else {
+            panic!("expected Offer");
+        };
+        assert_eq!((off_desktop, off_phone), (pc_device_id, mac_device_id));
+        let mac_account = Keys::new(SecretKey::from_slice(&secret).unwrap());
+        assert_eq!(mac_account.public_key(), pc_account.public_key());
+
+        // Both computers initialize their libraries before syncing.
+        let mut pc_lib = Library::default();
+        std::sync::Arc::make_mut(&mut pc_lib.listener).username = "PC Listener".into();
+        std::sync::Arc::make_mut(&mut pc_lib.listener).avatar = vec![1, 2, 3, 4].into();
+        std::sync::Arc::make_mut(&mut pc_lib.listener).banner = vec![5, 6, 7].into();
+        std::sync::Arc::make_mut(&mut pc_lib.listener).banner_style =
+            Some(ListenerBanner::Uploaded);
+        pc_lib.liked = vec![song("pc-song", "PC Song")].into();
+        pc_lib.playlists = vec![Playlist {
+            id: 1,
+            sync_id: 0,
+            name: "PC Mix".into(),
+            tracks: vec![song("pc-song", "PC Song")].into(),
+            favorite: true,
+            cover: PlaylistCover::new(vec![9, 8, 7]),
+        }]
+        .into();
+        let t0 = 1_800_000_000_000u64;
+        {
+            let l = std::sync::Arc::make_mut(&mut pc_lib.listener);
+            let tr = song("pc-song", "PC Song");
+            l.tracks.insert("pc-song".into(), tr);
+            l.listens.push(Listen {
+                track_id: "pc-song".into(),
+                played_at: t0 / 1000,
+                origin: 0,
+            });
+            l.playback_time.push(PlaybackSpan {
+                track_id: "pc-song".into(),
+                start_ms: t0,
+                end_ms: t0 + 45_000,
+                played_ms: 45_000,
+                origin: 0,
+            });
+        }
+        std::sync::Arc::make_mut(&mut pc_lib.social).device = Some(Settings {
+            local: pc_device_id,
+            peer: mac_device_id,
+            confirmed: true,
+            name_at: now(),
+            art_from_peer: false,
+            ..Settings::default()
+        });
+        pc_lib.capture_collection_edits(false);
+
+        let mut mac_lib = Library::default();
+        std::sync::Arc::make_mut(&mut mac_lib.listener).avatar = vec![99, 98].into();
+        mac_lib.liked = vec![song("mac-song", "Mac Song")].into();
+        mac_lib.playlists = vec![Playlist {
+            id: 1,
+            sync_id: 0,
+            name: "Mac Mix".into(),
+            tracks: vec![song("mac-song", "Mac Song")].into(),
+            favorite: false,
+            cover: PlaylistCover::default(),
+        }]
+        .into();
+        {
+            let l = std::sync::Arc::make_mut(&mut mac_lib.listener);
+            let tr = song("mac-song", "Mac Song");
+            l.tracks.insert("mac-song".into(), tr);
+            l.listens.push(Listen {
+                track_id: "mac-song".into(),
+                played_at: (t0 + 60_000) / 1000,
+                origin: 0,
+            });
+            l.playback_time.push(PlaybackSpan {
+                track_id: "mac-song".into(),
+                start_ms: t0 + 60_000,
+                end_ms: t0 + 120_000,
+                played_ms: 60_000,
+                origin: 0,
+            });
+        }
+        std::sync::Arc::make_mut(&mut mac_lib.social).device = Some(Settings {
+            local: mac_device_id,
+            peer: pc_device_id,
+            confirmed: true,
+            art_from_peer: true,
+            ..Settings::default()
+        });
+        mac_lib.capture_collection_edits(false);
+
+        // Exchange Ready { collections: true } and verify snapshot/Sync roundtrip over transport.
+        let ready_from_mac = Packet {
+            at: now(),
+            body: Body::Device(Wire::Ready {
+                from: mac_device_id,
+                to: pc_device_id,
+                themes: false,
+                collections: true,
+            }),
+        };
+        let ready_event =
+            transport::wrap(&mac_account, pc_account.public_key(), &ready_from_mac).unwrap();
+        let (_, ready_unwrapped) =
+            transport::unwrap::<Packet>(&pc_account, &ready_event).unwrap();
+        assert!(matches!(
+            ready_unwrapped.body,
+            Body::Device(Wire::Ready {
+                collections: true,
+                ..
+            })
+        ));
+
+        let mut pc_sync = Sync::default();
+        let mut mac_sync = Sync::default();
+        let apply_section = |lib: &mut Library, origin: u64, section: Section, bytes: Vec<u8>| {
+            match section {
+                Section::NAME => {
+                    let (at, name): (u64, String) = decode(&bytes).unwrap();
+                    let state = std::sync::Arc::make_mut(&mut lib.social)
+                        .device
+                        .as_mut()
+                        .unwrap();
+                    if (at, name.as_str()) > (state.name_at, lib.listener.username.as_str()) {
+                        std::sync::Arc::make_mut(&mut lib.listener).username = name;
+                        state.name_at = at;
+                    }
+                }
+                Section::ART => {
+                    if lib
+                        .social
+                        .device
+                        .as_ref()
+                        .is_some_and(|s| s.art_from_peer)
+                    {
+                        let art: Art = decode(&bytes).unwrap();
+                        let listener = std::sync::Arc::make_mut(&mut lib.listener);
+                        listener.avatar = STANDARD.decode(&art.avatar).unwrap().into();
+                        let banner = STANDARD.decode(&art.banner).unwrap();
+                        listener.banner_style = Some(if banner.is_empty() {
+                            ListenerBanner::Default
+                        } else {
+                            ListenerBanner::Uploaded
+                        });
+                        listener.banner = banner.into();
+                    }
+                }
+                Section::FRIENDS => {}
+                Section::COLLECTION => {
+                    lib.merge_collection(decode(&bytes).unwrap()).unwrap();
+                }
+                week => {
+                    let history: History = decode(&bytes).unwrap();
+                    assert!(history.valid(week));
+                    import_history(lib, origin, week, history);
+                }
+            }
+        };
+
+        let exchange = |a_lib: &mut Library,
+                        a_sync: &mut Sync,
+                        b_lib: &mut Library,
+                        b_sync: &mut Sync| {
+            let (a_snap, a_big) = snapshot(a_lib, a_lib.social.device.as_ref().unwrap(), true).unwrap();
+            assert!(!a_big);
+            a_sync.update(a_snap);
+            let (b_snap, b_big) = snapshot(b_lib, b_lib.social.device.as_ref().unwrap(), true).unwrap();
+            assert!(!b_big);
+            b_sync.update(b_snap);
+
+            for _ in 0..4 {
+                for (at, wire) in a_sync.frames(a_lib.social.device.as_ref().unwrap()) {
+                    let pkt = Packet {
+                        at,
+                        body: Body::Device(wire),
+                    };
+                    let ev = transport::wrap(&pc_account, pc_account.public_key(), &pkt).unwrap();
+                    let (_, unpacked) = transport::unwrap::<Packet>(&mac_account, &ev).unwrap();
+                    let Body::Device(wire) = unpacked.body else {
+                        unreachable!()
+                    };
+                    let b_state = b_lib.social.device.as_ref().unwrap().clone();
+                    if let Some((sec, ver, bytes)) = b_sync.receive(&b_state, unpacked.at, wire) {
+                        apply_section(b_lib, b_state.peer, sec, bytes);
+                        let b_state = std::sync::Arc::make_mut(&mut b_lib.social)
+                            .device
+                            .as_mut()
+                            .unwrap();
+                        b_state.received.insert(sec, ver);
+                        b_sync.committed(b_state, sec, ver);
+                    }
+                }
+                for (at, wire) in b_sync.frames(b_lib.social.device.as_ref().unwrap()) {
+                    let b_state = b_lib.social.device.as_ref().unwrap();
+                    let _ = wire.addressed_to(a_lib.social.device.as_ref().unwrap());
+                    let a_state = a_lib.social.device.as_ref().unwrap().clone();
+                    if let Some((sec, ver, bytes)) = a_sync.receive(&a_state, at, wire) {
+                        apply_section(a_lib, b_state.local, sec, bytes);
+                        let a_state = std::sync::Arc::make_mut(&mut a_lib.social)
+                            .device
+                            .as_mut()
+                            .unwrap();
+                        a_state.received.insert(sec, ver);
+                        a_sync.committed(a_state, sec, ver);
+                    }
+                }
+            }
+        };
+
+        exchange(&mut pc_lib, &mut pc_sync, &mut mac_lib, &mut mac_sync);
+
+        // Both PC and Mac converged on name, PC's artwork, liked songs, playlists, and combined history.
+        assert_eq!(pc_lib.listener.username, "PC Listener");
+        assert_eq!(mac_lib.listener.username, "PC Listener");
+        assert_eq!(mac_lib.listener.avatar.bytes().as_ref(), &[1, 2, 3, 4]);
+        assert_eq!(mac_lib.listener.banner.bytes().as_ref(), &[5, 6, 7]);
+        assert_eq!(pc_lib.liked.len(), 2);
+        assert_eq!(mac_lib.liked.len(), 2);
+        assert_eq!(*pc_lib.liked, *mac_lib.liked);
+        assert_eq!(pc_lib.playlists.len(), 2);
+        assert_eq!(mac_lib.playlists.len(), 2);
+        assert_eq!(pc_lib.listener.listens.len(), 2);
+        assert_eq!(mac_lib.listener.listens.len(), 2);
+
+        // Subsequent two-way edit & deletion on Mac syncs back to PC cleanly.
+        mac_lib.liked.retain(|t| t.id != "pc-song");
+        let pc_mix_sync_id = pc_lib.playlists[0].sync_id;
+        mac_lib
+            .playlists
+            .iter_mut()
+            .find(|p| p.sync_id == pc_mix_sync_id)
+            .unwrap()
+            .name = "Renamed on Mac".into();
+        mac_lib.capture_collection_edits(true);
+
+        exchange(&mut pc_lib, &mut pc_sync, &mut mac_lib, &mut mac_sync);
+        assert_eq!(pc_lib.liked.len(), 1);
+        assert_eq!(pc_lib.liked[0].id, "mac-song");
+        assert_eq!(*pc_lib.liked, *mac_lib.liked);
+        assert_eq!(
+            pc_lib
+                .playlists
+                .iter()
+                .find(|p| p.sync_id == pc_mix_sync_id)
+                .unwrap()
+                .name,
+            "Renamed on Mac"
+        );
     }
 }

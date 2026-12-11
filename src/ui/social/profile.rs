@@ -3615,7 +3615,7 @@ impl Desk {
         }
     }
 
-    fn clear_profile_avatar(&mut self) {
+    pub(crate) fn clear_profile_avatar(&mut self) {
         if let Some(avatar) = self.listener_view.avatar.take() {
             self.listener_view
                 .retired_images
@@ -3623,7 +3623,7 @@ impl Desk {
         }
     }
 
-    fn clear_profile_banner(&mut self) {
+    pub(crate) fn clear_profile_banner(&mut self) {
         if let Some(source) = self.listener_view.banner.take() {
             self.listener_view.retired_images.push(source.picture);
         }
