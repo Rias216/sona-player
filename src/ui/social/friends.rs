@@ -286,7 +286,7 @@ fn social_button(
         .on_click(on_click)
 }
 
-fn photo(encoded: &str) -> Option<Arc<gpui::Image>> {
+pub(in crate::ui) fn photo(encoded: &str) -> Option<Arc<gpui::Image>> {
     let bytes = STANDARD.decode(encoded).ok()?;
     let reader =
         image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Jpeg);

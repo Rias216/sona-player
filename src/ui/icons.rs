@@ -1,3 +1,12 @@
+pub(super) fn device_icon(platform: crate::device_sync::DevicePlatform) -> &'static str {
+    use crate::device_sync::DevicePlatform;
+    match platform {
+        DevicePlatform::Android => "icons/phone.svg",
+        DevicePlatform::Windows | DevicePlatform::Computer => "icons/monitor.svg",
+        DevicePlatform::Mac => "icons/laptop.svg",
+    }
+}
+
 pub fn svg_bytes(path: &str) -> Option<&'static [u8]> {
     let svg: &[u8] = match path {
         "icons/home-outline.svg" => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.2a2 2 0 0 1 .76-1.57l7-5.5a2 2 0 0 1 2.48 0l7 5.5A2 2 0 0 1 21 10.2V19a2 2 0 0 1-2 2h-4a1 1 0 0 1-1-1v-4.5a2 2 0 0 0-4 0V20a1 1 0 0 1-1 1H5a2 2 0 0 1-2-2v-8.8Z"/></svg>"##,
@@ -42,6 +51,9 @@ pub fn svg_bytes(path: &str) -> Option<&'static [u8]> {
         "icons/settings.svg" => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2Z"/><circle cx="12" cy="12" r="3"/></svg>"##,
         "icons/lyrics.svg" => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><path d="M4 9.5v5"/><path d="M8 6.5v11"/><path d="M12 4v16"/><path d="M16 7v10"/><path d="M20 9.5v5"/></svg>"##,
         "icons/sidebar.svg" => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M9 4.5v15"/></svg>"##,
+        "icons/phone.svg" => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round"><rect x="6.5" y="2.5" width="11" height="19" rx="2.5"/><path d="M11 18.5h2"/></svg>"##,
+        "icons/monitor.svg" => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round"><rect x="2.5" y="3.5" width="19" height="13" rx="2"/><path d="M12 16.5v4m-4 0h8"/></svg>"##,
+        "icons/laptop.svg" => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 16V6.5a2 2 0 0 1 2-2h11a2 2 0 0 1 2 2V16M2.5 16h19v1.5a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2Z"/></svg>"##,
         "icons/minimize.svg" => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round"><path d="M5 12h14"/></svg>"##,
         "icons/maximize.svg" => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="5.5" width="13" height="13" rx="1.8"/></svg>"##,
         "icons/restore.svg" => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="8" width="11.5" height="11.5" rx="1.5"/><path d="M8 8V6a1.5 1.5 0 0 1 1.5-1.5h8.5A1.5 1.5 0 0 1 19.5 6v8.5A1.5 1.5 0 0 1 18 16h-2"/></svg>"##,
@@ -97,6 +109,9 @@ mod tests {
             "icons/settings.svg",
             "icons/lyrics.svg",
             "icons/sidebar.svg",
+            "icons/phone.svg",
+            "icons/monitor.svg",
+            "icons/laptop.svg",
             "icons/minimize.svg",
             "icons/maximize.svg",
             "icons/restore.svg",

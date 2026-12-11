@@ -2770,6 +2770,7 @@ impl Desk {
 
     fn render_integrations_settings(&self, cx: &mut Context<Self>) -> Div {
         let preferences = self.library.data.discord;
+        let linked_device = self.linked_device();
         div()
             .flex()
             .flex_col()
@@ -2799,17 +2800,17 @@ impl Desk {
             .child(Self::settings_group(
                 "DEVICE SYNC",
                 vec![Self::group_row(
-                    "Sync devices",
+                    linked_device.map_or("Sync devices", |(_, platform)| platform.label()),
                     self.device_status(),
                     action_button(
                         "link-device",
-                        if self.library.data.social.device_confirmed() {
-                            "Link again"
+                        if linked_device.is_some() {
+                            "Manage devices"
                         } else {
                             "Link device"
                         },
-                        Some(Icon::QrCode),
-                        if self.library.data.social.device_confirmed() {
+                        Some(linked_device.map_or(Icon::QrCode, |(_, platform)| Icon::Device(platform))),
+                        if linked_device.is_some() {
                             ButtonTone::Secondary
                         } else {
                             ButtonTone::Primary

@@ -39,7 +39,7 @@ if ($UpdateUrl) {
         $updateKey = [Security.Cryptography.CngKey]::Create(
             [Security.Cryptography.CngAlgorithm]::ECDsaP256, $updateKeyName
         )
-    } else {
+    } elseif ($feed.AbsoluteUri -cne 'https://github.com/Rias216/sona-player/releases/latest/download/latest.json') {
         throw "Update signing key '$updateKeyName' is missing. Run once with -CreateUpdateKey on the release machine."
     }
 }
@@ -81,10 +81,10 @@ try {
     }
     if ($updateSigner) {
         $env:SONA_UPDATE_PUBLIC_KEY = Get-SonaUpdatePublicKey $updateSigner
-        $env:SONA_UPDATE_URL = $feed.AbsoluteUri
     } else {
-        Remove-Item Env:SONA_UPDATE_URL, Env:SONA_UPDATE_PUBLIC_KEY -ErrorAction SilentlyContinue
+        Remove-Item Env:SONA_UPDATE_PUBLIC_KEY -ErrorAction SilentlyContinue
     }
+    $env:SONA_UPDATE_URL = if ($feed) { $feed.AbsoluteUri } else { $null }
     Write-Host 'Building Sona (release)...'
     & cargo build --release --locked --target $target --target-dir $targetDir
     if ($LASTEXITCODE -ne 0) { throw 'Cargo release build failed.' }

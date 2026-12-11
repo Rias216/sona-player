@@ -174,11 +174,50 @@ impl History {
     }
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct Art {
     pub avatar: String,
     pub banner: String,
     pub position: [u16; 2],
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub at: u64,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ProfilePreview {
+    pub name: String,
+    pub avatar: String,
+    pub banner: String,
+    pub friends: u16,
+    pub playlists: u16,
+    pub liked: u16,
+    pub listens: u32,
+    pub has_identity: bool,
+    pub has_social_data: bool,
+    pub has_art: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<PublicKey>,
+}
+
+impl ProfilePreview {
+    #[cfg(any(not(target_os = "android"), test))]
+    pub(crate) fn has_profile(&self) -> bool {
+        !self.name.trim().is_empty() || self.has_art || self.friends > 0 || self.has_social_data
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        self.name.len() <= 160 && self.avatar.len() <= 3500 && self.banner.len() <= 8000
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,12 +243,123 @@ impl Themes {
 pub(crate) struct Settings {
     pub local: u64,
     pub peer: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_platform: Option<DevicePlatform>,
     pub confirmed: bool,
     pub themes_requested: bool,
     #[cfg(not(target_os = "android"))]
     pub art_from_peer: bool,
+    #[cfg(not(target_os = "android"))]
+    pub two_way_art: bool,
     pub name_at: u64,
+    #[cfg(not(target_os = "android"))]
+    pub art_at: u64,
     pub received: BTreeMap<Section, Version>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DevicePlatform {
+    Android,
+    Windows,
+    Mac,
+    #[serde(other)]
+    Computer,
+}
+
+impl DevicePlatform {
+    pub(crate) const CURRENT: Self = if cfg!(target_os = "android") {
+        Self::Android
+    } else if cfg!(target_os = "windows") {
+        Self::Windows
+    } else if cfg!(target_os = "macos") {
+        Self::Mac
+    } else {
+        Self::Computer
+    };
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Android => "Android phone",
+            Self::Windows => "Windows PC",
+            Self::Mac => "Mac",
+            Self::Computer => "Computer",
+        }
+    }
+}
+
+const UNLINK_LIFETIME: u64 = 30 * 86_400_000;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Unlink {
+    at: u64,
+    from: u64,
+    to: u64,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct Unlinks(Vec<Unlink>);
+
+impl Unlinks {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn record(&mut self, state: &Settings, now: u64) {
+        self.0
+            .retain(|unlink| now.saturating_sub(unlink.at) < UNLINK_LIFETIME);
+        self.0.push(Unlink {
+            at: now,
+            from: state.local,
+            to: state.peer,
+        });
+    }
+
+    pub(crate) fn frames(&self, now: u64) -> impl Iterator<Item = (u64, Wire)> + '_ {
+        self.0
+            .iter()
+            .filter(move |unlink| now.saturating_sub(unlink.at) < UNLINK_LIFETIME)
+            .map(|unlink| {
+                (
+                    unlink.at,
+                    Wire::Unlink {
+                        from: unlink.from,
+                        to: unlink.to,
+                    },
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn saved_unlink_cannot_remove_a_new_link_to_the_same_peer() {
+    let original = Settings {
+        local: 1,
+        peer: 2,
+        ..Settings::default()
+    };
+    let recipient = Settings {
+        local: 2,
+        peer: 1,
+        ..Settings::default()
+    };
+    let relinked = Settings {
+        local: 3,
+        peer: 1,
+        ..Settings::default()
+    };
+    let at = 100;
+    let mut unlinks = Unlinks::default();
+    unlinks.record(&original, at);
+    let restored: Unlinks = serde_json::from_slice(&serde_json::to_vec(&unlinks).unwrap()).unwrap();
+    let (sent_at, unlink) = restored.frames(at + MINUTE).next().unwrap();
+    assert!(unlink.valid(sent_at, at + MINUTE));
+    assert!(unlink.addressed_to(&recipient));
+    assert!(!unlink.addressed_to(&original));
+    assert!(!unlink.addressed_to(&relinked));
+    assert!(restored.frames(at + UNLINK_LIFETIME).next().is_none());
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -578,11 +728,42 @@ pub(crate) enum Wire {
         desktop: u64,
         phone: u64,
         token: [u8; 8],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview: Option<ProfilePreview>,
+    },
+    PairPreview {
+        desktop: u64,
+        phone: u64,
+        preview: ProfilePreview,
+    },
+    PairAccept {
+        desktop: u64,
+        phone: u64,
+        token: [u8; 8],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secret: Option<[u8; 32]>,
+        keep_host_name: bool,
+        keep_host_art: bool,
+    },
+    PairConfirmed {
+        desktop: u64,
+        phone: u64,
+    },
+    PairCancel {
+        desktop: u64,
+        phone: u64,
+        token: [u8; 8],
     },
     Offer {
         desktop: u64,
         phone: u64,
         secret: [u8; 32],
+        #[serde(default, skip_serializing_if = "is_false")]
+        two_way_art: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        host_has_art: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        host_has_name: bool,
     },
     Ready {
         from: u64,
@@ -591,6 +772,12 @@ pub(crate) enum Wire {
         themes: bool,
         #[serde(default)]
         collections: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        platform: Option<DevicePlatform>,
+    },
+    Unlink {
+        from: u64,
+        to: u64,
     },
     WatchPlayback {
         from: u64,
@@ -631,7 +818,15 @@ pub(crate) enum Wire {
 
 impl Wire {
     pub(crate) fn allow_self(&self) -> bool {
-        !matches!(self, Self::PairRequest { .. } | Self::Offer { .. })
+        !matches!(
+            self,
+            Self::PairRequest { .. }
+                | Self::PairPreview { .. }
+                | Self::PairAccept { .. }
+                | Self::PairConfirmed { .. }
+                | Self::PairCancel { .. }
+                | Self::Offer { .. }
+        )
     }
 
     pub(crate) fn is_playback(&self) -> bool {
@@ -643,12 +838,18 @@ impl Wire {
 
     pub(crate) fn lifetime(&self) -> Duration {
         Duration::from_millis(match self {
-            Self::PairRequest { .. } | Self::Offer { .. } => PAIR_TTL,
+            Self::PairRequest { .. }
+            | Self::PairPreview { .. }
+            | Self::PairAccept { .. }
+            | Self::PairConfirmed { .. }
+            | Self::PairCancel { .. }
+            | Self::Offer { .. } => PAIR_TTL,
             Self::WatchPlayback { .. } | Self::Playback { .. } => {
                 PLAYBACK_LEASE + PLAYBACK_CLOCK_SKEW
             }
             Self::ControlPlayback { .. } => COMMAND_TTL + PLAYBACK_CLOCK_SKEW,
             Self::Ack { .. } => 2 * MINUTE,
+            Self::Unlink { .. } => UNLINK_LIFETIME,
             _ => 30 * 86_400_000,
         })
     }
@@ -665,9 +866,22 @@ impl Wire {
             return false;
         }
         match self {
-            Self::PairRequest { desktop, phone, .. } | Self::Offer { desktop, phone, .. } => {
-                *desktop != 0 && *phone != 0
-            }
+            Self::PairRequest {
+                desktop,
+                phone,
+                preview,
+                ..
+            } => *desktop != 0 && *phone != 0 && preview.as_ref().is_none_or(ProfilePreview::valid),
+            Self::PairPreview {
+                desktop,
+                phone,
+                preview,
+            } => *desktop != 0 && *phone != 0 && preview.valid(),
+            Self::PairAccept { desktop, phone, .. }
+            | Self::PairConfirmed { desktop, phone }
+            | Self::PairCancel { desktop, phone, .. }
+            | Self::Offer { desktop, phone, .. } => *desktop != 0 && *phone != 0,
+            Self::Unlink { from, to } => *from != 0 && *to != 0 && from != to,
             Self::Playback { session, state, .. } => *session != 0 && state.valid(),
             Self::ControlPlayback {
                 session,
@@ -718,6 +932,26 @@ impl Wire {
                 index: 0,
                 count: 1,
             }),
+            Self::PairPreview { .. } => Some(Part {
+                id: u64::MAX - 5,
+                index: 0,
+                count: 1,
+            }),
+            Self::PairAccept { .. } => Some(Part {
+                id: u64::MAX - 6,
+                index: 0,
+                count: 1,
+            }),
+            Self::PairConfirmed { .. } => Some(Part {
+                id: u64::MAX - 7,
+                index: 0,
+                count: 1,
+            }),
+            Self::PairCancel { .. } => Some(Part {
+                id: u64::MAX - 8,
+                index: 0,
+                count: 1,
+            }),
             Self::Offer { .. } => Some(Part {
                 id: u64::MAX,
                 index: 0,
@@ -726,6 +960,11 @@ impl Wire {
             Self::Ready { .. } => Some(Part {
                 id: u64::MAX - 1,
                 index: 0,
+                count: 1,
+            }),
+            Self::Unlink { from, .. } => Some(Part {
+                id: *from,
+                index: u16::MAX - 1,
                 count: 1,
             }),
             Self::Data {
@@ -749,12 +988,18 @@ impl Wire {
     pub(crate) fn addressed_to(&self, state: &Settings) -> bool {
         let (from, to) = match *self {
             Self::Ready { from, to, .. }
+            | Self::Unlink { from, to }
             | Self::WatchPlayback { from, to }
             | Self::Playback { from, to, .. }
             | Self::ControlPlayback { from, to, .. }
             | Self::Data { from, to, .. }
             | Self::Ack { from, to, .. } => (from, to),
-            Self::PairRequest { .. } | Self::Offer { .. } => return false,
+            Self::PairRequest { .. }
+            | Self::PairPreview { .. }
+            | Self::PairAccept { .. }
+            | Self::PairConfirmed { .. }
+            | Self::PairCancel { .. }
+            | Self::Offer { .. } => return false,
         };
         from == state.peer && to == state.local && state.peer != 0
     }

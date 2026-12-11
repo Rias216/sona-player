@@ -34,14 +34,17 @@ try {
     if (-not $ReleaseTag) { $ReleaseTag = "v$releaseVersion" }
     $env:SONA_RELEASE_VERSION = $releaseVersion
 
-    if ($env:SONA_UPDATE_KEY_PKCS8) {
-        $signer = Import-SonaUpdateSigner
-        $repository = if ($env:GITHUB_REPOSITORY) { $env:GITHUB_REPOSITORY } else { 'Rias216/sona-player' }
+    $repository = if ($env:GITHUB_REPOSITORY) { $env:GITHUB_REPOSITORY } else { 'Rias216/sona-player' }
+    $env:SONA_UPDATE_URL = $null
+    if ($env:SONA_UPDATE_KEY_PKCS8 -or $repository -eq 'Rias216/sona-player') {
         $feed = [Uri]"https://github.com/$repository/releases/latest/download/latest-macos-$arch.json"
         $env:SONA_UPDATE_URL = $feed.AbsoluteUri
+    }
+    if ($env:SONA_UPDATE_KEY_PKCS8) {
+        $signer = Import-SonaUpdateSigner
         $env:SONA_UPDATE_PUBLIC_KEY = Get-SonaUpdatePublicKey $signer
     } else {
-        Remove-Item Env:SONA_UPDATE_URL, Env:SONA_UPDATE_PUBLIC_KEY -ErrorAction SilentlyContinue
+        Remove-Item Env:SONA_UPDATE_PUBLIC_KEY -ErrorAction SilentlyContinue
     }
 
     & cargo build --release --locked --target $Target --target-dir $targetDir

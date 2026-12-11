@@ -19,6 +19,9 @@ use std::{os::windows::fs::OpenOptionsExt, path::PathBuf};
 
 const FEED_URL: Option<&str> = option_env!("SONA_UPDATE_URL");
 const PUBLIC_KEY: Option<&str> = option_env!("SONA_UPDATE_PUBLIC_KEY");
+const RELEASE_VERSION: Option<&str> = option_env!("SONA_RELEASE_VERSION");
+const GITHUB_REPO: &str = "https://github.com/Rias216/sona-player";
+const GITHUB_LATEST: &str = "https://api.github.com/repos/Rias216/sona-player/releases/latest";
 const MANIFEST_LIMIT: u64 = 8192;
 const SETUP_LIMIT: u64 = 128 * 1024 * 1024;
 const SETUP_PREFIX: &str = "sona-update-";
@@ -39,17 +42,53 @@ pub(crate) const UPDATE_READY: &str = if cfg!(target_os = "macos") {
     "Update ready. Restart Sona from Notifications"
 };
 
-fn package_name(version: &Version) -> String {
+fn mac_arch() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x86_64"
+    }
+}
+
+fn package_name(version: &str) -> String {
     if cfg!(target_os = "macos") {
-        let arch = if cfg!(target_arch = "aarch64") {
-            "arm64"
-        } else {
-            "x86_64"
-        };
+        let arch = mac_arch();
         format!("Sona-{version}-macos-{arch}.dmg")
     } else {
         format!("Sona-{version}-win64-setup.exe")
     }
+}
+
+fn github_manifest_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            "latest-macos-arm64.json"
+        } else {
+            "latest-macos-x86_64.json"
+        }
+    } else {
+        "latest.json"
+    }
+}
+
+fn is_github_feed(feed: &str) -> bool {
+    feed.strip_prefix(GITHUB_REPO)
+        .and_then(|path| path.strip_prefix("/releases/latest/download/"))
+        == Some(github_manifest_name())
+}
+
+#[derive(Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Deserialize)]
+struct GitHubAsset {
+    name: String,
+    state: String,
+    size: u64,
+    digest: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -66,17 +105,29 @@ struct Manifest {
     url: Option<Url>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Release {
-    pub version: Version,
+    pub version: String,
     url: Url,
+    verification: Option<Verification>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Verification {
     size: u64,
     hash: [u8; 32],
+}
+
+impl Release {
+    pub(crate) fn release_page(&self) -> Option<&str> {
+        self.verification.is_none().then_some(self.url.as_str())
+    }
 }
 
 pub(crate) struct Staged {
     pub release: Release,
     installer: TempPath,
+    verification: Verification,
 }
 
 #[derive(Default)]
@@ -91,23 +142,172 @@ pub(crate) enum State {
 }
 
 pub(crate) enum Event {
-    Available(Release),
+    Checked(Option<Release>),
     Progress(u8),
     Downloaded(Release, Result<Staged>),
 }
 
 pub(crate) fn enabled() -> bool {
-    FEED_URL.is_some() && PUBLIC_KEY.is_some()
+    FEED_URL.is_some_and(|feed| {
+        if is_github_feed(feed) {
+            RELEASE_VERSION.is_some()
+        } else {
+            PUBLIC_KEY.is_some()
+        }
+    })
 }
 
 pub(crate) fn check(net: &NetClient) -> Result<Option<Release>> {
-    let feed = Url::parse(FEED_URL.context("Missing update feed URL")?)?;
-    let public_key = STANDARD.decode(PUBLIC_KEY.context("Missing update public key")?)?;
+    let feed = FEED_URL.context("Missing update feed URL")?;
+    if is_github_feed(feed) {
+        let installed = RELEASE_VERSION.context("Missing installed release version")?;
+        return check_github(net, installed, PUBLIC_KEY);
+    }
+    check_signed_feed(net, &Url::parse(feed)?)
+}
+
+fn check_github(
+    net: &NetClient,
+    installed: &str,
+    public_key: Option<&str>,
+) -> Result<Option<Release>> {
+    let bytes = net.get_bytes(
+        GITHUB_LATEST,
+        &[
+            ("accept", "application/vnd.github+json"),
+            ("accept-encoding", "identity"),
+            ("user-agent", "Sona"),
+        ],
+        1024 * 1024,
+        Duration::from_secs(12),
+    )?;
+    let GitHubRelease { tag_name, assets } = serde_json::from_slice(&bytes)?;
+    let version = tag_name.strip_prefix('v').unwrap_or(&tag_name);
+    if version == installed {
+        return Ok(None);
+    }
+
+    let name = package_name(version);
+    let asset = assets
+        .into_iter()
+        .find(|asset| asset.state == "uploaded" && asset.name == name);
+    let Some(asset) = asset else {
+        return Ok(None);
+    };
+    let download = github_release_url("download", &tag_name, Some(&name))?;
+    let verification = github_verification(net, &tag_name, &download, &asset, public_key);
+    let (url, verification) = match verification {
+        Ok(verification) => (download, Some(verification)),
+        Err(error) => {
+            crate::core::compatibility::append_log(&format!(
+                "Update verification unavailable: {error:#}"
+            ));
+            (github_release_url("tag", &tag_name, None)?, None)
+        }
+    };
+    Ok(Some(Release {
+        version: version.to_owned(),
+        url,
+        verification,
+    }))
+}
+
+fn github_release_url(action: &str, tag: &str, asset: Option<&str>) -> Result<Url> {
+    let mut url = Url::parse(GITHUB_REPO)?;
+    url.path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("Invalid GitHub repository URL"))?
+        .extend(["releases", action, tag].into_iter().chain(asset));
+    Ok(url)
+}
+
+fn github_verification(
+    net: &NetClient,
+    tag: &str,
+    download: &Url,
+    asset: &GitHubAsset,
+    public_key: Option<&str>,
+) -> Result<Verification> {
+    ensure!(
+        (1..=SETUP_LIMIT).contains(&asset.size),
+        "Invalid update size"
+    );
+    let hex = asset
+        .digest
+        .as_deref()
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .context("Missing GitHub update digest")?;
+    ensure!(hex.len() == 64 && hex.is_ascii(), "Invalid update digest");
+    let mut hash = [0; 32];
+    for (index, byte) in hash.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * index..2 * index + 2], 16)?;
+    }
+    let verification = Verification {
+        size: asset.size,
+        hash,
+    };
+    if let Some(public_key) = public_key {
+        let feed = github_release_url("download", tag, Some(github_manifest_name()))?;
+        let manifest = read_signed_manifest(net, &feed, public_key)?
+            .context("Missing signed manifest for GitHub release")?;
+        ensure!(
+            manifest.url.as_ref().is_none_or(|url| url == download)
+                && manifest.verification()? == verification,
+            "Signed manifest does not match the GitHub release asset"
+        );
+    }
+    Ok(verification)
+}
+
+impl Manifest {
+    fn verification(&self) -> Result<Verification> {
+        ensure!(
+            (1..=SETUP_LIMIT).contains(&self.size),
+            "Invalid update size"
+        );
+        let hash = STANDARD
+            .decode(&self.sha256)?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Invalid update hash"))?;
+        Ok(Verification {
+            size: self.size,
+            hash,
+        })
+    }
+}
+
+fn check_signed_feed(net: &NetClient, feed: &Url) -> Result<Option<Release>> {
+    let public_key = PUBLIC_KEY.context("Missing update public key")?;
     ensure!(
         feed.scheme() == "https"
             || (feed.scheme() == "http" && feed.host_str() == Some("127.0.0.1")),
         "Invalid update feed scheme"
     );
+    let Some(manifest) = read_signed_manifest(net, feed, public_key)? else {
+        return Ok(None);
+    };
+    let version = Version::parse(&manifest.version)?;
+    let installed = Version::parse(env!("CARGO_PKG_VERSION"))?;
+    if !version.pre.is_empty() || !version.build.is_empty() || version <= installed {
+        return Ok(None);
+    }
+    let verification = manifest.verification()?;
+    let url = match manifest.url {
+        Some(url) => url,
+        None => feed.join(&package_name(&manifest.version))?,
+    };
+    ensure!(
+        url.scheme() == "https" || (feed.scheme() == "http" && url.origin() == feed.origin()),
+        "Invalid update download scheme"
+    );
+    Ok(Some(Release {
+        version: manifest.version,
+        url,
+        verification: Some(verification),
+    }))
+}
+
+fn read_signed_manifest(net: &NetClient, feed: &Url, public_key: &str) -> Result<Option<Manifest>> {
+    let public_key = STANDARD.decode(public_key)?;
     let response = match net.get_stream(feed.as_str(), None) {
         Ok(response) => response,
         Err(error)
@@ -138,36 +338,7 @@ pub(crate) fn check(net: &NetClient) -> Result<Option<Release>> {
         .verify(&payload, &STANDARD.decode(envelope.signature)?)
         .map_err(|_| anyhow::anyhow!("Update manifest signature is invalid"))?;
 
-    let Manifest {
-        version,
-        size,
-        sha256,
-        url,
-    } = serde_json::from_slice(&payload)?;
-    let version = Version::parse(&version)?;
-    let installed = Version::parse(env!("CARGO_PKG_VERSION"))?;
-    if !version.pre.is_empty() || !version.build.is_empty() || version <= installed {
-        return Ok(None);
-    }
-    ensure!((1..=SETUP_LIMIT).contains(&size), "Invalid update size");
-    let hash = STANDARD
-        .decode(sha256)?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("Invalid update hash"))?;
-    let url = match url {
-        Some(url) => url,
-        None => feed.join(&package_name(&version))?,
-    };
-    ensure!(
-        url.scheme() == "https" || (feed.scheme() == "http" && url.origin() == feed.origin()),
-        "Invalid update download scheme"
-    );
-    Ok(Some(Release {
-        version,
-        url,
-        size,
-        hash,
-    }))
+    Ok(Some(serde_json::from_slice(&payload)?))
 }
 
 pub(crate) fn download(
@@ -175,6 +346,10 @@ pub(crate) fn download(
     release: Release,
     mut progress: impl FnMut(u8),
 ) -> Result<Staged> {
+    let verification = release
+        .verification
+        .context("Update requires a browser download")?;
+    let Verification { size, hash } = verification;
     let dir = crate::core::compatibility::data_dir()?.join("updates");
     fs::create_dir_all(&dir)?;
     remove_old_installers(&dir);
@@ -184,10 +359,10 @@ pub(crate) fn download(
         .tempfile_in(&dir)?;
     let response = net.get_stream(release.url.as_str(), None)?;
     ensure!(
-        response.status == 200 && response.content_length.is_none_or(|n| n == release.size),
+        response.status == 200 && response.content_length.is_none_or(|n| n == size),
         "Unexpected update download size"
     );
-    let mut reader = response.reader.take(release.size + 1);
+    let mut reader = response.reader.take(size + 1);
     let mut hasher = digest::Context::new(&digest::SHA256);
     let mut downloaded = 0;
     let mut last_percent = 0;
@@ -199,26 +374,27 @@ pub(crate) fn download(
         }
         downloaded += n as u64;
         ensure!(
-            downloaded <= release.size,
+            downloaded <= size,
             "Update download is larger than expected"
         );
         let chunk = &buffer[..n];
         installer.write_all(chunk)?;
         hasher.update(chunk);
-        let percent = (100 * downloaded / release.size) as u8;
+        let percent = (100 * downloaded / size) as u8;
         if percent != last_percent {
             progress(percent);
             last_percent = percent;
         }
     }
     ensure!(
-        downloaded == release.size && hasher.finish().as_ref() == release.hash,
+        downloaded == size && hasher.finish().as_ref() == hash,
         "Update download failed verification"
     );
     installer.as_file().sync_all()?;
     Ok(Staged {
         release,
         installer: installer.into_temp_path(),
+        verification,
     })
 }
 
@@ -252,7 +428,7 @@ impl Staged {
         options.share_mode(1);
         let mut file = options.open(&self.installer)?;
         let mut hasher = digest::Context::new(&digest::SHA256);
-        let mut reader = (&mut file).take(self.release.size + 1);
+        let mut reader = (&mut file).take(self.verification.size + 1);
         let mut buffer = vec![0; 64 * 1024];
         let mut size = 0;
         loop {
@@ -264,7 +440,7 @@ impl Staged {
             hasher.update(&buffer[..n]);
         }
         ensure!(
-            size == self.release.size && hasher.finish().as_ref() == self.release.hash,
+            size == self.verification.size && hasher.finish().as_ref() == self.verification.hash,
             "Staged update failed verification"
         );
         Ok(file)

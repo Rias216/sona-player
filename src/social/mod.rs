@@ -51,6 +51,8 @@ const DJ_RECOVERED: &str =
 pub(crate) struct Preferences {
     #[serde(skip_serializing_if = "Option::is_none")]
     device: Option<crate::device_sync::Settings>,
+    #[serde(skip_serializing_if = "crate::device_sync::Unlinks::is_empty")]
+    device_unlinks: crate::device_sync::Unlinks,
     #[serde(skip_serializing_if = "Option::is_none")]
     collection_edits: Option<Arc<crate::device_sync::CollectionEdits>>,
     pub enabled: bool,
@@ -71,6 +73,7 @@ impl Preferences {
             && self.contacts.is_empty()
             && self.shares.is_empty()
             && self.device.is_none()
+            && self.device_unlinks.is_empty()
             && self.collection_edits.is_none()
     }
 

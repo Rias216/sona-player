@@ -3607,6 +3607,7 @@ impl Desk {
         if self
             .edit(|library| {
                 Arc::make_mut(&mut library.listener).avatar = Default::default();
+                Arc::make_mut(&mut library.social).touch_device_art();
                 Ok(())
             })
             .is_some()
@@ -3648,6 +3649,7 @@ impl Desk {
             && self
                 .edit(|library| {
                     Arc::make_mut(&mut library.listener).banner_style = Some(style);
+                    Arc::make_mut(&mut library.social).touch_device_art();
                     Ok(())
                 })
                 .is_some()
@@ -3692,6 +3694,7 @@ impl Desk {
                             let listener = Arc::make_mut(&mut library.listener);
                             listener.banner_collage = bytes.into();
                             listener.banner_style = Some(ListenerBanner::Collage);
+                            Arc::make_mut(&mut library.social).touch_device_art();
                             Ok(())
                         })
                         .is_some()
@@ -3780,6 +3783,7 @@ impl Desk {
                         } else if s
                             .edit(|library| {
                                 Arc::make_mut(&mut library.listener).avatar = bytes.into();
+                                Arc::make_mut(&mut library.social).touch_device_art();
                                 Ok(())
                             })
                             .is_some()
@@ -3869,6 +3873,7 @@ impl Desk {
                 }
                 listener.banner_position = Some(crop.position);
                 listener.banner_style = Some(ListenerBanner::Uploaded);
+                Arc::make_mut(&mut library.social).touch_device_art();
                 Ok(())
             })
             .is_some()

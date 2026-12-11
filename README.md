@@ -242,8 +242,8 @@ x64, macOS Intel, and macOS Apple Silicon on native runners. Pushes, pull
 requests, and manual runs produce downloadable Actions artifacts. To publish,
 update `Cargo.toml` and `Cargo.lock`, then push the matching `v<version>` tag.
 If `package.metadata.release-version` is set in `Cargo.toml`, use that label
-for the tag. Cargo and signed update manifests continue to use the numeric
-package version.
+for the tag. Signed manifests retain the numeric package version for older
+installations.
 The workflow publishes the Windows installer and portable ZIP alongside both
 Mac disk images after the matrix passes.
 
@@ -297,14 +297,18 @@ public key in Sona. Installed copies use that key to verify later releases.
 
 When publishing manually, attach the manifest from the same packaging run as
 the installer. The manifest points to the exact release tag. Pass `-ReleaseTag`
-if a manual release uses a tag other than `v<version>`. Packages built without
-an update signing key can be upgraded from GitHub Releases.
+if a manual release uses a tag other than `v<version>`.
 
-Sona checks shortly after launch and every six hours. **Notifications** offers
-**Download**, shows progress, and lets the user choose **Restart Sona** after
-verification on Windows. This works for per-user installs and portable folders
-the user can write to. On macOS, choose **Open Disk Image** after verification
-and replace the installed app from the mounted image. Setup logs to `%LOCALAPPDATA%\Sona\logs\update-setup.log` by
+Sona checks the release marked **Latest** on GitHub shortly after launch and
+every six hours. It compares the GitHub tag with the installed release label
+and verifies the platform download with GitHub's SHA-256 digest. If the build
+includes an update public key, it also verifies the release's signed manifest.
+If verification data is unavailable, **Notifications** links to the GitHub
+release. Otherwise it offers **Download**, shows progress, and lets the user
+choose **Restart Sona** after verification on Windows. This works for per-user
+installs and portable folders the user can write to. On macOS, choose
+**Open Disk Image** after verification and replace the installed app from the
+mounted image. Setup logs to `%LOCALAPPDATA%\Sona\logs\update-setup.log` by
 default. For a separate release channel, set `SONA_UPDATE_URL` to its manifest
 URL and `SONA_UPDATE_KEY_NAME` to its signing key name. Local test feeds can
 use `http://127.0.0.1`.

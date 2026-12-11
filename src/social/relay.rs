@@ -193,6 +193,7 @@ mod tests {
                             to: 42,
                             themes: false,
                             collections: false,
+                            platform: None,
                         }),
                     }),
                 )]);

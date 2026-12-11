@@ -276,7 +276,14 @@ impl Desk {
             crate::core::update::State::Idle => None,
             crate::core::update::State::Available(release) => Some((
                 format!("Sona {} is available", release.version),
-                Some(("Download", false)),
+                Some((
+                    if release.release_page().is_some() {
+                        "View on GitHub"
+                    } else {
+                        "Download"
+                    },
+                    false,
+                )),
             )),
             crate::core::update::State::Downloading(percent) => {
                 Some((format!("Downloading update… {percent}%"), None))

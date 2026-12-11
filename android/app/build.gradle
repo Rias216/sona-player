@@ -16,8 +16,8 @@ android {
         applicationId 'app.sona.player'
         minSdk minAndroid
         targetSdk 36
-        versionCode 10006
-        versionName '1.0.4c'
+        versionCode 10008
+        versionName '1.0.5'
         ndk { abiFilters.addAll(rustAbis.get()) }
     }
 

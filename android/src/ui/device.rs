@@ -1,7 +1,10 @@
 use super::{Sona, caption, icon, palette, pill, title};
 use crate::{
     catalog::TrackData,
-    device_sync::{self as sync, Art, History, Playback, PlaybackAction, Section, Settings, Wire},
+    device_sync::{
+        self as sync, Art, DevicePlatform, History, Playback, PlaybackAction, Section, Settings,
+        Wire,
+    },
     friend_profile::{self, Approval, Contact, Profile, ProfileUpdate, Ranking, SharedTrack},
     history,
     media::Snapshot,
@@ -25,6 +28,8 @@ const REFRESH: Duration = Duration::from_secs(12);
 pub(super) struct SavedDevice {
     identity: String,
     pub settings: Settings,
+    #[serde(default, skip_serializing_if = "sync::Unlinks::is_empty")]
+    unlinks: sync::Unlinks,
     art: Arc<Art>,
     #[serde(default)]
     pub(super) themes: Option<Arc<sync::Themes>>,
@@ -34,6 +39,14 @@ pub(super) struct SavedDevice {
     pub(super) shares: social::Shares,
     #[serde(default = "friends_enabled")]
     pub(super) friends: bool,
+}
+
+impl SavedDevice {
+    fn peer_platform(&self) -> DevicePlatform {
+        self.settings
+            .peer_platform
+            .unwrap_or(DevicePlatform::Computer)
+    }
 }
 
 fn friends_enabled() -> bool {
@@ -152,6 +165,14 @@ fn protected_identity(value: &str, encrypt: bool) -> Result<String> {
     Ok(identity)
 }
 
+fn saved_keys(identity: &str) -> Result<Keys> {
+    let payload = protected_identity(identity, false)?;
+    let mut plain = STANDARD.decode(payload)?;
+    let secret = SecretKey::from_slice(&plain);
+    plain.fill(0);
+    Ok(Keys::new(secret?))
+}
+
 fn copy_pairing_code(keys: &Keys, phone: u64) -> bool {
     use gpui_mobile::android::jni as platform;
     use jni::objects::JValue;
@@ -227,13 +248,8 @@ impl Sona {
                 self.saved.collection_edits = None;
             }
         }
-        let result = (|| {
-            let payload = protected_identity(&identity, false)?;
-            let mut plain = STANDARD.decode(payload)?;
-            let secret = SecretKey::from_slice(&plain);
-            plain.fill(0);
-            self.start_device_service(Keys::new(secret?), false, cx)
-        })();
+        let result =
+            saved_keys(&identity).and_then(|keys| self.start_device_service(keys, false, cx));
         if result.is_err() {
             self.device.hint =
                 Some("Couldn’t open your Friends identity. Link this phone again.".into());
@@ -352,6 +368,43 @@ impl Sona {
         cx.notify();
     }
 
+    fn clear_device_link(&mut self, peer: u64, notify_peer: bool, cx: &mut Context<Self>) -> bool {
+        let previous_track = self.display_track_id();
+        let Some(saved) = self
+            .saved
+            .device
+            .as_mut()
+            .filter(|saved| saved.settings.peer == peer && peer != 0)
+        else {
+            return false;
+        };
+        let previous = saved.clone();
+        let previous_edits = self.saved.collection_edits.take();
+        if notify_peer {
+            saved.unlinks.record(&saved.settings, sync::now());
+        }
+        saved.settings = Settings {
+            local: fastrand::u64(1..),
+            ..Settings::default()
+        };
+        if !self.save_confirmed() {
+            self.saved.device = Some(previous);
+            self.saved.collection_edits = previous_edits;
+            cx.notify();
+            return false;
+        }
+        self.device.sync = sync::Sync::default();
+        self.device.work = None;
+        self.device.collections = false;
+        self.device.hint = None;
+        self.select_phone_playback();
+        self.update_pc_watch(cx);
+        self.display_playback_changed(previous_track, cx);
+        self.message = Some("Device unlinked".into());
+        cx.notify();
+        true
+    }
+
     fn accept_device_code(
         &mut self,
         peer: PublicKey,
@@ -363,6 +416,7 @@ impl Sona {
             desktop,
             phone,
             mut secret,
+            ..
         } = message
         else {
             return;
@@ -395,15 +449,14 @@ impl Sona {
             return;
         };
         let previous = self.saved.device.clone();
-        let same_windows = previous
-            .as_ref()
-            .is_some_and(|saved| saved.settings.peer == desktop);
         let mut saved = previous
-            .clone()
-            .filter(|_| same_windows)
+            .as_ref()
+            .filter(|saved| saved_keys(&saved.identity).is_ok_and(|old| old.public_key() == peer))
+            .cloned()
             .unwrap_or_else(|| SavedDevice {
                 identity: String::new(),
                 settings: Settings::default(),
+                unlinks: sync::Unlinks::default(),
                 art: Arc::default(),
                 themes: None,
                 history: BTreeMap::new(),
@@ -411,6 +464,10 @@ impl Sona {
                 shares: social::Shares::default(),
                 friends: true,
             });
+        if saved.settings.peer != desktop {
+            saved.settings = Settings::default();
+            saved.themes = None;
+        }
         saved.identity = identity;
         saved.settings.local = phone;
         saved.settings.peer = desktop;
@@ -611,6 +668,7 @@ impl Sona {
                         desktop,
                         phone: *phone,
                         token,
+                        preview: None,
                     }),
                 }),
             )];
@@ -626,23 +684,35 @@ impl Sona {
         };
         let now = sync::now();
         let state = &saved.settings;
-        let mut outbox = Vec::new();
+        let mut outbox: Vec<_> = saved
+            .unlinks
+            .frames(now)
+            .map(|(at, message)| {
+                (
+                    key,
+                    Arc::new(Packet {
+                        at,
+                        body: Body::Device(message),
+                    }),
+                )
+            })
+            .collect();
         if state.peer != 0 {
-            outbox = self
-                .device
-                .sync
-                .frames(state)
-                .into_iter()
-                .map(|(at, message)| {
-                    (
-                        key,
-                        Arc::new(Packet {
-                            at,
-                            body: Body::Device(message),
-                        }),
-                    )
-                })
-                .collect();
+            outbox.extend(
+                self.device
+                    .sync
+                    .frames(state)
+                    .into_iter()
+                    .map(|(at, message)| {
+                        (
+                            key,
+                            Arc::new(Packet {
+                                at,
+                                body: Body::Device(message),
+                            }),
+                        )
+                    }),
+            );
             outbox.push((
                 key,
                 Arc::new(Packet {
@@ -652,6 +722,7 @@ impl Sona {
                         to: state.peer,
                         themes: !state.confirmed || saved.themes.is_none(),
                         collections: true,
+                        platform: Some(DevicePlatform::CURRENT),
                     }),
                 }),
             ));
@@ -783,11 +854,29 @@ impl Sona {
                 {
                     return;
                 }
-                if let Wire::Ready { collections, .. } = message {
-                    if !saved.settings.confirmed {
+                if let Wire::Unlink { from, .. } = message {
+                    self.clear_device_link(from, false, cx);
+                    return;
+                }
+                if let Wire::Ready {
+                    collections,
+                    platform,
+                    ..
+                } = message
+                {
+                    let new_platform =
+                        platform.is_some() && saved.settings.peer_platform != platform;
+                    if !saved.settings.confirmed || new_platform {
+                        let confirmed = saved.settings.confirmed;
+                        let peer_platform = saved.settings.peer_platform;
                         saved.settings.confirmed = true;
+                        if let Some(platform) = platform {
+                            saved.settings.peer_platform = Some(platform);
+                        }
                         if !self.save_confirmed() {
-                            self.saved.device.as_mut().unwrap().settings.confirmed = false;
+                            let settings = &mut self.saved.device.as_mut().unwrap().settings;
+                            settings.confirmed = confirmed;
+                            settings.peer_platform = peer_platform;
                         }
                         cx.notify();
                     }
@@ -1183,14 +1272,15 @@ impl Sona {
         if self.room.active() {
             return None;
         }
-        self.saved
+        let saved = self
+            .saved
             .device
             .as_ref()
             .filter(|saved| saved.settings.confirmed)?;
         let target = self.playback_target();
         let label = match target {
             PlaybackTarget::Phone => "This phone",
-            PlaybackTarget::Pc => "Windows PC",
+            PlaybackTarget::Pc => saved.peer_platform().label(),
         };
         let button = if compact {
             super::control("playback-device", "icons/speaker-on.svg", palette().accent)
@@ -1255,9 +1345,26 @@ impl Sona {
             || "Play music on this device".to_owned(),
             |track| track.title.clone(),
         );
+        let platform = self
+            .saved
+            .device
+            .as_ref()
+            .map_or(DevicePlatform::Computer, SavedDevice::peer_platform);
         let choices = [
-            (PlaybackTarget::Phone, "This phone", phone_status, true),
-            (PlaybackTarget::Pc, "Windows PC", pc_status, pc.is_some()),
+            (
+                PlaybackTarget::Phone,
+                "This phone",
+                DevicePlatform::Android,
+                phone_status,
+                true,
+            ),
+            (
+                PlaybackTarget::Pc,
+                platform.label(),
+                platform,
+                pc_status,
+                pc.is_some(),
+            ),
         ];
         let mut list = div()
             .flex()
@@ -1268,43 +1375,41 @@ impl Sona {
             .border_1()
             .border_color(rgb(palette().outline))
             .bg(rgb(palette().surface))
-            .children(choices.map(|(candidate, name, status, available)| {
-                div()
-                    .id(name)
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .min_h(px(56.))
-                    .px_2()
-                    .opacity(if available { 1. } else { 0.6 })
-                    .rounded_md()
-                    .when(target == candidate, |row| row.bg(rgb(palette().background)))
-                    .child(super::emblem(
-                        if candidate == PlaybackTarget::Phone {
-                            "icons/speaker-on.svg"
-                        } else {
-                            "icons/sidebar.svg"
-                        },
-                        34.,
-                        false,
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(title(name, 14.))
-                            .child(caption(status).truncate()),
-                    )
-                    .when(target == candidate, |row| {
-                        row.child(icon("icons/check.svg", palette().accent, 16.))
-                    })
-                    .when(available, |row| {
-                        row.on_click(cx.listener(move |this, _, _, cx| {
-                            crate::media::haptic(0);
-                            this.select_playback_target(candidate, cx)
-                        }))
-                    })
-            }));
+            .children(
+                choices.map(|(candidate, name, platform, status, available)| {
+                    div()
+                        .id(name)
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_h(px(56.))
+                        .px_2()
+                        .opacity(if available { 1. } else { 0.6 })
+                        .rounded_md()
+                        .when(target == candidate, |row| row.bg(rgb(palette().background)))
+                        .child(super::emblem(
+                            super::icons::device_icon(platform),
+                            34.,
+                            false,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(title(name, 14.))
+                                .child(caption(status).truncate()),
+                        )
+                        .when(target == candidate, |row| {
+                            row.child(icon("icons/check.svg", palette().accent, 16.))
+                        })
+                        .when(available, |row| {
+                            row.on_click(cx.listener(move |this, _, _, cx| {
+                                crate::media::haptic(0);
+                                this.select_playback_target(candidate, cx)
+                            }))
+                        })
+                }),
+            );
         if target == PlaybackTarget::Pc
             && let Some(pc) = pc.filter(|playback| !playback.state.locked)
         {
@@ -1455,24 +1560,62 @@ impl Sona {
             .device
             .as_ref()
             .filter(|saved| saved.settings.peer != 0);
+        let linked = saved.map(|saved| {
+            let platform = saved.peer_platform();
+            let peer = saved.settings.peer;
+            super::surface()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_4()
+                .child(super::section_title("Linked devices"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(super::emblem(
+                            super::icons::device_icon(platform),
+                            42.,
+                            false,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(title(platform.label(), 16.))
+                                .child(caption(if !saved.settings.confirmed {
+                                    "Waiting for confirmation"
+                                } else if self.device.connected {
+                                    "Linked"
+                                } else {
+                                    "Linked · reconnecting to sync relays"
+                                })),
+                        )
+                        .when(self.device.pairing.is_none(), |row| {
+                            row.child(
+                                pill("unlink-device", "Unlink", "icons/trash.svg", false).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.open(super::Page::UnlinkDevice(peer));
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                        }),
+                )
+        });
         let status: SharedString = self.device.hint.clone().unwrap_or_else(|| {
             if self.device.qr_target.is_some() {
                 if self.device.connected {
-                    "Connected to relays. Finishing encrypted link with your PC…"
+                    "Connected to relays. Finishing the device link…"
                 } else {
-                    "Connecting to your PC…"
+                    "Connecting to your computer…"
                 }
             } else if self.device.pairing.is_some() {
-                "Waiting for your PC…"
+                "Waiting for your computer…"
             } else {
                 match saved {
-                    Some(saved) if saved.settings.confirmed && self.device.connected => {
-                        "Your profile, listening history and Friends sync automatically."
-                    }
-                    Some(saved) if saved.settings.confirmed => {
-                        "Reconnecting to sync relays…"
-                    }
-                    Some(_) => "Waiting for your PC to confirm the connection.",
+                    Some(_) => "A new pairing replaces this device link.",
                     None => {
                         "On your computer, open Settings → Integrations → Device Sync, select Link device, and scan the QR code."
                     }
@@ -1492,10 +1635,10 @@ impl Sona {
                     .gap_3()
                     .child(super::emblem("icons/link.svg", 44., false))
                     .child(title(
-                        if saved.is_some_and(|saved| saved.settings.confirmed) {
-                            "Windows PC linked"
+                        if saved.is_some() {
+                            "Link again"
                         } else {
-                            "Link a Windows PC"
+                            "Link a computer"
                         },
                         20.,
                     )),
@@ -1613,7 +1756,51 @@ impl Sona {
                     )
                 });
         }
-        panel.into_any_element()
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .children(linked)
+            .child(panel)
+            .into_any_element()
+    }
+
+    pub(super) fn unlink_device_view(&self, peer: u64, cx: &Context<Self>) -> AnyElement {
+        let platform = self
+            .saved
+            .device
+            .as_ref()
+            .filter(|saved| saved.settings.peer == peer)
+            .map(SavedDevice::peer_platform);
+        super::surface()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .when_some(platform, |panel, platform| panel
+                .child(super::emblem(super::icons::device_icon(platform), 44., false))
+                .child(title(format!("Unlink {}?", platform.label()), 20.)))
+            .child(caption(if platform.is_some() {
+                "Sync with this device will stop. Both devices keep their libraries and listening history."
+            } else {
+                "This device is already unlinked."
+            }))
+            .child(div().flex().flex_wrap().gap_2()
+                .child(pill("cancel-unlink-device", "Cancel", "icons/back.svg", false)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.back();
+                        cx.notify();
+                    })))
+                .when(platform.is_some(), |row| row.child(
+                    pill("confirm-unlink-device", "Unlink", "icons/trash.svg", true)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.clear_device_link(peer, true, cx) {
+                                this.back();
+                                cx.notify();
+                            }
+                        })),
+                )))
+            .into_any_element()
     }
 
     pub(super) fn set_friends(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -1632,6 +1819,7 @@ impl Sona {
                     local: fastrand::u64(1..),
                     ..Settings::default()
                 },
+                unlinks: sync::Unlinks::default(),
                 art: Arc::default(),
                 themes: None,
                 history: BTreeMap::new(),

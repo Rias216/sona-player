@@ -208,6 +208,7 @@ pub(crate) enum Dialog {
 pub(crate) enum Confirmation {
     DeletePlaylist(u64),
     ClearQueue,
+    UnlinkDevice(u64),
 }
 
 #[derive(Clone)]
@@ -457,16 +458,15 @@ impl Desk {
                     .spawn(async { update::check(&network::NetClient::shared()?) })
                     .await;
                 match result {
-                    Ok(Some(release)) => {
+                    Ok(release) => {
                         if sender
-                            .send(Event::AppUpdate(update::Event::Available(release)))
+                            .send(Event::AppUpdate(update::Event::Checked(release)))
                             .await
                             .is_err()
                         {
                             break;
                         }
                     }
-                    Ok(None) => {}
                     Err(error) => {
                         compatibility::append_log(&format!("Update check failed: {error:#}"))
                     }
@@ -479,10 +479,10 @@ impl Desk {
 
     fn receive_update(&mut self, event: update::Event, cx: &mut Context<Self>) {
         match event {
-            update::Event::Available(release)
+            update::Event::Checked(Some(release))
                 if matches!(self.app_update, update::State::Idle)
                     || matches!(&self.app_update, update::State::Available(current) | update::State::Failed(current)
-                        if release.version > current.version) =>
+                        if release != *current) =>
             {
                 self.notifications_unread |= !matches!(self.dialog, Some(Dialog::Notifications));
                 self.show_action_notice(
@@ -490,6 +490,14 @@ impl Desk {
                     cx,
                 );
                 self.app_update = update::State::Available(release);
+            }
+            update::Event::Checked(None)
+                if matches!(
+                    self.app_update,
+                    update::State::Available(_) | update::State::Failed(_)
+                ) =>
+            {
+                self.app_update = update::State::Idle;
             }
             update::Event::Progress(percent)
                 if matches!(self.app_update, update::State::Downloading(_)) =>
@@ -517,6 +525,10 @@ impl Desk {
         else {
             return;
         };
+        if let Some(url) = release.release_page() {
+            cx.open_url(url);
+            return;
+        }
         let release = release.clone();
         let sender = self.events_tx.clone();
         self.app_update = update::State::Downloading(0);

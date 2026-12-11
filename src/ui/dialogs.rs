@@ -1937,6 +1937,56 @@ impl Desk {
                     )
                     .into_any_element()
             }
+            Dialog::Confirm(Confirmation::UnlinkDevice(peer)) => {
+                let linked = self.linked_device().filter(|(id, _)| *id == peer);
+                let detail = linked.map_or_else(
+                    || "This device is already unlinked.".to_owned(),
+                    |(_, platform)| {
+                        format!(
+                            "Sync with {} will stop. Both devices keep their libraries and listening history.",
+                            platform.label(),
+                        )
+                    },
+                );
+                let cancel = modal_button(
+                    "unlink-cancel",
+                    "Cancel",
+                    None,
+                    ButtonTone::Secondary,
+                    cx.listener(|s, _, _, cx| s.open_device_sync(cx)),
+                );
+                modal_surface()
+                    .id("unlink-device-dialog")
+                    .occlude()
+                    .w(px(360.))
+                    .max_w(window.viewport_size().width - px(24.))
+                    .child(modal_title("Unlink device?"))
+                    .child(div().text_sm().text_color(rgb(palette().muted)).child(detail))
+                    .when(!self.feedback.is_empty(), |el| {
+                        el.child(
+                            div().text_xs().text_color(rgb(DESTRUCTIVE_TINT)).child(self.feedback.clone()),
+                        )
+                    })
+                    .child(
+                        modal_footer()
+                            .justify_end()
+                            .child(register("unlink-cancel".into(), cancel, None))
+                            .when(linked.is_some(), |footer| {
+                                footer.child(register(
+                                    "unlink-confirm".into(),
+                                    modal_button(
+                                        "unlink-confirm",
+                                        "Unlink",
+                                        Some(Icon::Trash),
+                                        ButtonTone::Destructive,
+                                        cx.listener(move |s, _, _, cx| s.unlink_device(peer, cx)),
+                                    ),
+                                    None,
+                                ))
+                            }),
+                    )
+                    .into_any_element()
+            }
             Dialog::Confirm(Confirmation::DeletePlaylist(id)) => {
                 let location = if self.library.data.social.device_confirmed() {
                     "Your Library on both linked devices"
@@ -2048,6 +2098,474 @@ impl Desk {
                 )?
                 .into_any_element(),
             Dialog::DeviceSync => {
+                if let Some(choice_view) = self.device_profile_choice() {
+                    let local = choice_view.local.clone();
+                    let remote = choice_view.remote.clone();
+                    let choice = choice_view.choice;
+                    let waiting = choice_view.waiting_confirm;
+                    let identity_differs = choice_view.identity_differs;
+                    let name_differs = choice_view.name_differs;
+                    let art_differs = choice_view.art_differs;
+                    let all_local = (!identity_differs || choice.use_local_identity)
+                        && (!name_differs || choice.use_local_name)
+                        && (!art_differs || choice.use_local_art);
+                    let all_remote = (!identity_differs || !choice.use_local_identity)
+                        && (!name_differs || !choice.use_local_name)
+                        && (!art_differs || !choice.use_local_art);
+
+                    let count_text = |count: u64, singular: &str, plural: &str| -> String {
+                        if count == 1 {
+                            format!("1 {singular}")
+                        } else {
+                            format!("{count} {plural}")
+                        }
+                    };
+                    let profile_card = |id: &'static str,
+                                        tag: &'static str,
+                                        preview: &crate::device_sync::ProfilePreview,
+                                        selected: bool,
+                                        use_local: bool| {
+                        let colors = palette();
+                        let card_bg = if selected {
+                            mix_color(colors.elevated, colors.accent, 0.12)
+                        } else {
+                            colors.elevated
+                        };
+                        let border = if selected {
+                            colors.accent
+                        } else {
+                            colors.border
+                        };
+                        let banner = social::preview_photo(&preview.banner);
+                        let avatar = social::preview_photo(&preview.avatar);
+                        let display_name = if preview.name.trim().is_empty() {
+                            "Unnamed listener".to_owned()
+                        } else {
+                            preview.name.clone()
+                        };
+                        let stats = format!(
+                            "{} · {} · {} liked",
+                            count_text(u64::from(preview.friends), "friend", "friends"),
+                            count_text(u64::from(preview.playlists), "playlist", "playlists"),
+                            preview.liked,
+                        );
+                        register(
+                            id.into(),
+                            div()
+                                .id(id)
+                                .flex_1()
+                                .min_w_0()
+                                .rounded(px(12.))
+                                .border_1()
+                                .border_color(rgb(border))
+                                .bg(rgb(card_bg))
+                                .overflow_hidden()
+                                .when(!waiting, |el| el.cursor_pointer())
+                                .hover(|style| {
+                                    if waiting || selected {
+                                        style
+                                    } else {
+                                        style.bg(rgb(mix_color(colors.elevated, colors.text, 0.04)))
+                                    }
+                                })
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.select_profile_card(use_local, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(50.))
+                                        .relative()
+                                        .overflow_hidden()
+                                        .bg(linear_gradient(
+                                            135.,
+                                            linear_color_stop(
+                                                rgb(mix_color(colors.home_glow, colors.accent, 0.25)),
+                                                0.,
+                                            ),
+                                            linear_color_stop(rgb(colors.card[0]), 1.),
+                                        ))
+                                        .when_some(banner, |el, image| {
+                                            el.child(
+                                                img(image)
+                                                    .size_full()
+                                                    .object_fit(ObjectFit::Cover),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .bg(linear_gradient(
+                                                    180.,
+                                                    linear_color_stop(rgba(0x00000018), 0.),
+                                                    linear_color_stop(rgba(0x00000066), 1.),
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top(px(7.))
+                                                .left(px(8.))
+                                                .px(px(7.))
+                                                .py(px(2.))
+                                                .rounded(px(6.))
+                                                .bg(rgba(0x00000088))
+                                                .text_size(text_px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(0xffffff))
+                                                .child(tag),
+                                        )
+                                        .when(selected, |el| {
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(7.))
+                                                    .right(px(8.))
+                                                    .size(px(20.))
+                                                    .rounded_full()
+                                                    .bg(rgb(colors.accent))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(draw_icon(
+                                                        Icon::Check,
+                                                        12.,
+                                                        rgb(colors.on_accent).into(),
+                                                    )),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(12.))
+                                        .pb(px(12.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .mt(px(-20.))
+                                                .size(px(42.))
+                                                .rounded_full()
+                                                .overflow_hidden()
+                                                .border_2()
+                                                .border_color(rgb(card_bg))
+                                                .bg(rgb(colors.pill))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(if let Some(photo) = avatar {
+                                                    img(photo)
+                                                        .size_full()
+                                                        .rounded_full()
+                                                        .object_fit(ObjectFit::Cover)
+                                                        .into_any_element()
+                                                } else {
+                                                    draw_icon(
+                                                        Icon::Person,
+                                                        20.,
+                                                        rgb(colors.muted).into(),
+                                                    )
+                                                    .into_any_element()
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(colors.text))
+                                                .truncate()
+                                                .child(display_name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(colors.muted))
+                                                .child(stats),
+                                        ),
+                                ),
+                            None,
+                        )
+                    };
+
+                    let toggle_row = |label: &'static str,
+                                      left_id: &'static str,
+                                      left_text: SharedString,
+                                      right_id: &'static str,
+                                      right_text: SharedString,
+                                      use_local: bool,
+                                      on_pick: fn(&mut Desk, bool, &mut Context<Desk>)| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette().muted))
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(register(
+                                        left_id.into(),
+                                        action_button(
+                                            left_id,
+                                            left_text,
+                                            None,
+                                            if use_local {
+                                                ButtonTone::Primary
+                                            } else {
+                                                ButtonTone::Secondary
+                                            },
+                                            cx.listener(move |s, _, _, cx| on_pick(s, true, cx)),
+                                        )
+                                        .h(px(28.))
+                                        .rounded(px(7.))
+                                        .max_w(px(140.)),
+                                        None,
+                                    ))
+                                    .child(register(
+                                        right_id.into(),
+                                        action_button(
+                                            right_id,
+                                            right_text,
+                                            None,
+                                            if !use_local {
+                                                ButtonTone::Primary
+                                            } else {
+                                                ButtonTone::Secondary
+                                            },
+                                            cx.listener(move |s, _, _, cx| on_pick(s, false, cx)),
+                                        )
+                                        .h(px(28.))
+                                        .rounded(px(7.))
+                                        .max_w(px(140.)),
+                                        None,
+                                    )),
+                            )
+                    };
+
+                    let mut customize = div()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(rgb(palette().border))
+                        .bg(rgba((palette().elevated << 8) | 0x80))
+                        .p(px(10.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.));
+                    if identity_differs {
+                        customize = customize.child(toggle_row(
+                            "Friends profile",
+                            "choice-id-local",
+                            format!(
+                                "This ({})",
+                                count_text(u64::from(local.friends), "friend", "friends")
+                            )
+                            .into(),
+                            "choice-id-remote",
+                            format!(
+                                "Other ({})",
+                                count_text(u64::from(remote.friends), "friend", "friends")
+                            )
+                            .into(),
+                            choice.use_local_identity,
+                            Desk::set_profile_choice_identity,
+                        ));
+                    }
+                    if name_differs {
+                        customize = customize.child(toggle_row(
+                            "Display name",
+                            "choice-name-local",
+                            local.name.clone().into(),
+                            "choice-name-remote",
+                            remote.name.clone().into(),
+                            choice.use_local_name,
+                            Desk::set_profile_choice_name,
+                        ));
+                    }
+                    if art_differs {
+                        customize = customize.child(toggle_row(
+                            "Avatar & banner",
+                            "choice-art-local",
+                            "This computer".into(),
+                            "choice-art-remote",
+                            "Other computer".into(),
+                            choice.use_local_art,
+                            Desk::set_profile_choice_art,
+                        ));
+                    }
+
+                    let dropped_friends = if identity_differs {
+                        if choice.use_local_identity {
+                            remote.friends
+                        } else {
+                            local.friends
+                        }
+                    } else {
+                        0
+                    };
+
+                    let footer = modal_footer()
+                        .justify_between()
+                        .child(register(
+                            "choice-cancel".into(),
+                            modal_button(
+                                "choice-cancel",
+                                "Cancel",
+                                None,
+                                ButtonTone::Secondary,
+                                cx.listener(|s, _, _, cx| s.cancel_profile_choice(cx)),
+                            ),
+                            None,
+                        ))
+                        .child(register(
+                            "choice-confirm".into(),
+                            modal_button(
+                                "choice-confirm",
+                                if waiting { "Linking…" } else { "Merge & Link" },
+                                Some(Icon::Check),
+                                ButtonTone::Primary,
+                                cx.listener(|s, _, _, cx| s.confirm_profile_choice(cx)),
+                            ),
+                            None,
+                        ));
+
+                    modal_surface()
+                        .id("device-sync-dialog")
+                        .occlude()
+                        .w(px(560.))
+                        .max_w(window.viewport_size().width - px(24.))
+                        .child(modal_header(
+                            Icon::Person,
+                            "Choose your synced profile",
+                            "Both computers have existing profiles. Playlists, liked songs, and listening history from both will merge automatically.",
+                            palette().accent,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(10.))
+                                .child(profile_card(
+                                    "choice-card-local",
+                                    "This computer",
+                                    &local,
+                                    all_local,
+                                    true,
+                                ))
+                                .child(profile_card(
+                                    "choice-card-remote",
+                                    "Other computer",
+                                    &remote,
+                                    all_remote,
+                                    false,
+                                )),
+                        )
+                        .when(identity_differs || name_differs || art_differs, |el| {
+                            el.child(customize)
+                        })
+                        .when(dropped_friends > 0, |el| {
+                            el.child(
+                                div()
+                                    .px(px(10.))
+                                    .py(px(8.))
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_color(rgb(palette().border))
+                                    .text_xs()
+                                    .text_color(rgb(palette().muted))
+                                    .child(format!(
+                                        "Friends stay linked to the chosen Friends profile. Re-add the other computer’s {} afterward.",
+                                        count_text(
+                                            u64::from(dropped_friends),
+                                            "friend",
+                                            "friends",
+                                        ),
+                                    )),
+                            )
+                        })
+                        .when(!self.feedback.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xff7a7a))
+                                    .text_center()
+                                    .child(self.feedback.clone()),
+                            )
+                        })
+                        .child(footer)
+                        .into_any_element()
+                } else if let Some((peer, platform)) = self
+                    .linked_device()
+                    .filter(|_| self.device_qr().is_none() && !self.joining_computer())
+                {
+                    let unlink = modal_button(
+                        "unlink-device",
+                        "Unlink",
+                        None,
+                        ButtonTone::Secondary,
+                        cx.listener(move |s, _, _, cx| {
+                            s.feedback.clear();
+                            s.dialog = Some(Dialog::Confirm(Confirmation::UnlinkDevice(peer)));
+                            cx.notify();
+                        }),
+                    );
+                    let link_again = modal_button(
+                        "link-again",
+                        "Link again",
+                        Some(Icon::QrCode),
+                        ButtonTone::Secondary,
+                        cx.listener(|s, _, _, cx| s.start_device_qr(cx)),
+                    );
+                    let close = modal_button(
+                        "linked-close",
+                        "Close",
+                        None,
+                        ButtonTone::Secondary,
+                        cx.listener(|s, _, _, cx| {
+                            s.close_device_sync();
+                            cx.notify();
+                        }),
+                    );
+                    modal_surface()
+                        .id("linked-device-dialog")
+                        .occlude()
+                        .w(px(452.))
+                        .max_w(window.viewport_size().width - px(24.))
+                        .child(modal_title("Linked devices"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .p_3()
+                                .rounded(px(10.))
+                                .border_1()
+                                .border_color(rgb(palette().border))
+                                .bg(rgb(palette().elevated))
+                                .child(draw_icon(Icon::Device(platform), 24., rgb(palette().accent).into()))
+                                .child(
+                                    div().flex_1().min_w_0().flex().flex_col().gap_1()
+                                        .child(div().text_sm().text_color(rgb(palette().text)).child(platform.label()))
+                                        .child(div().text_xs().text_color(rgb(palette().muted)).child(self.device_status())),
+                                )
+                                .child(register("unlink-device".into(), unlink, None)),
+                        )
+                        .child(
+                            modal_footer()
+                                .justify_between()
+                                .child(register("link-again".into(), link_again, None))
+                                .child(register("linked-close".into(), close, None)),
+                        )
+                        .into_any_element()
+                } else {
                 let qr = self.device_qr();
                 let expired = qr
                     .as_ref()
@@ -2064,6 +2582,9 @@ impl Desk {
                             qr.remaining_secs / 60,
                             qr.remaining_secs % 60
                         ),
+                        crate::social::QrPairingStage::WaitingForChoice => {
+                            "Other computer is choosing which profile to keep…".to_owned()
+                        }
                         crate::social::QrPairingStage::Handshaking => {
                             "Finishing the device link…".to_owned()
                         }
@@ -2209,7 +2730,7 @@ impl Desk {
                         "qr-refresh".into(),
                         modal_button(
                             "qr-refresh",
-                            "New code",
+                            if expired { "New code" } else { "Link device" },
                             Some(Icon::QrCode),
                             ButtonTone::Primary,
                             cx.listener(|s, _, _, cx| {
@@ -2258,6 +2779,7 @@ impl Desk {
                     })
                     .child(footer)
                     .into_any_element()
+                }
             }
             Dialog::Notifications => return None,
         };

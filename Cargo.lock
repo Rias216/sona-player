@@ -4675,7 +4675,7 @@ dependencies = [
 
 [[package]]
 name = "sona"
-version = "1.0.6"
+version = "1.0.8"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",

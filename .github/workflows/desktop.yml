@@ -144,7 +144,7 @@ jobs:
         env:
           SONA_UPDATE_KEY_PKCS8: ${{ github.ref_type == 'tag' && secrets.SONA_UPDATE_KEY_PKCS8 || '' }}
         run: |
-          $feed = if ($env:SONA_UPDATE_KEY_PKCS8) { "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/latest.json" } else { '' }
+          $feed = if ($env:SONA_UPDATE_KEY_PKCS8 -or $env:GITHUB_REPOSITORY -eq 'Rias216/sona-player') { "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/latest.json" } else { '' }
           ./scripts/package.ps1 -UpdateUrl $feed -ReleaseTag $env:GITHUB_REF_NAME -OutDir dist/release
 
       - name: Package macOS app and disk image
@@ -256,6 +256,14 @@ jobs:
           staged_windows=false
           if [[ -n "$existing" ]]; then
             commit=$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)
+            if jq -e --arg commit "$commit" --arg installer "$installer" --arg portable "$portable" \
+                --arg intel "Sona-$version-macos-x86_64.dmg" --arg silicon "Sona-$version-macos-arm64.dmg" \
+                '(.draft | not) and (.prerelease | not) and .target_commitish == $commit and
+                 ([.assets[] | select(.state == "uploaded") | .name] | contains([$installer, $portable, $intel, $silicon]))' \
+                <<< "$existing" > /dev/null; then
+              echo "Sona $version is already published for $commit."
+              exit 0
+            fi
             jq -e --arg commit "$commit" '.draft and .target_commitish == $commit' <<< "$existing" > /dev/null
             if jq -e --arg installer "$installer" --arg portable "$portable" \
                 '[.assets[] | select(.state == "uploaded") | .name] | contains([$installer, $portable, "latest.json"])' \
