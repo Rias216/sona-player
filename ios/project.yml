@@ -1,0 +1,62 @@
+name: Sona
+options:
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    CLANG_ENABLE_OBJC_ARC: YES
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    ONLY_ACTIVE_ARCH: YES
+    TARGETED_DEVICE_FAMILY: "1,2"
+    SWIFT_VERSION: "5.0"
+targets:
+  Sona:
+    type: application
+    platform: iOS
+    sources:
+      - Sona.m
+      - Media.m
+      - Picker.swift
+      - Sona.h
+      - Assets.xcassets
+      - ../src/core/macos.m
+      - ../src/playback/engine/macos.c
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.sona.player
+        MARKETING_VERSION: 1.0.8
+        CURRENT_PROJECT_VERSION: 10008
+        SWIFT_OBJC_BRIDGING_HEADER: Sona.h
+        INFOPLIST_FILE: Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        DEAD_CODE_STRIPPING: YES
+        OTHER_LDFLAGS: >-
+          $(inherited) "$(BUILT_PRODUCTS_DIR)/libsona_android.a"
+          -lc++ -lz -liconv -framework AVFoundation -framework AVFAudio
+          -framework AudioToolbox -framework CoreAudio -framework CoreMedia
+          -framework MediaPlayer -framework CoreGraphics -framework CoreText
+          -framework ImageIO -framework Metal -framework QuartzCore
+          -framework Security -framework SystemConfiguration -framework Network
+          -framework PhotosUI -framework UniformTypeIdentifiers
+    preBuildScripts:
+      - name: Compile the shared Rust mobile app
+        basedOnDependencyAnalysis: false
+        script: /bin/bash "$SRCROOT/rust.sh"
+  SonaUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [SonaUITests.swift]
+    dependencies:
+      - target: Sona
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: app.sona.player.uitests
+        TEST_TARGET_NAME: Sona
+schemes:
+  Sona:
+    build:
+      targets:
+        Sona: all
+    test:
+      targets: [SonaUITests]

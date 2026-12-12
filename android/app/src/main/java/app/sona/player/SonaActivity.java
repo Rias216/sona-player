@@ -22,10 +22,8 @@ import android.window.OnBackInvokedDispatcher;
 import android.window.SplashScreenView;
 import android.view.animation.PathInterpolator;
 
-import androidx.media3.common.C;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.MediaMetadata;
-import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.session.MediaController;
@@ -35,9 +33,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 
 import dev.gpui.mobile.GpuiInputActivity;
 
-import org.json.JSONArray;
 import org.json.JSONException;
-import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -49,7 +45,6 @@ import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 
@@ -141,10 +136,6 @@ public final class SonaActivity extends GpuiInputActivity {
                 nativeImagePicked(purpose, request, null);
             }
         });
-    }
-
-    public void prepareSongWaveform(String id, long generation) {
-        WaveformSampler.request(getApplicationContext(), id, generation);
     }
 
     private void readPickedImage(Uri uri, int purpose, long request) {
@@ -400,170 +391,52 @@ public final class SonaActivity extends GpuiInputActivity {
 
     public void playbackCommand(String command, String payload, long value) {
         runOnUiThread(() -> {
-            if (controller != null) runCommand(command, payload, value);
+            if (controller != null) runCommand(controller, command, payload, value);
             else if (connection != null && pending.size() < 32) {
-                pending.addLast(() -> runCommand(command, payload, value));
+                pending.addLast(() -> runCommand(controller, command, payload, value));
             }
         });
     }
 
-    private void runCommand(String command, String payload, long value) {
-        MediaController player = controller;
-        try {
-            switch (command) {
-                case "snapshot" -> {
-                    queueDirty = true;
-                    publish();
-                }
-                case "replace" -> {
-                    List<MediaItem> items = parseItems(payload);
-                    if (items.isEmpty() || value < 0 || value >= items.size()) return;
-                    player.setMediaItems(items, (int) value, C.TIME_UNSET);
-                    player.prepare();
-                    player.play();
-                }
-                case "syncPlay", "syncPause" -> {
-                    List<MediaItem> items = parseItems(payload);
-                    if (items.size() != 1) return;
-                    player.setMediaItems(items, 0, value);
-                    player.setPlayWhenReady(command.equals("syncPlay"));
-                    player.prepare();
-                }
-                case "append", "playNext" -> {
-                    List<MediaItem> items = parseItems(payload);
-                    if (player.getMediaItemCount() == 0) {
-                        player.addMediaItems(items);
-                        player.prepare();
-                    } else if (command.equals("playNext")) {
-                        player.addMediaItems(player.getCurrentMediaItemIndex() + 1, items);
-                    } else {
-                        player.addMediaItems(items);
-                    }
-                }
-                case "jump" -> {
-                    if (value >= player.getMediaItemCount()) return;
-                    player.seekToDefaultPosition((int) value);
-                    if (player.getPlaybackState() == Player.STATE_IDLE) player.prepare();
-                    player.play();
-                }
-                case "remove" -> {
-                    if (value < player.getMediaItemCount()) player.removeMediaItem((int) value);
-                }
-                case "move" -> {
-                    int from = Integer.parseInt(payload);
-                    if (from >= 0 && from < player.getMediaItemCount() && value < player.getMediaItemCount()) {
-                        player.moveMediaItem(from, (int) value);
-                    }
-                }
-                case "clearUpcoming" -> player.removeMediaItems(
-                        Math.max(0, player.getCurrentMediaItemIndex() + 1), player.getMediaItemCount());
-                case "toggle" -> {
-                    if (player.getPlayWhenReady() && player.getPlaybackState() != Player.STATE_ENDED
-                            && player.getPlaybackState() != Player.STATE_IDLE) {
-                        player.pause();
-                    } else {
-                        if (player.getPlaybackState() == Player.STATE_ENDED) player.seekTo(0);
-                        if (player.getPlaybackState() == Player.STATE_IDLE) player.prepare();
-                        player.play();
-                    }
-                }
-                case "seek" -> {
-                    int index = player.getCurrentMediaItemIndex();
-                    if (index >= 0 && index < player.getMediaItemCount()) {
-                        if (player.getPlaybackState() == Player.STATE_IDLE) player.prepare();
-                        player.seekTo(index, value);
-                    }
-                }
-                case "play" -> {
-                    if (player.getPlaybackState() == Player.STATE_IDLE) player.prepare();
-                    player.play();
-                }
-                case "pause" -> player.pause();
-                case "next" -> player.seekToNextMediaItem();
-                case "previous" -> player.seekToPrevious();
-                case "shuffle" -> player.setShuffleModeEnabled(value != 0);
-                case "repeat" -> player.setRepeatMode((int) value);
-                case "volume" -> player.setVolume(Math.max(0f, Math.min(1f, value / 1000f)));
-                default -> throw new IllegalArgumentException("Unknown playback command");
-            }
-        } catch (JSONException | IllegalArgumentException error) {
-            publishError(error.getMessage());
-        }
+    private native void runCommand(Player player, String command, String payload, long value);
+    static native List<MediaItem> parseItems(String payload) throws JSONException;
+    static native String serializeQueue(Player player) throws JSONException;
+    private static native boolean nativePlaybackSnapshot(Player player, boolean dirty, String error);
+
+    private static void addItem(List<MediaItem> items, String id, String title, String artist,
+                                String album, String artwork, String json) {
+        Bundle extras = new Bundle();
+        extras.putString(TRACK_JSON, json);
+        MediaMetadata metadata = new MediaMetadata.Builder()
+                .setTitle(title).setArtist(artist).setAlbumTitle(album)
+                .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
+                .setExtras(extras).setArtworkUri(Uri.parse(artwork)).build();
+        items.add(new MediaItem.Builder().setMediaId(id)
+                .setUri(new Uri.Builder().scheme(PlaybackService.TRACK_SCHEME).authority(id).build())
+                .setMediaMetadata(metadata).build());
     }
 
-    static List<MediaItem> parseItems(String payload) throws JSONException {
-        JSONArray json = new JSONArray(payload);
-        List<MediaItem> items = new ArrayList<>(json.length());
-        for (int i = 0; i < json.length(); i++) {
-            JSONObject track = json.getJSONObject(i);
-            String id = track.getString("id");
-            Bundle extras = new Bundle();
-            extras.putString(TRACK_JSON, track.toString());
-            MediaMetadata.Builder metadata = new MediaMetadata.Builder()
-                    .setTitle(track.getString("title"))
-                    .setArtist(track.getString("artist"))
-                    .setAlbumTitle(track.optString("album"))
-                    .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
-                    .setExtras(extras);
-            String artwork = track.optString("thumbnail");
-            if (!artwork.startsWith("https://")) artwork = "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg";
-            metadata.setArtworkUri(Uri.parse(artwork));
-            items.add(new MediaItem.Builder()
-                    .setMediaId(id)
-                    .setUri(new Uri.Builder().scheme(PlaybackService.TRACK_SCHEME).authority(id).build())
-                    .setMediaMetadata(metadata.build())
-                    .build());
-        }
-        return items;
+    private static String trackJson(Player player, int index) {
+        Bundle extras = player.getMediaItemAt(index).mediaMetadata.extras;
+        return extras == null ? "" : extras.getString(TRACK_JSON, "");
+    }
+
+    private void refreshQueue() {
+        queueDirty = true;
+        publish();
     }
 
     private void publish() {
-        MediaController player = controller;
-        if (player == null) return;
-        try {
-            JSONObject state = new JSONObject();
-            String queue = queueDirty ? serializeQueue(player) : null;
-            PlaybackException failure = player.getPlayerError();
-            if (failure != null) {
-                Throwable cause = failure;
-                while (cause.getCause() != null) cause = cause.getCause();
-                state.put("error", cause.getMessage());
-            }
-            state.put("index", Math.max(0, player.getCurrentMediaItemIndex()));
-            state.put("playing", player.isPlaying());
-            state.put("wants_play", player.getPlayWhenReady());
-            state.put("buffering", player.getPlaybackState() == Player.STATE_BUFFERING);
-            state.put("ended", player.getPlaybackState() == Player.STATE_ENDED);
-            state.put("has_next", player.hasNextMediaItem());
-            state.put("position", Math.max(0L, player.getCurrentPosition()));
-            state.put("duration", Math.max(0L, player.getDuration()));
-            state.put("shuffle", player.getShuffleModeEnabled());
-            state.put("repeat", player.getRepeatMode());
-            if (nativePlaybackSnapshot(state.toString(), queue)) queueDirty = false;
-        } catch (JSONException error) {
-            queueDirty = true;
-            publishError(error.getMessage());
-        }
-    }
-
-    static String serializeQueue(Player player) throws JSONException {
-        StringBuilder queue = new StringBuilder("[");
-        int count = player.getMediaItemCount();
-        for (int i = 0; i < count; i++) {
-            Bundle extras = player.getMediaItemAt(i).mediaMetadata.extras;
-            String track = extras == null ? null : extras.getString(TRACK_JSON);
-            if (track == null) throw new JSONException("Player item is missing its track metadata");
-            if (i > 0) queue.append(',');
-            queue.append(track);
-        }
-        return queue.append(']').toString();
+        if (controller == null) return;
+        Throwable cause = controller.getPlayerError();
+        while (cause != null && cause.getCause() != null) cause = cause.getCause();
+        queueDirty = !nativePlaybackSnapshot(controller, queueDirty, cause == null ? null : cause.getMessage());
     }
 
     private void publishError(String message) {
         nativePlaybackError(message == null ? "Playback command failed" : message);
     }
 
-    private static native boolean nativePlaybackSnapshot(String json, String queue);
     private static native void nativePlaybackError(String message);
     private static native void nativeBack();
     private static native void nativeSharedLink(String text);

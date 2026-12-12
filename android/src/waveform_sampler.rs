@@ -1,87 +1,103 @@
-use crate::{media, waveform::WaveformMeasure};
-use jni::{
-    EnvUnowned,
-    objects::{JByteBuffer, JClass},
-    sys::{jboolean, jint, jlong},
+use crate::{downloads::Downloads, media, stream::ActiveStream, waveform::{Waveform, WaveformMeasure}};
+use anyhow::{Context, Result, ensure};
+use std::{
+    io::{self, Read, Seek, SeekFrom},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    time::{Duration, Instant},
 };
-use std::sync::{Arc, Mutex};
+use symphonia::core::{
+    audio::SampleBuffer, errors::Error, io::{MediaSource, MediaSourceStream}, probe::Hint,
+};
 
-static MEASURE: Mutex<Option<(i64, WaveformMeasure)>> = Mutex::new(None);
+const MAX_SECONDS: u64 = 20 * 60;
+static CURRENT: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+static WORKER: Mutex<()> = Mutex::new(());
 
-#[unsafe(no_mangle)]
-extern "system" fn Java_app_sona_player_WaveformSampler_nativeSamples<'local>(
-    mut env: EnvUnowned<'local>,
-    _class: JClass<'local>,
-    generation: jlong,
-    buffer: JByteBuffer<'local>,
-    offset: jint,
-    length: jint,
-    hz: jint,
-    channels: jint,
-) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let (Ok(offset), Ok(length), Ok(channels)) = (
-            usize::try_from(offset),
-            usize::try_from(length),
-            usize::try_from(channels),
-        ) else {
-            return Ok(());
-        };
-        if !(1..=8).contains(&channels)
-            || !(8_000..=192_000).contains(&hz)
-            || length % (channels * 2) != 0
-            || offset.checked_add(length).is_none_or(|end| {
-                env.get_direct_buffer_capacity(&buffer)
-                    .map_or(true, |capacity| end > capacity)
-            })
-        {
-            return Ok(());
+pub(crate) fn request(id: &str, request: u64) -> Result<()> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    if let Some(previous) = CURRENT.lock().unwrap().replace(cancelled.clone()) {
+        previous.store(true, Ordering::Release);
+    }
+    if id.is_empty() { return Ok(()); }
+    let id = id.to_owned();
+    std::thread::Builder::new().name("Sona waveform".into()).spawn(move || {
+        let _worker = WORKER.lock().unwrap();
+        if cancelled.load(Ordering::Acquire) { return; }
+        let waveform = decode(&id, cancelled.clone()).map(Arc::new).map_err(|error| {
+            log::debug!("Could not measure waveform: {error:#}");
+        }).ok();
+        if !cancelled.load(Ordering::Acquire) {
+            media::emit(media::Event::Waveform {request, waveform});
         }
-        let data = env.get_direct_buffer_address(&buffer)?;
-        if data.is_null() {
-            return Ok(());
-        }
-        // MediaCodec owns the output buffer until Java releases it after this callback.
-        let bytes = unsafe { std::slice::from_raw_parts(data.add(offset), length) };
-        let sample = |left, right| f32::from(i16::from_le_bytes([left, right])) / 32768.;
-        let mut measure = MEASURE.lock().unwrap();
-        if measure.as_ref().is_none_or(|(id, _)| *id != generation) {
-            *measure = Some((generation, WaveformMeasure::new(hz as u32)));
-        }
-        measure
-            .as_mut()
-            .unwrap()
-            .1
-            .add(bytes.chunks_exact(channels * 2).map(|frame| {
-                let left = sample(frame[0], frame[1]);
-                let right = if channels > 1 {
-                    sample(frame[2], frame[3])
-                } else {
-                    left
-                };
-                (left, right)
-            }));
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+    })?;
+    Ok(())
 }
 
-#[unsafe(no_mangle)]
-extern "system" fn Java_app_sona_player_WaveformSampler_nativeFinish(
-    _env: EnvUnowned<'_>,
-    _class: JClass<'_>,
-    generation: jlong,
-    complete: jboolean,
-) {
-    let mut state = MEASURE.lock().unwrap();
-    let measure = state.take_if(|(id, _)| *id == generation);
-    drop(state);
-    let waveform = measure
-        .filter(|_| complete)
-        .and_then(|(_, data)| data.finish(20 * 60 * 1000).ok())
-        .map(Arc::new);
-    media::emit(media::Event::Waveform {
-        request: generation as u64,
-        waveform,
-    });
+struct Source {
+    stream: Arc<ActiveStream>,
+    cancelled: Arc<AtomicBool>,
+    position: u64,
+    scratch: Vec<u8>,
+}
+impl MediaSource for Source {
+    fn is_seekable(&self) -> bool { true }
+    fn byte_len(&self) -> Option<u64> { Some(self.stream.total()) }
+}
+impl Read for Source {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.scratch.clear();
+        let size = self.stream.read_into(self.position, buf.len(), &self.cancelled, &mut self.scratch).map_err(io::Error::other)?;
+        buf[..size].copy_from_slice(&self.scratch);
+        self.position += size as u64;
+        Ok(size)
+    }
+}
+impl Seek for Source {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        self.position = match from {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::Current(n) => self.position.checked_add_signed(n),
+            SeekFrom::End(n) => self.stream.total().checked_add_signed(n),
+        }.ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(self.position)
+    }
+}
+
+fn decode(id: &str, cancelled: Arc<AtomicBool>) -> Result<Waveform> {
+    let directory = media::DIRECTORY.get().context("No library")?;
+    let source: Box<dyn MediaSource> = if let Some(path) = Downloads::new(directory).path(id) {
+        Box::new(std::fs::File::open(path)?)
+    } else {
+        let stream = media::resolver(directory)?.open_waveform_stream(id)?;
+        Box::new(Source {stream, cancelled: cancelled.clone(),position:0,scratch:Vec::new()})
+    };
+    let input = MediaSourceStream::new(source, Default::default());
+    let mut format = symphonia::default::get_probe().format(&Hint::new(),input,&Default::default(),&Default::default())?.format;
+    let track = format.default_track().context("No audio track")?;
+    let track_id = track.id;
+    let params = &track.codec_params;
+    let hz = params.sample_rate.context("Missing audio rate")?;
+    ensure!((8000..=192000).contains(&hz) && params.n_frames.unwrap_or(0) <= MAX_SECONDS * u64::from(hz),"Unsupported audio length or rate");
+    let mut decoder = symphonia::default::get_codecs().make(params,&Default::default())?;
+    let mut measure = WaveformMeasure::new(hz);
+    let deadline = Instant::now()+Duration::from_secs(18);
+    let mut samples = None;
+    loop {
+        ensure!(!cancelled.load(Ordering::Acquire) && Instant::now()<deadline,"Waveform cancelled or timed out");
+        let packet = match format.next_packet() {
+            Err(Error::IoError(err)) if err.kind()==io::ErrorKind::UnexpectedEof => break,
+            other => other?,
+        };
+        if packet.track_id()!=track_id {continue;}
+        let audio=decoder.decode(&packet)?;
+        let channels=audio.spec().channels.count();
+        ensure!((1..=8).contains(&channels) && audio.spec().rate==hz,"Unsupported audio format");
+        let buffer=samples.get_or_insert_with(||SampleBuffer::<f32>::new(audio.capacity() as u64,*audio.spec()));
+        if buffer.capacity()<audio.frames()*channels {
+            *buffer=SampleBuffer::new(audio.capacity() as u64,*audio.spec());
+        }
+        buffer.copy_interleaved_ref(audio);
+        measure.add(buffer.samples().chunks_exact(channels).map(|frame|(frame[0],frame[1.min(channels-1)])));
+    }
+    measure.finish(MAX_SECONDS*1000)
 }

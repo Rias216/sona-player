@@ -1647,7 +1647,7 @@ impl Catalog {
         Ok(details)
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     pub fn fetch_album_cover(&self, browse_id: &str) -> Result<Option<String>> {
         let response = self.post_innertube("browse", json!({"browseId": browse_id}))?;
         Ok(album_header(&response)

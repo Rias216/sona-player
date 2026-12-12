@@ -1,7 +1,7 @@
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::playback::lyrics::LyricsFont;
 use gpui::TextSystem;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use gpui::{Font, FontWeight};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -116,7 +116,7 @@ const ROBOTO_FACES: [&[u8]; 4] = [
 #[cfg(not(target_os = "macos"))]
 const ROBOTO_FACES: [&[u8]; 1] = [ROBOTO_VARIABLE];
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) const THEATER_FONT_FAMILY: &str = if cfg!(target_os = "macos") {
     "Sona Roboto"
 } else {
@@ -126,7 +126,7 @@ pub(crate) const THEATER_FONT_FAMILY: &str = if cfg!(target_os = "macos") {
 pub(crate) const EMBEDDED_FONT_COUNT: usize =
     ROBOTO_FACES.len() + cfg!(target_os = "macos") as usize + UiFont::OPTIONS.len() * 4;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(super) fn lyrics_font(choice: LyricsFont, weight: FontWeight) -> Font {
     match choice {
         LyricsFont::Roboto => Font {

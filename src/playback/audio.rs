@@ -1,4 +1,4 @@
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[path = "audio/macos.rs"]
 mod platform;
 #[cfg(target_os = "windows")]

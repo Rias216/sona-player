@@ -1,5 +1,9 @@
 #include <AudioToolbox/AudioToolbox.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
 #include <CoreAudio/CoreAudio.h>
+#endif
+#include <errno.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -39,6 +43,8 @@ static void output_callback(void *context, AudioQueueRef queue, AudioQueueBuffer
 }
 
 int32_t sona_output_new(uint32_t rate, uint32_t channels, uint32_t frames, SonaOutput **result) {
+    OSStatus status;
+#if TARGET_OS_OSX
     AudioObjectPropertyAddress address = {
         kAudioHardwarePropertyDefaultOutputDevice,
         kAudioObjectPropertyScopeGlobal,
@@ -46,12 +52,13 @@ int32_t sona_output_new(uint32_t rate, uint32_t channels, uint32_t frames, SonaO
     };
     AudioDeviceID device = kAudioObjectUnknown;
     UInt32 size = sizeof(device);
-    OSStatus status = AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, NULL, &size, &device);
+    status = AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, NULL, &size, &device);
     if (status != noErr) return status;
     if (device == kAudioObjectUnknown) return kAudioHardwareBadDeviceError;
 
+#endif
     SonaOutput *output = calloc(1, sizeof(*output));
-    if (!output) return kAudioHardwareUnspecifiedError;
+    if (!output) return -ENOMEM;
     AudioStreamBasicDescription format = pcm_format(rate, channels);
     output->bytes_per_frame = format.mBytesPerFrame;
     // The Rust output thread owns the queue and runs its callbacks on this run loop.
@@ -145,7 +152,7 @@ int32_t sona_aac_new(const uint8_t *cookie, uint32_t cookie_size,
     SonaDecoder *decoder = calloc(1, sizeof(*decoder));
     if (!decoder) {
         AudioConverterDispose(converter);
-        return kAudioHardwareUnspecifiedError;
+        return -ENOMEM;
     }
     decoder->converter = converter;
     *result = decoder;

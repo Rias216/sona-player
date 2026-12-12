@@ -80,7 +80,7 @@ public final class QrScannerActivity extends Activity {
     private boolean continuousFocus;
     private Size previewSize = new Size(1280, 720);
     private Size analysisSize = new Size(960, 720);
-    private byte[] yBuffer;
+
     private long nonSonaNoticeUntil;
 
     @Override protected void onCreate(Bundle savedInstanceState) {
@@ -305,7 +305,7 @@ public final class QrScannerActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
-        decoder.shutdownNow();
+        decoder.shutdown();
         super.onDestroy();
     }
 
@@ -488,31 +488,15 @@ public final class QrScannerActivity extends Activity {
             ByteBuffer buffer = plane.getBuffer();
             int rowStride = plane.getRowStride();
             int pixelStride = plane.getPixelStride();
-            int needed = width * height;
-            if (yBuffer == null || yBuffer.length != needed) {
-                yBuffer = new byte[needed];
-            }
-            if (pixelStride == 1 && rowStride == width) {
-                buffer.get(yBuffer, 0, needed);
-            } else if (pixelStride == 1) {
-                for (int row = 0; row < height; row++) {
-                    buffer.position(row * rowStride);
-                    buffer.get(yBuffer, row * width, width);
-                }
-            } else {
-                for (int row = 0; row < height; row++) {
-                    int rowBase = row * rowStride;
-                    int outBase = row * width;
-                    for (int col = 0; col < width; col++) {
-                        yBuffer[outBase + col] = buffer.get(rowBase + col * pixelStride);
-                    }
-                }
-            }
-            final byte[] frame = yBuffer;
+            Image frame = image;
             decoder.execute(() -> {
                 try {
                     if (finished.get()) return;
-                    String result = nativeDecodeQr(frame, width, height);
+                    String result;
+                    synchronized (cameraLock) {
+                        if (reader != imageReader) return;
+                        result = nativeDecodeQr(buffer, width, height, rowStride, pixelStride);
+                    }
                     if (result == null) {
                         maybeResetHint();
                         return;
@@ -539,9 +523,11 @@ public final class QrScannerActivity extends Activity {
                         });
                     }
                 } finally {
+                    frame.close();
                     decoding.set(false);
                 }
             });
+            image = null; // The decoder owns the plane until nativeDecodeQr returns.
         } catch (Throwable error) {
             decoding.set(false);
         } finally {
@@ -655,5 +641,5 @@ public final class QrScannerActivity extends Activity {
         }
     }
 
-    private static native String nativeDecodeQr(byte[] yData, int width, int height);
+    private static native String nativeDecodeQr(ByteBuffer yData, int width, int height, int rowStride, int pixelStride);
 }

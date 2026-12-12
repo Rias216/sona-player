@@ -3,6 +3,7 @@ use crate::{
     library::ShuffleMode,
     ranking::{self, Inputs, Mix, MixDiscovery, SessionTaste, Taste},
 };
+#[cfg(target_os = "android")]
 use jni::{
     EnvUnowned,
     objects::{JClass, JString},
@@ -54,6 +55,7 @@ pub(crate) fn configure(mode: ShuffleMode, in_room: bool) {
     autoplay.in_room = in_room;
 }
 
+#[cfg(target_os = "android")]
 pub(crate) fn in_room() -> bool {
     AUTOPLAY.lock().unwrap().in_room
 }
@@ -66,13 +68,22 @@ pub(crate) fn liked(track: &Track, liked: bool) {
     AUTOPLAY.lock().unwrap().session.record_like(track, liked);
 }
 
+#[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 extern "system" fn Java_app_sona_player_PlaybackService_nativeEndlessEnabled(
     _env: EnvUnowned<'_>,
     _class: JClass<'_>,
 ) -> jni::sys::jboolean {
+    enabled()
+}
+
+pub(crate) fn enabled() -> bool {
     let state = AUTOPLAY.lock().unwrap();
-    jni::sys::jboolean::from(state.mode == ShuffleMode::Endless && !state.in_room)
+    state.mode == ShuffleMode::Endless && !state.in_room
+}
+
+pub(crate) fn should_extend(count: usize, index: usize, wants_play: bool, repeat: u8) -> bool {
+    wants_play && repeat != 1 && index < count && count - index <= 3 && enabled()
 }
 
 pub(crate) fn sample(track: Option<&Track>, attempt: i64, listen_seconds: f64, ended: bool) {
@@ -94,6 +105,7 @@ pub(crate) fn sample(track: Option<&Track>, attempt: i64, listen_seconds: f64, e
     }
 }
 
+#[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 extern "system" fn Java_app_sona_player_PlaybackService_nativeAutoplay<'local>(
     mut env: EnvUnowned<'local>,
@@ -106,19 +118,28 @@ extern "system" fn Java_app_sona_player_PlaybackService_nativeAutoplay<'local>(
             Ok(queue) => queue,
             Err(_) => return Ok(std::ptr::null_mut()),
         };
-        let Some(current) = queue.get(index as usize) else {
-            return Ok(std::ptr::null_mut());
+        let tracks = extend(&queue,index as usize);
+        Ok(env
+            .new_string(serde_json::to_string(&tracks).expect("serializable tracks"))?
+            .into_raw())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>()
+}
+
+pub(crate) fn extend(queue: &[Track],index:usize) -> Vec<Track> {
+        let Some(current) = queue.get(index) else {
+            return vec![];
         };
         let state = AUTOPLAY.lock().unwrap();
         let Some(library) = state.library.clone() else {
-            return Ok(std::ptr::null_mut());
+            return vec![];
         };
         if state.mode != ShuffleMode::Endless || state.in_room {
-            return Ok(std::ptr::null_mut());
+            return vec![];
         }
         let session = state.session.clone();
         drop(state);
-        let tracks = ranking::build_endless_queue(
+        ranking::build_endless_queue(
             &session,
             Inputs {
                 recent: &library.recent,
@@ -126,18 +147,13 @@ extern "system" fn Java_app_sona_player_PlaybackService_nativeAutoplay<'local>(
                 taste: &library.taste,
             },
             &MixDiscovery::default(),
-            &queue,
+            queue,
             &library.starters,
             &[],
             &library.mixes,
             &library.stations,
             Some(current),
-            &queue[index as usize + 1..],
+            &queue[index + 1..],
             5,
-        );
-        Ok(env
-            .new_string(serde_json::to_string(&tracks).expect("serializable tracks"))?
-            .into_raw())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>()
+        )
 }

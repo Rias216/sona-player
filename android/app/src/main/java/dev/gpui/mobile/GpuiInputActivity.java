@@ -189,7 +189,7 @@ public class GpuiInputActivity extends Activity implements SurfaceHolder.Callbac
                     touchPoints[i * 3 + 2] = event.getHistoricalY(i, h);
                 }
                 long ageNs = eventAgeNanosHistorical(event, h);
-                handled = nativeTouch(action, event.getActionIndex(), count, touchPoints, ageNs, false, 0f, 0f);
+                handled = nativeTouch(action, event.getActionIndex(), count, touchPoints, ageNs, 0f, 0f, 0f);
                 if (!handled) return false;
             }
         }
@@ -201,7 +201,7 @@ public class GpuiInputActivity extends Activity implements SurfaceHolder.Callbac
         }
         long ageNs = eventAgeNanos(event);
 
-        boolean hasPrediction = false;
+        float predictionLimit = 0f;
         float predX = 0f;
         float predY = 0f;
         if (action == MotionEvent.ACTION_MOVE
@@ -218,19 +218,9 @@ public class GpuiInputActivity extends Activity implements SurfaceHolder.Callbac
             if (predicted != null) {
                 try {
                     if (predicted.getPointerCount() > 0) {
-                        float x = touchPoints[1];
-                        float y = touchPoints[2];
-                        float dx = predicted.getX(0) - x;
-                        float dy = predicted.getY(0) - y;
-                        float limit = 12f * getResources().getDisplayMetrics().density;
-                        float distanceSquared = dx * dx + dy * dy;
-                        if (Float.isFinite(distanceSquared)) {
-                            float scale = distanceSquared > limit * limit
-                                    ? limit / (float) Math.sqrt(distanceSquared) : 1f;
-                            hasPrediction = true;
-                            predX = x + dx * scale;
-                            predY = y + dy * scale;
-                        }
+                        predictionLimit = 12f * getResources().getDisplayMetrics().density;
+                        predX = predicted.getX(0);
+                        predY = predicted.getY(0);
                     }
                 } finally {
                     predicted.recycle();
@@ -238,7 +228,7 @@ public class GpuiInputActivity extends Activity implements SurfaceHolder.Callbac
             }
         }
 
-        return nativeTouch(action, event.getActionIndex(), count, touchPoints, ageNs, hasPrediction, predX, predY)
+        return nativeTouch(action, event.getActionIndex(), count, touchPoints, ageNs, predictionLimit, predX, predY)
                 && handled;
     }
 
@@ -475,7 +465,7 @@ public class GpuiInputActivity extends Activity implements SurfaceHolder.Callbac
             int count,
             float[] pointers,
             long ageNs,
-            boolean hasPrediction,
+            float predictionLimit,
             float predX,
             float predY);
     private static native void nativeKey(int code, int action, int metaState);

@@ -27,7 +27,7 @@ pub(crate) const PLAYBACK_REFRESH: u64 = 4_000;
 const MAX_PLAYBACK_MS: u64 = 86_400_000;
 pub(crate) const MINUTE: u64 = 60_000;
 pub(crate) const PLAYBACK_CLOCK_SKEW: u64 = MINUTE;
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 const LOCAL_CLOCK_BACKSTEP: u64 = 5_000;
 pub(crate) const PAIR_TTL: u64 = 5 * MINUTE;
 pub(crate) const WEEK_MS: u64 = 7 * 86_400_000;
@@ -38,7 +38,7 @@ const WINDOW: usize = 8;
 const MAX_SIZE: usize = 32 * 1024 * 1024;
 const MAX_DECODED: u64 = 48 * 1024 * 1024;
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 pub(crate) fn command_is_fresh(at: u64, now: u64) -> bool {
     at <= now.saturating_add(LOCAL_CLOCK_BACKSTEP) && now.saturating_sub(at) < COMMAND_TTL
 }
@@ -54,7 +54,7 @@ pub(crate) fn now() -> u64 {
         .as_millis() as u64
 }
 
-#[cfg(any(not(target_os = "android"), test))]
+#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
 pub(crate) fn qr_pairing_code(public: &PublicKey, desktop: u64, token: [u8; 8]) -> String {
     let mut bytes = [0; 48];
     bytes[..32].copy_from_slice(&public.to_bytes());
@@ -84,7 +84,7 @@ pub(crate) fn qr_pairing_peer(code: &str) -> Option<(PublicKey, u64, [u8; 8])> {
     Some((peer, desktop, token))
 }
 
-#[cfg(any(not(target_os = "android"), test))]
+#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
 pub(crate) fn token_matches(expected: &[u8; 8], candidate: &[u8; 8]) -> bool {
     let mut diff = 0u8;
     for (a, b) in expected.iter().zip(candidate) {
@@ -93,7 +93,7 @@ pub(crate) fn token_matches(expected: &[u8; 8], candidate: &[u8; 8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 pub(crate) fn pairing_code(keys: &Keys, phone: u64) -> String {
     let mut bytes = [0; 40];
     bytes[..32].copy_from_slice(keys.secret_key().as_secret_bytes());
@@ -210,7 +210,7 @@ pub(crate) struct ProfilePreview {
 }
 
 impl ProfilePreview {
-    #[cfg(any(not(target_os = "android"), test))]
+    #[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
     pub(crate) fn has_profile(&self) -> bool {
         !self.name.trim().is_empty() || self.has_art || self.friends > 0 || self.has_social_data
     }
@@ -226,7 +226,7 @@ pub(crate) struct Themes {
     pub presets: Vec<ThemePreset>,
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 impl Themes {
     pub(crate) fn valid(&self) -> bool {
         self.current.is_valid()
@@ -247,12 +247,12 @@ pub(crate) struct Settings {
     pub peer_platform: Option<DevicePlatform>,
     pub confirmed: bool,
     pub themes_requested: bool,
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub art_from_peer: bool,
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub two_way_art: bool,
     pub name_at: u64,
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub art_at: u64,
     pub received: BTreeMap<Section, Version>,
 }
@@ -261,6 +261,7 @@ pub(crate) struct Settings {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum DevicePlatform {
     Android,
+    Ios,
     Windows,
     Mac,
     #[serde(other)]
@@ -268,7 +269,9 @@ pub(crate) enum DevicePlatform {
 }
 
 impl DevicePlatform {
-    pub(crate) const CURRENT: Self = if cfg!(target_os = "android") {
+    pub(crate) const CURRENT: Self = if cfg!(target_os = "ios") {
+        Self::Ios
+    } else if cfg!(target_os = "android") {
         Self::Android
     } else if cfg!(target_os = "windows") {
         Self::Windows
@@ -281,6 +284,7 @@ impl DevicePlatform {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Android => "Android phone",
+            Self::Ios => "iPhone",
             Self::Windows => "Windows PC",
             Self::Mac => "Mac",
             Self::Computer => "Computer",

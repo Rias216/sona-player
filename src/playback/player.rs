@@ -6,14 +6,14 @@ use super::{
     },
     stream::{ActiveStream, Request, Resolver, Stream},
 };
+#[cfg(not(target_os = "ios"))]
+use crate::library::{
+    catalog::{AlbumDetails, ArtistProfile, SearchResults},
+    unix_time_ms,
+};
 use crate::{
     core::network::NetClient,
-    library::{
-        Collection, EqualizerPreferences, PlaybackSpan,
-        catalog::{AlbumDetails, ArtistProfile, SearchResults, Track},
-        downloads::Downloads,
-        unix_time_ms,
-    },
+    library::{EqualizerPreferences, catalog::Track, downloads::Downloads},
 };
 use anyhow::{Context, Result, bail};
 use async_channel::Sender as UiSender;
@@ -31,6 +31,8 @@ use std::{
 use url::Url;
 
 pub enum Message {
+    #[cfg(target_os = "ios")]
+    Select(u64, Option<Track>, f64, bool),
     Play(Track),
     Resume(Track, f64),
     SyncRoom(Option<RoomPlayback>),
@@ -135,6 +137,13 @@ impl Default for State {
 }
 
 pub enum Event {
+    #[cfg(target_os = "ios")]
+    Command(crate::commands::Command),
+    #[cfg(target_os = "ios")]
+    Selected(u64),
+    #[cfg(target_os = "ios")]
+    Checkpoint(State),
+    #[cfg(not(target_os = "ios"))]
     AppUpdate(crate::core::update::Event),
     Player(State),
     Listen(Track),
@@ -143,20 +152,30 @@ pub enum Event {
     Download(Track, Result<()>),
     Ended,
     Blended(Track, Track),
+    #[cfg(not(target_os = "ios"))]
     Search(u64, Result<SearchResults>),
+    #[cfg(not(target_os = "ios"))]
     Artist(u64, Result<ArtistProfile>),
+    #[cfg(not(target_os = "ios"))]
     Album(u64, Result<AlbumDetails>),
+    #[cfg(not(target_os = "ios"))]
     Lyrics(
         u64,
         crate::playback::lyrics::Source,
         Result<Vec<Arc<crate::playback::lyrics::Version>>>,
     ),
+    #[cfg(not(target_os = "ios"))]
     Discord(crate::playback::discord::Status),
+    #[cfg(not(target_os = "ios"))]
     Social(u64, crate::social::NetworkEvent),
     Tempo(String, f32),
+    #[cfg(not(target_os = "ios"))]
     MixRadio(String, Result<Vec<Track>>),
+    #[cfg(not(target_os = "ios"))]
     Audience(String, Result<crate::mixes::audience::Matches>),
+    #[cfg(not(target_os = "ios"))]
     MixGenres(String, Result<Vec<String>>),
+    #[cfg(not(target_os = "ios"))]
     ListenerGenre(String, Result<Option<String>>),
 }
 
@@ -301,79 +320,11 @@ pub fn perceptual_volume(slider: f64) -> f64 {
 
 pub(crate) const MIN_LISTEN_SECONDS: u64 = 20;
 
-#[derive(Clone, Default)]
-pub(crate) struct PlaybackLog(Arc<Mutex<PlaybackUpdates>>);
-
-#[derive(Default)]
-struct PlaybackUpdates {
-    spans: Vec<(Track, PlaybackSpan)>,
-    unreported_ms: u64,
-}
-
-impl PlaybackLog {
-    fn record(&self, track: &Track, end_ms: u64, played_ms: u64) {
-        let span = PlaybackSpan {
-            origin: 0,
-            track_id: Arc::from(track.id.as_str()),
-            start_ms: end_ms.saturating_sub(played_ms),
-            end_ms,
-            played_ms,
-        };
-        let mut updates = self.0.lock().unwrap();
-        updates.unreported_ms += played_ms;
-        if !updates
-            .spans
-            .last_mut()
-            .is_some_and(|(_, last)| last.merge(&span))
-        {
-            updates.spans.push((track.clone(), span));
-        }
-    }
-
-    fn report_due(&self, flush: bool) -> bool {
-        let mut updates = self.0.lock().unwrap();
-        if updates.unreported_ms >= 5000 || (flush && updates.unreported_ms > 0) {
-            updates.unreported_ms = 0;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(crate) fn has_pending(&self) -> bool {
-        !self.0.lock().unwrap().spans.is_empty()
-    }
-
-    pub(crate) fn save(&self, library: &mut Collection) -> Result<bool> {
-        let spans = std::mem::take(&mut self.0.lock().unwrap().spans);
-        if spans.is_empty() {
-            return Ok(false);
-        }
-        let result = library.edit(|library| {
-            let listener = Arc::make_mut(&mut library.listener);
-            for (track, span) in &spans {
-                if !listener.tracks.contains_key(&track.id) {
-                    listener.tracks.insert(track.id.clone(), track.clone());
-                }
-                if !listener
-                    .playback_time
-                    .last_mut()
-                    .is_some_and(|last| last.merge(span))
-                {
-                    listener.playback_time.push(span.clone());
-                }
-            }
-            Ok(())
-        });
-        if result.is_err() {
-            let mut updates = self.0.lock().unwrap();
-            updates.unreported_ms += spans.iter().map(|(_, span)| span.played_ms).sum::<u64>();
-            let newer = std::mem::take(&mut updates.spans);
-            updates.spans = spans.into_iter().chain(newer).collect();
-        }
-        result.map(|()| true)
-    }
-}
+#[cfg(not(target_os = "ios"))]
+#[path = "playback_log.rs"]
+mod playback_log;
+#[cfg(not(target_os = "ios"))]
+pub(crate) use playback_log::PlaybackLog;
 
 #[derive(Default)]
 struct ListeningProgress {
@@ -402,6 +353,7 @@ impl ListeningProgress {
 
 struct Player {
     listening: ListeningProgress,
+    #[cfg(not(target_os = "ios"))]
     playback_log: PlaybackLog,
     volume: f64,
     track_gain: f64,
@@ -941,9 +893,12 @@ impl Player {
                 0.
             }
         };
+        #[cfg(not(target_os = "ios"))]
         let prior_ms = (self.listening.seconds * 1000.).round() as u64;
         self.listening.seconds += advance;
+        #[cfg(not(target_os = "ios"))]
         let played_ms = (self.listening.seconds * 1000.).round() as u64 - prior_ms;
+        #[cfg(not(target_os = "ios"))]
         if played_ms > 0 {
             self.playback_log.record(&track, unix_time_ms(), played_ms);
             self.report_listening_time(false);
@@ -954,6 +909,7 @@ impl Player {
         }
     }
 
+    #[cfg(not(target_os = "ios"))]
     fn report_listening_time(&self, flush: bool) {
         if self.playback_log.report_due(flush) {
             let _ = self.ui.send_blocking(Event::ListeningTime);
@@ -1348,6 +1304,21 @@ impl Player {
 
     fn handle(&mut self, msg: Message) -> Result<()> {
         match msg {
+            #[cfg(target_os = "ios")]
+            Message::Select(sequence, track, position, play) => {
+                let _ = self.ui.send_blocking(Event::Selected(sequence));
+                match track {
+                    Some(track) if !play => self.idle_track(track, position),
+                    Some(track) if position > 0. => {
+                        self.handle(Message::Resume(track, position))?
+                    }
+                    Some(track) => self.handle(Message::Play(track))?,
+                    None => {
+                        self.state = State::default();
+                        self.idle("Ready");
+                    }
+                }
+            }
             Message::Play(mut track) => {
                 self.listening = ListeningProgress::default();
                 self.retried_uncached = false;
@@ -1455,8 +1426,7 @@ impl Player {
                     let waveforms = self.waveforms.clone();
                     let local = self.offline_path(&id);
                     net.spawn_blocking(move || {
-                        let waveform =
-                            build_waveform(&resolver, &id, local, aborted).map(Arc::new);
+                        let waveform = build_waveform(&resolver, &id, local, aborted).map(Arc::new);
                         if let Ok(waveform) = &waveform {
                             let mut waveforms = waveforms.lock().unwrap();
                             waveforms.retain(|(track, _)| *track != id);
@@ -1583,16 +1553,11 @@ impl Player {
                         None => {
                             let active = stream.active.context("Missing playback stream")?;
                             let (tok, local) = self.resolver.register_fallback(&active)?;
-                            self.open_media_fallback(
-                                &local,
-                                Some(tok),
-                                stream.from_cache,
-                            )?;
+                            self.open_media_fallback(&local, Some(tok), stream.from_cache)?;
                             return Ok(());
                         }
                     };
-                    if let Err(e) =
-                        self.open_media_fallback(&url, stream.token, stream.from_cache)
+                    if let Err(e) = self.open_media_fallback(&url, stream.token, stream.from_cache)
                     {
                         if let Some(tok) = stream.token {
                             self.resolver.release_token(tok);
@@ -1806,7 +1771,15 @@ impl Player {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             match why {
-                                Timeout::Listening => self.sample_listening(),
+                                Timeout::Listening => {
+                                    self.sample_listening();
+                                    #[cfg(target_os = "ios")]
+                                    {
+                                        let mut state = self.state.clone();
+                                        state.sampled_at = Instant::now();
+                                        let _ = self.ui.send_blocking(Event::Checkpoint(state));
+                                    }
+                                }
                                 Timeout::Opening => self.failure("Audio playback timed out"),
                                 Timeout::Room => {
                                     if let Err(error) = self.sync_room(None) {
@@ -1876,9 +1849,11 @@ impl Player {
                 self.sample_listening();
             }
             if flush || (was_playing && !self.state.playing) {
+                #[cfg(not(target_os = "ios"))]
                 self.report_listening_time(true);
             }
         }
+        #[cfg(not(target_os = "ios"))]
         self.report_listening_time(true);
         self.warm_player = None;
         self.resume_prepared = None;
@@ -1913,11 +1888,10 @@ fn build_waveform(
 
 pub fn start(
     ui: UiSender<Event>,
-    #[cfg(test)]
-    fixture: Option<Url>,
+    #[cfg(test)] fixture: Option<Url>,
     net: NetClient,
     data_dir: Option<PathBuf>,
-    playback_log: PlaybackLog,
+    #[cfg(not(target_os = "ios"))] playback_log: PlaybackLog,
 ) -> (Sender<Message>, thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
     let worker_tx = tx.clone();
@@ -1930,6 +1904,7 @@ pub fn start(
                 fixture,
                 net,
                 data_dir,
+                #[cfg(not(target_os = "ios"))]
                 playback_log,
                 worker_tx,
                 rx,
@@ -1941,11 +1916,10 @@ pub fn start(
 
 fn run_player(
     ui: UiSender<Event>,
-    #[cfg(test)]
-    fixture: Option<Url>,
+    #[cfg(test)] fixture: Option<Url>,
     net: NetClient,
     data_dir: Option<PathBuf>,
-    playback_log: PlaybackLog,
+    #[cfg(not(target_os = "ios"))] playback_log: PlaybackLog,
     tx: Sender<Message>,
     rx: Receiver<Message>,
 ) {
@@ -2139,6 +2113,7 @@ fn run_player(
 
     let player = Player {
         listening: ListeningProgress::default(),
+        #[cfg(not(target_os = "ios"))]
         playback_log,
         volume: 1.,
         track_gain: 1.,
@@ -2257,13 +2232,7 @@ mod tests {
 
         let (ui_tx, ui_rx) = async_channel::unbounded();
         let net = NetClient::new(crate::playback::stream::USER_AGENT).unwrap();
-        let (tx, worker) = start(
-            ui_tx,
-            Some(fixture_url),
-            net,
-            None,
-            PlaybackLog::default(),
-        );
+        let (tx, worker) = start(ui_tx, Some(fixture_url), net, None, PlaybackLog::default());
 
         let wait_until = |pred: &dyn Fn(&State) -> bool| {
             let start = Instant::now();

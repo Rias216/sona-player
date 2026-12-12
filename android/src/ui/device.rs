@@ -141,6 +141,9 @@ impl PcPlayback {
     }
 }
 
+#[cfg(target_os = "ios")]
+use crate::ios::protected_identity;
+#[cfg(target_os = "android")]
 fn protected_identity(value: &str, encrypt: bool) -> Result<String> {
     use gpui_mobile::android::jni as platform;
     use jni::objects::{JString, JValue};
@@ -173,6 +176,11 @@ fn saved_keys(identity: &str) -> Result<Keys> {
     Ok(Keys::new(secret?))
 }
 
+#[cfg(target_os = "ios")]
+fn copy_pairing_code(keys: &Keys, phone: u64) -> bool {
+    crate::ios::copy_code(&sync::pairing_code(keys, phone))
+}
+#[cfg(target_os = "android")]
 fn copy_pairing_code(keys: &Keys, phone: u64) -> bool {
     use gpui_mobile::android::jni as platform;
     use jni::objects::JValue;
@@ -306,10 +314,14 @@ impl Sona {
     }
 
     fn paste_pc_code(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "ios")]
+        let code = crate::ios::read_code();
+        #[cfg(target_os = "android")]
+        let code = {
         use gpui_mobile::android::jni as platform;
         use jni::objects::JString;
 
-        let code = platform::with_env(|env| {
+        platform::with_env(|env| {
             let activity = platform::activity(env)?;
             let value = env
                 .call_method(
@@ -323,7 +335,7 @@ impl Sona {
             JString::cast_local(env, value)
                 .and_then(|value| value.try_to_string(env))
                 .map_err(|error| error.to_string())
-        });
+        })};
 
         if let Ok(code) = code
             && !code.trim().is_empty()
@@ -1354,7 +1366,7 @@ impl Sona {
             (
                 PlaybackTarget::Phone,
                 "This phone",
-                DevicePlatform::Android,
+                DevicePlatform::CURRENT,
                 phone_status,
                 true,
             ),

@@ -26,7 +26,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[path = "engine/macos.rs"]
 mod platform;
 #[cfg(target_os = "windows")]
@@ -40,7 +40,7 @@ use platform::{Output, OutputThread, initialize_decoder};
 #[cfg(test)]
 const WAVE_FORMAT_PCM: u16 = 1;
 // Raw AAC-LC silence, encoded at 44.1 kHz stereo.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 const AAC_LC_SILENCE: &[u8] = &[0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c];
 const OUTPUT_KEEPALIVE: Duration = Duration::from_secs(1);
 #[derive(Clone)]
@@ -79,7 +79,7 @@ pub(crate) fn check_aac_decoder() -> Result<()> {
     decoder
         .configure(44_100, 2, &[0x12, 0x10])
         .context("configuring the native AAC-LC decoder")?;
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         // Run the converter callback even without an audio output device.
         let mut pcm = Vec::new();
@@ -95,7 +95,7 @@ pub(crate) fn check_aac_decoder() -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn check_audio_output() -> Result<()> {
     Output::open().map(|_| ())
 }
@@ -1968,7 +1968,7 @@ mod tests {
             .expect("AAC configure");
         assert_eq!(rate, 44_100);
         assert_eq!(ch, 2);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             // Exercise the Audio Toolbox callback and EOF/reset behavior on CI.
             let mut pcm = Vec::new();
