@@ -184,8 +184,12 @@ impl PlaybackSpan {
 
     pub fn time_between(&self, start_ms: u64, end_ms: u64) -> u64 {
         let duration = self.end_ms.saturating_sub(self.start_ms);
-        if duration == 0 || start_ms >= end_ms {
+        if duration == 0 || start_ms >= end_ms || end_ms <= self.start_ms || start_ms >= self.end_ms {
             return 0;
+        }
+        // Only spans crossing an interval boundary need proportional division.
+        if start_ms <= self.start_ms && self.end_ms <= end_ms {
+            return self.played_ms;
         }
         let elapsed = |at: u64| {
             let offset = at.saturating_sub(self.start_ms).min(duration);

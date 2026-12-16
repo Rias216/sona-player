@@ -248,6 +248,14 @@ impl DirectXAtlasState {
                     side
                 }
             })
+        } else if kind == AtlasTextureKind::Polychrome
+            && min_size.width.0 <= 512
+            && min_size.height.0 <= 512
+            && self.polychrome_textures.textures.is_empty()
+        {
+            // A player with only cover art and theatre layers needs a fraction
+            // of a 4 MiB color page. Keep full-size pages for larger libraries.
+            Size { width: DevicePixels(512), height: DevicePixels(512) }
         } else {
             DEFAULT_ATLAS_SIZE
         };

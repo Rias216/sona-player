@@ -12,7 +12,7 @@ use crate::{
     catalog::Track,
     device_sync::now as unix_time_ms,
     friend_profile::{
-        self as profile, Contact, MAX_DURATION_MS, ProfileConsent, SharedTrack, listener_name,
+        self as profile, Contact, ProfileConsent, SharedTrack, listener_name,
     },
     media::Snapshot,
     transport::Outbox,
@@ -23,6 +23,7 @@ use session::{GuestLink, HostLink, Phase};
 use share_data::{Assembly, PendingShare, ShareContent, validate_theme_share};
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
+pub(crate) use crate::friend_profile::MAX_DURATION_MS;
 pub(crate) use session::{Magnet, Stage, SuggestionKey, SuggestionQueue};
 pub(crate) use share_data::{
     NOTE_LIMIT, ReceivedShare, Shares, SongHighlight, SongNote, prepare_share_attachment,

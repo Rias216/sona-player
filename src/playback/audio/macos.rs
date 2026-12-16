@@ -40,7 +40,7 @@ unsafe extern "C" fn audio_event(context: *mut c_void, event: i32, error: *const
         2 => AudioEvent::Seeked,
         3 => AudioEvent::Ended,
         4 => AudioEvent::Failed(if error.is_null() {
-            "macOS could not play the audio stream".into()
+            "AVPlayer could not play the audio stream".into()
         } else {
             unsafe { CStr::from_ptr(error) }
                 .to_string_lossy()
@@ -115,7 +115,7 @@ impl Audio {
                     release_observer,
                 )
             },
-            "Opening the macOS audio stream failed"
+            "Opening the AVPlayer stream failed"
         );
         Ok(Self(player))
     }

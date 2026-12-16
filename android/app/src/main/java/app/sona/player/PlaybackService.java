@@ -5,10 +5,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
-import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.SystemClock;
 
 import androidx.annotation.Nullable;
 import androidx.media3.common.AudioAttributes;
@@ -57,13 +55,11 @@ public final class PlaybackService extends MediaSessionService {
     private final ExecutorService resolver = Executors.newFixedThreadPool(2);
     private final Handler historyHandler = new Handler(Looper.getMainLooper());
     private final Runnable historyTick = this::sampleHistory;
-    private long historyAttempt = SystemClock.elapsedRealtimeNanos();
-    private long queueRevision;
-    private long autoplayRetryAt;
-    private boolean findingAutoplay;
+    private boolean queueDirty;
+    private boolean transition;
     private boolean transitionEnded;
-    private String storedQueue = "[]";
-    private SharedPreferences resume;
+    private boolean findingAutoplay;
+    private long revision;
     private MediaSession session;
     private SongBlend songBlend;
 
@@ -112,18 +108,9 @@ public final class PlaybackService extends MediaSessionService {
             }
 
             @Override public void onEvents(Player player, Player.Events events) {
-                if (events.contains(Player.EVENT_TIMELINE_CHANGED)) {
-                    queueRevision++;
-                    try {
-                        storedQueue = SonaActivity.serializeQueue(player);
-                        resume.edit().putString("queue", storedQueue).apply();
-                    } catch (JSONException error) {
-                        android.util.Log.w("Sona", "Could not remember the queue", error);
-                    }
-                }
-                if (events.contains(Player.EVENT_MEDIA_ITEM_TRANSITION)) {
-                    historyAttempt = SystemClock.elapsedRealtimeNanos();
-                }
+                queueDirty |= events.contains(Player.EVENT_TIMELINE_CHANGED);
+                transition |= events.contains(Player.EVENT_MEDIA_ITEM_TRANSITION);
+                if (queueDirty || transition) revision++;
                 if (events.containsAny(Player.EVENT_MEDIA_ITEM_TRANSITION, Player.EVENT_IS_PLAYING_CHANGED,
                         Player.EVENT_POSITION_DISCONTINUITY, Player.EVENT_REPEAT_MODE_CHANGED,
                         Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED,
@@ -144,16 +131,10 @@ public final class PlaybackService extends MediaSessionService {
             });
             return overlay;
         });
-        resume = getSharedPreferences("sona-playback", MODE_PRIVATE);
-        try {
-            List<MediaItem> items = SonaActivity.parseItems(resume.getString("queue", "[]"));
-            int index = resume.getInt("index", 0);
-            if (!items.isEmpty() && index >= 0 && index < items.size()) {
-                player.setMediaItems(items, index, Math.max(0, resume.getLong("position", 0)));
-            }
-        } catch (JSONException error) {
-            android.util.Log.w("Sona", "Could not restore the queue", error);
-        }
+        // Read the previous Android-only format once when upgrading.
+        SharedPreferences legacy = getSharedPreferences("sona-playback", MODE_PRIVATE);
+        nativeRestore(player, getFilesDir().getAbsolutePath(), legacy.getString("queue", "[]"),
+                legacy.getInt("index", 0), legacy.getLong("position", 0));
     }
 
     @Nullable @Override public MediaSession onGetSession(MediaSession.ControllerInfo controller) {
@@ -164,8 +145,7 @@ public final class PlaybackService extends MediaSessionService {
         historyHandler.removeCallbacks(historyTick);
         if (songBlend != null) songBlend.release();
         if (session != null) {
-            savePosition(session.getPlayer());
-            nativeListen(getFilesDir().getAbsolutePath(), "", historyAttempt, false, false);
+            nativeSample(session.getPlayer(), queueDirty, transition, transitionEnded, true);
             session.getPlayer().release();
             session.release();
             session = null;
@@ -176,9 +156,10 @@ public final class PlaybackService extends MediaSessionService {
 
     static native String nativeResolve(String directory, String id);
     static native void nativeRelease(long token);
-    private static native void nativeListen(String directory, String track, long attempt,
-                                            boolean playing, boolean ended);
-    private static native String nativeAutoplay(String queue, int index);
+    private static native void nativeRestore(Player player, String directory, String legacy, int index, long position);
+    private static native boolean nativeSample(Player player, boolean dirty, boolean transition,
+                                               boolean ended, boolean closing);
+    private static native List<MediaItem> nativeAutoplay();
     private static native boolean nativeEndlessEnabled();
     private static native void nativeAudioTrack(int slot, String id);
     private static native void nativeAudioFlush(int slot);
@@ -189,51 +170,22 @@ public final class PlaybackService extends MediaSessionService {
         historyHandler.removeCallbacks(historyTick);
         if (session == null) return;
         Player player = session.getPlayer();
-        MediaItem current = player.getCurrentMediaItem();
-        Bundle extras = current == null ? null : current.mediaMetadata.extras;
-        String metadata = extras == null ? "" : extras.getString(SonaActivity.TRACK_JSON, "");
-        boolean playing = player.isPlaying();
-        nativeListen(getFilesDir().getAbsolutePath(), metadata, historyAttempt, playing, transitionEnded);
-        transitionEnded = false;
-        savePosition(player);
-        replenish(player);
-        if (playing) historyHandler.postDelayed(historyTick, 8000);
-    }
-
-    private void savePosition(Player player) {
-        long position = player.getPlaybackState() == Player.STATE_ENDED
-                ? 0L : Math.max(0, player.getCurrentPosition());
-        resume.edit().putInt("index", Math.max(0, player.getCurrentMediaItemIndex()))
-                .putLong("position", position).apply();
-    }
-
-    private void replenish(Player player) {
-        int index = player.getCurrentMediaItemIndex();
-        int count = player.getMediaItemCount();
-        if (findingAutoplay || count == 0 || count - index > 3 || !player.getPlayWhenReady()
-                || player.getRepeatMode() == Player.REPEAT_MODE_ONE
-                || !nativeEndlessEnabled() || SystemClock.elapsedRealtime() < autoplayRetryAt) return;
+        boolean extend = nativeSample(player, queueDirty, transition, transitionEnded, false);
+        queueDirty = transition = transitionEnded = false;
+        if (player.isPlaying()) historyHandler.postDelayed(historyTick, 8000);
+        if (!extend || findingAutoplay) return;
         findingAutoplay = true;
-        long revision = queueRevision;
-        String queue = storedQueue;
+        long expected = revision;
         resolver.execute(() -> {
-            String additions = nativeAutoplay(queue, index);
+            List<MediaItem> items = nativeAutoplay();
             historyHandler.post(() -> {
                 findingAutoplay = false;
-                if (session == null || !nativeEndlessEnabled() || queueRevision != revision
-                        || player.getCurrentMediaItemIndex() != index) return;
-                try {
-                    List<MediaItem> items = SonaActivity.parseItems(additions == null ? "[]" : additions);
-                    if (items.isEmpty()) {
-                        autoplayRetryAt = SystemClock.elapsedRealtime() + 8000;
-                        return;
-                    }
-                    boolean ended = player.getPlaybackState() == Player.STATE_ENDED;
-                    player.addMediaItems(items);
-                    if (ended && player.getPlayWhenReady()) player.seekToDefaultPosition(count);
-                } catch (JSONException error) {
-                    android.util.Log.w("Sona", "Could not extend Endless Shuffle", error);
-                }
+                if (session == null || revision != expected || items == null || items.isEmpty()
+                        || !nativeEndlessEnabled() || player.getRepeatMode() == Player.REPEAT_MODE_ONE) return;
+                int count = player.getMediaItemCount();
+                boolean ended = player.getPlaybackState() == Player.STATE_ENDED;
+                player.addMediaItems(items);
+                if (ended && player.getPlayWhenReady()) player.seekToDefaultPosition(count);
             });
         });
     }

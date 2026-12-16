@@ -274,7 +274,12 @@ impl TheaterWords {
             }
         }
         let mut row_baselines = Vec::with_capacity(lines.len());
-        let mut glyphs = Vec::with_capacity(text.len());
+        let glyph_count = lines
+            .iter()
+            .flat_map(|(_, line)| &line.runs)
+            .map(|run| run.glyphs.len())
+            .sum();
+        let mut glyphs = Vec::with_capacity(glyph_count);
         for (row, (_, line)) in lines.iter().enumerate() {
             row_baselines.push((line.ascent - line.descent) * 0.5);
             let mut previous = None;
@@ -3302,6 +3307,14 @@ impl Desk {
         self.theater.painted_lyrics = std::rc::Rc::clone(&capture);
         let reveal = self.theater.lyric_reveal;
         let reveal_first = focus.min(version.lines.len().saturating_sub(3));
+        // Synchronized playback only revisits the neighboring lines. Keep the
+        // outgoing and incoming windows through a transition, even on a seek.
+        // Manual scrolling uses the full set of measured offsets instead.
+        if follow && self.theater.shaped_lines.len() > (before + after + 1) * 2 {
+            self.theater.shaped_lines.retain(|index, _| {
+                showing.contains(index) || outgoing.contains(index)
+            });
+        }
         let mut shape = |index: usize| -> ShapedLyric {
             std::rc::Rc::clone(self.theater.shaped_lines.entry(index).or_insert_with(|| {
                 let text = &version.lines[index].text;

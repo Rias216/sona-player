@@ -1,7 +1,7 @@
 pub(super) fn device_icon(platform: crate::device_sync::DevicePlatform) -> &'static str {
     use crate::device_sync::DevicePlatform;
     match platform {
-        DevicePlatform::Android => "icons/phone.svg",
+        DevicePlatform::Android | DevicePlatform::Ios => "icons/phone.svg",
         DevicePlatform::Windows | DevicePlatform::Computer => "icons/monitor.svg",
         DevicePlatform::Mac => "icons/laptop.svg",
     }

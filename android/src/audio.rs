@@ -1,11 +1,12 @@
 use crate::{
-    dsp::{EqProcessor, blend_smooth, track_gain_for},
+    dsp::{EqProcessor, track_gain_for},
     library::{MAX_SONG_BLEND_SECONDS, PlaybackPreferences},
 };
+#[cfg(target_os = "android")]
 use jni::{
     EnvUnowned,
     objects::{JByteBuffer, JClass, JString},
-    sys::{jboolean, jfloat, jint},
+    sys::{jboolean, jint},
 };
 use std::{
     collections::VecDeque,
@@ -48,6 +49,7 @@ pub(crate) fn resolved(id: &str, loudness: Option<f32>) {
     }
 }
 
+#[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 extern "system" fn Java_app_sona_player_PlaybackService_nativeAudioTrack<'local>(
     mut env: EnvUnowned<'local>,
@@ -65,6 +67,7 @@ extern "system" fn Java_app_sona_player_PlaybackService_nativeAudioTrack<'local>
     .resolve::<jni::errors::LogErrorAndDefault>();
 }
 
+#[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 extern "system" fn Java_app_sona_player_PlaybackService_nativeAudioFlush(
     _env: EnvUnowned<'_>,
@@ -77,6 +80,7 @@ extern "system" fn Java_app_sona_player_PlaybackService_nativeAudioFlush(
     }
 }
 
+#[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 extern "system" fn Java_app_sona_player_PlaybackService_nativeAudioProcess<'local>(
     mut env: EnvUnowned<'local>,
@@ -170,15 +174,11 @@ extern "system" fn Java_app_sona_player_PlaybackService_nativeAudioProcess<'loca
     .resolve::<jni::errors::LogErrorAndDefault>()
 }
 
-#[unsafe(no_mangle)]
-extern "system" fn Java_app_sona_player_SongBlend_nativeBlendTime(
-    _env: EnvUnowned<'_>,
-    _class: JClass<'_>,
-) -> jint {
+pub(crate) fn blend_time() -> i64 {
     if crate::autoplay::in_room() {
         return 0;
     }
-    jint::from(
+    i64::from(
         AUDIO
             .lock()
             .unwrap()
@@ -186,13 +186,4 @@ extern "system" fn Java_app_sona_player_SongBlend_nativeBlendTime(
             .song_blend_seconds
             .min(MAX_SONG_BLEND_SECONDS),
     ) * 1000
-}
-
-#[unsafe(no_mangle)]
-extern "system" fn Java_app_sona_player_SongBlend_nativeBlendPhase(
-    _env: EnvUnowned<'_>,
-    _class: JClass<'_>,
-    progress: jfloat,
-) -> jfloat {
-    blend_smooth(progress)
 }

@@ -1,9 +1,13 @@
+#import <TargetConditionals.h>
+#if TARGET_OS_OSX
 #import <AppKit/AppKit.h>
+#endif
 #import <AVFoundation/AVFoundation.h>
 #import <Metal/Metal.h>
 #import <Security/Security.h>
 #include <math.h>
 
+#if TARGET_OS_OSX
 bool sona_macos_supported(void) {
     @autoreleasepool {
         return [NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){13, 0, 0}];
@@ -43,6 +47,8 @@ void sona_sample_color(void *context, ColorCallback complete) {
     }];
 }
 
+#endif
+
 static NSMutableDictionary *identity_query(const char *account) {
     return [@{
         (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
@@ -54,6 +60,9 @@ static NSMutableDictionary *identity_query(const char *account) {
 int32_t sona_store_identity(const char *account, const uint8_t *secret) {
     @autoreleasepool {
         NSMutableDictionary *query = identity_query(account);
+#if TARGET_OS_IOS
+        query[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
+#endif
         query[(__bridge id)kSecAttrLabel] = @"Sona Friends identity";
         query[(__bridge id)kSecValueData] = [NSData dataWithBytes:secret length:32];
         return SecItemAdd((__bridge CFDictionaryRef)query, NULL);

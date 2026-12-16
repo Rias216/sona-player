@@ -6833,7 +6833,7 @@ impl Sona {
                                     "share" => {
                                         if let Err(error) = media::share(&track.id) {
                                             log::error!(
-                                                "Could not open Android Sharesheet: {error:#}"
+                                                "Could not open share sheet: {error:#}"
                                             );
                                             this.message =
                                                 Some("Could not share this track".into());
@@ -6979,6 +6979,17 @@ impl Render for Sona {
             1.
         };
         let full_player = page == Some(Page::NowPlaying);
+        #[cfg(target_os = "ios")]
+        let safe = {
+            let (top,bottom,left,right) = gpui_mobile::safe_area_insets();
+            Edges {
+                top,
+                bottom: bottom.max(gpui_mobile::keyboard_height()),
+                left,
+                right,
+            }
+        };
+        #[cfg(target_os = "android")]
         let safe = gpui_mobile::android::jni::platform()
             .and_then(|platform| platform.primary_window())
             .map(|window| window.safe_area_insets_logical())
@@ -7016,6 +7027,8 @@ impl Render for Sona {
             }
             .into(),
         };
+        #[cfg(target_os = "ios")]
+        crate::ios::page(&label);
         let track_list = matches!(
             page,
             Some(

@@ -1,6 +1,8 @@
 #[path = "../../src/library/index.rs"]
 pub(crate) mod index;
 pub(crate) use super::catalog;
+#[cfg(target_os = "ios")]
+pub(crate) use super::downloads;
 #[path = "../../src/library/appearance.rs"]
 #[allow(dead_code)]
 mod appearance;

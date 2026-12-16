@@ -970,6 +970,7 @@ pub(super) struct RowReflow<T> {
     height: Option<Tween>,
     rows: HashMap<u64, ReflowRow<T>>,
     arrival: Option<(usize, Pixels)>,
+    settled: bool,
 }
 
 impl<T> Default for RowReflow<T> {
@@ -978,6 +979,7 @@ impl<T> Default for RowReflow<T> {
             height: None,
             rows: HashMap::new(),
             arrival: None,
+            settled: false,
         }
     }
 }
@@ -1031,6 +1033,35 @@ impl<T: Clone> RowReflow<T> {
 
     pub(super) fn arrive_at(&mut self, index: usize, top: Pixels) {
         self.arrival = Some((index, top));
+    }
+
+    /// Queue rows have fixed height and no gaps. Once all transitions finish,
+    /// their positions are implicit and only the viewport needs materializing.
+    pub(super) fn settled_rows(
+        &self,
+        items: &[T],
+        keys: &[u64],
+        height: Pixels,
+        range: Range<usize>,
+    ) -> Option<ReflowLayout<T>> {
+        if !self.settled || self.arrival.is_some() {
+            return None;
+        }
+        let rows = (range.start..range.end.min(items.len()))
+            .map(|index| PlacedRow {
+                key: keys[index],
+                content: items[index].clone(),
+                index,
+                top: height * index,
+                opacity: 1.,
+                active: true,
+                lifted: false,
+            })
+            .collect();
+        Some(ReflowLayout {
+            height: height * items.len(),
+            rows,
+        })
     }
 
     pub(super) fn arrange(
@@ -1119,6 +1150,7 @@ impl<T: Clone> RowReflow<T> {
         if moving {
             window.request_animation_frame();
         }
+        self.settled = !moving && arrangement.is_none();
         rows.sort_by_key(|row| (row.active, row.index, row.key));
         ReflowLayout {
             height: px(height),

@@ -444,7 +444,7 @@ impl Sona {
     fn choose_profile_art(&mut self, purpose: i32, cx: &mut Context<Self>) {
         self.image_request = self.image_request.wrapping_add(1);
         if crate::media::pick_image(purpose, self.image_request).is_err() {
-            self.message = Some("Could not open Android’s image picker".into());
+            self.message = Some("Could not open the image picker".into());
             cx.notify();
         }
     }

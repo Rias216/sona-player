@@ -3,17 +3,12 @@ use crate::{
     device_sync::{History as DeviceHistory, Section},
     media,
 };
-use jni::{
-    EnvUnowned,
-    objects::{JClass, JString},
-    sys::{jboolean, jlong},
-};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Write},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, OnceLock, RwLock, mpsc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -412,31 +407,19 @@ pub(crate) fn sync_history(directory: &Path) -> BTreeMap<Section, DeviceHistory>
     history
 }
 
-#[unsafe(no_mangle)]
-extern "system" fn Java_app_sona_player_PlaybackService_nativeListen<'local>(
-    mut env: EnvUnowned<'local>,
-    _class: JClass<'local>,
-    directory: JString<'local>,
-    track: JString<'local>,
-    attempt: jlong,
-    playing: jboolean,
-    ended: jboolean,
+pub(crate) fn listen(
+    directory: &Path,
+    track: Option<Track>,
+    attempt: i64,
+    playing: bool,
+    ended: bool,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let directory = PathBuf::from(directory.try_to_string(env)?);
-        #[cfg(feature = "benchmark")]
-        let directory = crate::benchmark::directory(directory);
-        let text = track.try_to_string(env)?;
-        let sample = Sample {
-            track: serde_json::from_str(&text).ok(),
-            attempt,
-            playing,
-            ended,
-            at: Instant::now(),
-            unix_ms: unix_ms(),
-        };
-        let _ = history(&directory).samples.send(sample);
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+    let _ = history(directory).samples.send(Sample {
+        track,
+        attempt,
+        playing,
+        ended,
+        at: Instant::now(),
+        unix_ms: unix_ms(),
+    });
 }

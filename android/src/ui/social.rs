@@ -515,7 +515,7 @@ impl Sona {
     fn choose_share_image(&mut self, cx: &mut Context<Self>) {
         self.image_request = self.image_request.wrapping_add(1);
         if media::pick_image(0, self.image_request).is_err() {
-            self.message = Some("Could not open Android’s image picker".into());
+            self.message = Some("Could not open the image picker".into());
         }
         cx.notify();
     }

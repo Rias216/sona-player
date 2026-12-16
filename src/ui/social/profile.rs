@@ -642,6 +642,8 @@ struct GenreTotals {
     echoes: usize,
     tracks: usize,
     artists: HashMap<String, (String, usize)>,
+    artist_count: usize,
+    top_artists: Vec<(String, usize)>,
     played_ms: u64,
     top_tracks: Vec<(Track, usize)>,
 }
@@ -1056,13 +1058,22 @@ impl Stats {
 }
 
 fn listener_stats(library: &Library, period: Period, now: u64, page: usize) -> (Stats, usize) {
-    let stats = Stats::build(library, period, now, page);
+    let mut stats = Stats::build(library, period, now, page);
     let last_page = stats.count.div_ceil(HISTORY_PAGE).saturating_sub(1);
     if page > last_page {
-        (Stats::build(library, period, now, last_page), last_page)
-    } else {
-        (stats, page)
+        stats = Stats::build(library, period, now, last_page);
     }
+    // A hover animation needs just three names. Release the per-artist maps
+    // after merging the small genres, before publishing the snapshot.
+    for (_, genre) in &mut stats.genres {
+        let artists = std::mem::take(&mut genre.artists);
+        genre.artist_count = artists.len();
+        let mut top = ranking(artists.into_values().collect());
+        top.truncate(3);
+        top.shrink_to_fit();
+        genre.top_artists = top;
+    }
+    (stats, page.min(last_page))
 }
 
 pub(crate) fn shared_listener_profile(library: &Library) -> crate::social::Profile {
@@ -1819,6 +1830,9 @@ fn paint_line_chart(values: Vec<f32>, main_chart: bool, active: Option<usize>) -
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
+            if bounds.dilate(px(8.)).intersect(&window.content_mask().bounds).is_empty() {
+                return;
+            }
             let plot = chart_plot_bounds(bounds, main_chart);
             let gpui::Size { width, height } = plot.size;
             if width <= px(0.) || height <= px(0.) || values.len() < 2 {
@@ -2326,19 +2340,19 @@ fn listening_habit(stats: &Stats, period: Period, now: u64, shared_sample: bool)
                             let current = period == Period::Week
                                 && day == today
                                 && hour == now.hour() as usize;
-                            let label = format!(
-                                "{} {hour:02}:00 · {}{}",
-                                days[day],
-                                echo_count(count),
-                                if current { " so far" } else { "" }
-                            );
+                            let weekday = days[day];
                             cell.bg(habit_color(count, peak))
                                 .when(current, |el| {
                                     el.border_1().border_color(rgba(accent_rgba(0x74)))
                                 })
                                 .hover(|el| el.bg(rgb(palette().accent_hover)))
                                 .tooltip(move |_, cx| {
-                                    cx.new(|_| settings::SidebarTooltip(label.clone())).into()
+                                    let label = format!(
+                                        "{weekday} {hour:02}:00 · {}{}",
+                                        echo_count(count),
+                                        if current { " so far" } else { "" }
+                                    );
+                                    cx.new(|_| settings::SidebarTooltip(label)).into()
                                 })
                                 .into_any_element()
                         }))
@@ -2454,7 +2468,7 @@ fn genre_metrics(genre: &GenreTotals) -> [(&'static str, String); 4] {
             },
         ),
         ("Tracks", count_label(genre.tracks)),
-        ("Artists", count_label(genre.artists.len())),
+        ("Artists", count_label(genre.artist_count)),
     ]
 }
 
@@ -2525,6 +2539,9 @@ fn genre_visual(
             canvas(
                 move |bounds, _, _| canvas_bounds.set(Some(bounds)),
                 move |bounds, _, window, _| {
+                    if bounds.dilate(px(width)).intersect(&window.content_mask().bounds).is_empty() {
+                        return;
+                    }
                     let center = bounds.center();
                     let radius = bounds.size.width.min(bounds.size.height) * radius_ratio;
                     chart_dot(
@@ -3196,11 +3213,10 @@ impl Desk {
                 cx,
             ));
         }
-        let top_artists = ranking(genre.artists.values().cloned().collect());
         let artists = div().flex().h(px(28.)).gap(px(5.)).children(
-            top_artists
-                .into_iter()
-                .take(3)
+            genre
+                .top_artists
+                .iter()
                 .enumerate()
                 .map(|(i, (name, count))| {
                     let artist = name.clone();

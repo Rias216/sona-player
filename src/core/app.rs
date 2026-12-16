@@ -231,6 +231,35 @@ pub(crate) enum PlaylistImport {
     Review(Rc<playlist_import::ImportedPlaylist>),
 }
 
+/// A mutable borrow invalidates the queue's cached row identities, including
+/// edits through slice methods such as shuffle and swap.
+#[derive(Default)]
+pub(crate) struct TrackQueue {
+    tracks: Vec<Track>,
+    dirty: bool,
+}
+
+impl TrackQueue {
+    pub(crate) fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+}
+
+impl std::ops::Deref for TrackQueue {
+    type Target = Vec<Track>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.tracks
+    }
+}
+
+impl std::ops::DerefMut for TrackQueue {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.dirty = true;
+        &mut self.tracks
+    }
+}
+
 pub(crate) struct Desk {
     pub(crate) focus: FocusHandle,
     pub(crate) search_focus: FocusHandle,
@@ -283,8 +312,8 @@ pub(crate) struct Desk {
     catalog: Catalog,
     pub(crate) events_tx: async_channel::Sender<Event>,
     preload_tx: async_channel::Sender<PreloadJob>,
-    pub(crate) queue: Vec<Track>,
-    pub(crate) upcoming: Vec<Track>,
+    pub(crate) queue: TrackQueue,
+    pub(crate) upcoming: TrackQueue,
     pub(crate) queue_motion: ui::QueueMotion,
     playback_cycle: Vec<Track>,
     played: Vec<Track>,
@@ -811,6 +840,7 @@ impl Desk {
             self.theater.version_changed_at = None;
             self.theater.last_frame = None;
             self.theater.painted_lyrics.borrow_mut().clear();
+            self.theater.outgoing_lyrics.clear();
             self.theater.settings_open = false;
             self.theater.versions_open = false;
         }
@@ -1368,10 +1398,11 @@ impl Desk {
             self.upcoming.remove(from - manual_len)
         };
         if to < manual_len {
-            self.queue.insert(to.min(self.queue.len()), track);
+            let index = to.min(self.queue.len());
+            self.queue.insert(index, track);
         } else {
-            self.upcoming
-                .insert((to - manual_len).min(self.upcoming.len()), track);
+            let index = (to - manual_len).min(self.upcoming.len());
+            self.upcoming.insert(index, track);
         }
         self.sync_preload();
     }
@@ -1477,7 +1508,7 @@ impl Desk {
             return;
         }
         let current = current_override.or(self.state.track.as_ref());
-        self.upcoming = mixes::build_endless_queue(
+        *self.upcoming = mixes::build_endless_queue(
             &self.session_taste,
             &self.library.data,
             &self.mix_discovery,
@@ -1572,7 +1603,7 @@ impl Desk {
             && self.shuffle == ShuffleMode::Off
             && self.playback_cycle.first().is_some_and(|t| t.id == next.id)
         {
-            self.upcoming = self.playback_cycle[1..].to_vec();
+            *self.upcoming = self.playback_cycle[1..].to_vec();
         }
         if self.state.track.as_ref().is_some_and(|t| t.id == old.id) {
             self.record_track_switch(&next, Some(true), manual);
@@ -1614,7 +1645,7 @@ impl Desk {
                     self.upcoming.clear();
                 }
                 ShuffleMode::Off => {
-                    self.upcoming = self.playback_cycle[i + 1..].to_vec();
+                    *self.upcoming = self.playback_cycle[i + 1..].to_vec();
                 }
             }
         }
@@ -1850,7 +1881,7 @@ impl Desk {
             ShuffleMode::On => {
                 let active_id = self.state.track.as_ref().map(|t| t.id.clone());
                 if !self.playback_cycle.is_empty() {
-                    self.upcoming = self
+                    *self.upcoming = self
                         .playback_cycle
                         .iter()
                         .filter(|t| active_id.as_deref() != Some(t.id.as_str()))
@@ -1871,16 +1902,20 @@ impl Desk {
                 if let Some(active) = &self.state.track
                     && let Some(pos) = list.iter().position(|t| t.id == active.id)
                 {
-                    self.upcoming = list[pos + 1..].to_vec();
+                    *self.upcoming = list[pos + 1..].to_vec();
                 } else {
-                    let order: Vec<_> = list.iter().map(|t| t.id.clone()).collect();
-                    self.upcoming.retain(|t| order.contains(&t.id));
-                    self.upcoming.sort_by_key(|t| {
-                        order
-                            .iter()
-                            .position(|id| id == &t.id)
-                            .unwrap_or(usize::MAX)
-                    });
+                    let mut order = HashMap::with_capacity(list.len());
+                    for (index, track) in list.iter().enumerate() {
+                        // Duplicate IDs use their first playlist position.
+                        order.entry(track.id.as_str()).or_insert(index);
+                    }
+                    let mut ranked: Vec<_> = self
+                        .upcoming
+                        .iter()
+                        .filter_map(|track| Some((*order.get(track.id.as_str())?, track.clone())))
+                        .collect();
+                    ranked.sort_by_key(|(index, _)| *index);
+                    *self.upcoming = ranked.into_iter().map(|(_, track)| track).collect();
                 }
             }
         }

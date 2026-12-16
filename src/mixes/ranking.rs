@@ -17,7 +17,7 @@ pub struct Inputs<'a> {
     pub taste: &'a Taste,
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) fn featured_tracks() -> serde_json::Result<Vec<Track>> {
     serde_json::from_slice(include_bytes!("../../assets/night-drive.json"))
 }

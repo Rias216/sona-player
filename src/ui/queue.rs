@@ -3,6 +3,7 @@ use super::*;
 #[derive(Default)]
 pub(crate) struct QueueMotion {
     rows: [motion::RowReflow<Track>; 2],
+    keys: [Vec<u64>; 2],
     pub(super) drag: Option<QueueDrag>,
     pub(super) cancelled_press: bool,
     headings: [MeasuredReveal; 2],
@@ -367,6 +368,11 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let upcoming = section == 1;
+        let dirty = if upcoming {
+            self.upcoming.take_dirty()
+        } else {
+            self.queue.take_dirty()
+        };
         let source = if upcoming {
             &self.upcoming
         } else {
@@ -382,16 +388,21 @@ impl Desk {
             height,
             &scroll,
         );
-        let mut occurrences = HashMap::new();
-        let items = source.iter().map(|track| {
-            let occurrence = occurrences.entry(track.id.as_str()).or_insert(0_usize);
-            let key = std::hash::BuildHasher::hash_one(
-                &std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default(),
-                (track.id.as_str(), *occurrence),
-            );
-            *occurrence += 1;
-            (key, track.clone())
-        });
+        let keys = &mut self.queue_motion.keys[section];
+        let changed = dirty || keys.len() != source.len();
+        if changed {
+            keys.clear();
+            let mut occurrences = HashMap::with_capacity(source.len());
+            keys.extend(source.iter().map(|track| {
+                let occurrence = occurrences.entry(track.id.as_str()).or_insert(0_usize);
+                let key = std::hash::BuildHasher::hash_one(
+                    &std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default(),
+                    (track.id.as_str(), *occurrence),
+                );
+                *occurrence += 1;
+                key
+            }));
+        }
         let drag = self
             .queue_motion
             .drag
@@ -408,18 +419,26 @@ impl Desk {
                 + usize::from(drag.target.0 == section),
             position: &position,
         });
-        let layout = self.queue_motion.rows[section].arrange(
-            items,
-            &motion::RowGeometry {
-                height,
-                gap: px(0.),
-                duration: motion::REORDER_DURATION,
-            },
-            Some(height * range.start..height * range.end),
-            reduced,
-            window,
-            arrangement,
-        );
+        let rows = &mut self.queue_motion.rows[section];
+        let layout = if !changed
+            && arrangement.is_none()
+            && let Some(layout) = rows.settled_rows(source, keys, height, range.clone())
+        {
+            layout
+        } else {
+            rows.arrange(
+                keys.iter().copied().zip(source.iter().cloned()),
+                &motion::RowGeometry {
+                    height,
+                    gap: px(0.),
+                    duration: motion::REORDER_DURATION,
+                },
+                Some(height * range.start..height * range.end),
+                reduced,
+                window,
+                arrangement,
+            )
+        };
         let heading = &mut self.queue_motion.headings[section];
         let amount = heading.update(open, reduced, window);
         if amount.is_none() && layout.extent() <= px(0.) {
