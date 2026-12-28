@@ -188,13 +188,15 @@ extern "system" fn Java_app_sona_player_PlaybackService_nativeResolve<'local>(
     _class: JClass<'local>,
     directory: JString<'local>,
     id: JString<'local>,
+    track: JString<'local>,
 ) -> jstring {
     env.with_env(|env| -> jni::errors::Result<_> {
         let directory = PathBuf::from(directory.try_to_string(env)?);
         #[cfg(feature = "benchmark")]
         let directory = crate::benchmark::directory(directory);
         let id = id.try_to_string(env)?;
-        let result = match resolve(directory, id) {
+        let metadata = track.try_to_string(env)?;
+        let result = match resolve(directory, id, &metadata) {
             Ok(media) => serde_json::to_string(&media).expect("serialize resolved URI"),
             Err(error) => {
                 log::warn!("Track resolution failed: {error:#}");

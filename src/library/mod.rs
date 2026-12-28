@@ -6,6 +6,7 @@ mod collection;
 pub(crate) mod downloads;
 mod playback_preferences;
 pub(crate) mod playlist_import;
+pub(crate) mod search;
 mod search_history;
 mod shared;
 

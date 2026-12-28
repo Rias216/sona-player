@@ -372,6 +372,7 @@ struct Player {
     active_token: Option<u64>,
     active_stream: Option<Arc<ActiveStream>>,
     active_from_cache: bool,
+    source_id: Option<String>,
     retried_uncached: bool,
     opened: bool,
     autoplay: bool,
@@ -512,6 +513,7 @@ impl Player {
         self.advanced = None;
         self.alternate = None;
         self.active_from_cache = false;
+        self.source_id = None;
     }
 
     fn release_standby(&mut self, async_dispose: bool) {
@@ -657,18 +659,13 @@ impl Player {
         self.current_loudness_db = None;
         self.track_gain = 1.0;
         self.want_playing = true;
-        let id = self
-            .state
-            .track
-            .as_ref()
-            .context("Choose a track")?
-            .id
-            .clone();
+        let track = self.state.track.clone().context("Choose a track")?;
+        let id = &track.id;
 
         if let Some(path) = self
             .downloads
             .as_ref()
-            .and_then(|downloads| downloads.path(&id))
+            .and_then(|downloads| downloads.path(id))
         {
             self.status("Loading offline audio", Some(Timeout::Opening));
             if let Some(engine) = self.engine.clone() {
@@ -720,7 +717,8 @@ impl Player {
             engine.wake();
         }
         self.status("Loading", Some(Timeout::Opening));
-        self.resolve.send((self.generation, Request::Track(id)))?;
+        self.resolve
+            .send((self.generation, Request::Track(track)))?;
         if self.engine.is_none() && self.warm_player.is_none() {
             self.warm_player = WarmPlayer::new().ok();
         }
@@ -917,19 +915,22 @@ impl Player {
     }
 
     fn failure(&mut self, reason: &str) {
-        if self.active_from_cache
+        let expired = self.active_stream.as_ref().is_some_and(|s| !s.is_usable());
+        if (self.active_from_cache || expired)
             && !self.retried_uncached
             && self.want_playing
-            && let Some(id) = self.state.track.as_ref().map(|t| t.id.clone())
-            && (!cfg!(test) || id != "fixture")
+            && let Some(track) = self.state.track.clone()
+            && (!cfg!(test) || track.id != "fixture")
         {
             self.retried_uncached = true;
-            self.resolver.invalidate(&id);
+            self.read_clock();
+            self.resolver
+                .invalidate(self.source_id.as_deref().unwrap_or(&track.id));
             self.release_active(true);
             self.status("Loading", Some(Timeout::Opening));
             if self
                 .resolve
-                .send((self.generation, Request::Track(id)))
+                .send((self.generation, Request::Track(track)))
                 .is_ok()
             {
                 return;
@@ -938,7 +939,7 @@ impl Player {
         if let Some(master) = self.alternate.take().filter(|_| self.want_playing) {
             self.read_clock();
             self.release_active(true);
-            self.status("Loading audio playlist", Some(Timeout::Opening));
+            self.status("Loading", Some(Timeout::Opening));
             if self
                 .resolve
                 .send((self.generation, Request::AudioPlaylist(master)))
@@ -1508,8 +1509,11 @@ impl Player {
                 };
                 self.update_room_start_position();
                 if self.engine.is_some()
+                    && !self.retried_uncached
+                    && stream.active.is_some()
                     && self.state.position == 0.0
                     && let Some(track) = self.state.track.clone()
+                    && stream.source_id.as_deref() == Some(track.id.as_str())
                     && let Some(prep) = self.prepared_cache.take(&track.id)
                 {
                     if let Some(tok) = stream.token {
@@ -1529,6 +1533,7 @@ impl Player {
                 if let Some(d) = stream.duration {
                     self.state.duration = d;
                 }
+                self.source_id = stream.source_id;
                 self.alternate = stream.alternate;
                 self.active_from_cache = stream.from_cache;
                 self.current_loudness_db = stream.loudness_db;
@@ -1664,6 +1669,7 @@ impl Player {
                 } else if self.want_playing {
                     self.idle("Paused");
                 } else {
+                    self.retried_uncached = false;
                     if self.state.status == "Ended" && matches!(msg, Message::Toggle) {
                         self.state.position = 0.;
                     }
@@ -2131,6 +2137,7 @@ fn run_player(
         backend: Backend::None,
         active_token: None,
         active_stream: None,
+        source_id: None,
         active_from_cache: false,
         retried_uncached: false,
         opened: false,
@@ -2367,6 +2374,7 @@ mod tests {
             backend: Backend::None,
             active_token: None,
             active_stream: None,
+            source_id: None,
             active_from_cache: false,
             retried_uncached: false,
             opened: false,
@@ -2453,6 +2461,7 @@ mod tests {
                 job.sequence,
                 track_b.clone(),
                 Ok(Some(Stream {
+                    source_id: None,
                     active: None,
                     url: Some(url_b),
                     alternate: None,

@@ -1,8 +1,17 @@
-use crate::core::network::{NetClient, StreamResponse};
+#[path = "recording.rs"]
+mod recording;
+#[path = "source.rs"]
+mod source;
+
+use crate::{
+    core::network::{NetClient, StreamResponse, StreamStatusError},
+    library::catalog::{Catalog, Track},
+};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use m3u8_rs::AlternativeMediaType;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use source::ResolveFailure;
 use std::{
     collections::{HashMap, VecDeque},
     fs,
@@ -22,7 +31,6 @@ use url::Url;
 // YouTube itself and stays cached in memory and disk.
 const CLIENT_VERSION: &str = "1.02";
 pub const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
-const PLAYER_FIELDS: &str = "playabilityStatus(status,reason),streamingData(adaptiveFormats(mimeType,url,bitrate,contentLength,audioTrack,isDrc,drmFamilies),hlsManifestUrl),videoDetails(videoId,title,author,lengthSeconds),playerConfig(audioConfig(loudnessDb))";
 const MOOV_SCAN_LIMIT: usize = 64 * 1024;
 const INITIAL_FETCH_SIZE: usize = 256 * 1024;
 const WARM_FETCH_SIZE: usize = 64 * 1024;
@@ -41,11 +49,12 @@ const STARTUP_CACHE_BYTES: usize = WARM_FETCH_SIZE;
 const STARTUP_HEADER_BYTES: usize = 16 * 1024;
 
 pub enum Request {
-    Track(String),
+    Track(Track),
     AudioPlaylist(Url),
 }
 
 pub struct Stream {
+    pub source_id: Option<String>,
     pub active: Option<Arc<ActiveStream>>,
     pub url: Option<Url>,
     pub alternate: Option<Url>,
@@ -418,8 +427,9 @@ impl ActiveStream {
             let mut stream = match open_res {
                 Ok(r) => r,
                 Err(e) => {
-                    let msg = e.to_string();
-                    if msg.contains("status 403") || msg.contains("status 410") {
+                    if e.downcast_ref::<StreamStatusError>()
+                        .is_some_and(|status| matches!(status.0.as_u16(), 403 | 410))
+                    {
                         got_auth_err = true;
                         break;
                     }
@@ -725,6 +735,10 @@ impl ActiveStream {
                     continue;
                 }
                 if seg_failed {
+                    ensure!(
+                        !self.url_expired.load(Ordering::Relaxed),
+                        "Audio stream URL expired"
+                    );
                     if seg_start == 0 && seg_len > 0 {
                         // Preserve the stripped `moov` prefix in segment 0.
                         let seg = &mut guard.segments[idx];
@@ -973,21 +987,17 @@ impl CachedTrack {
         {
             return false;
         }
-        if let Some(s) = &self.stream
-            && s.url_expired.load(Ordering::Relaxed)
-        {
-            return false;
-        }
-        true
+        self.stream.as_ref().is_none_or(|stream| stream.is_usable())
     }
 }
 
 struct InFlight {
-    done: Mutex<Option<Result<(CachedTrack, bool), String>>>,
+    done: Mutex<Option<Result<(CachedTrack, bool), ResolveFailure>>>,
     cvar: Condvar,
 }
 
 struct ResolverCore {
+    catalog: Catalog,
     net: NetClient,
     data_dir: Option<PathBuf>,
     base_client: Value,
@@ -1107,6 +1117,7 @@ impl Resolver {
 
         Self {
             core: Arc::new(ResolverCore {
+                catalog: Catalog::new(net.clone()),
                 net,
                 data_dir,
                 base_client: json!({
@@ -1316,6 +1327,7 @@ impl Resolver {
         )?;
         let visitor = session["responseContext"]["visitorData"]
             .as_str()
+            .filter(|value| !value.is_empty())
             .context("YouTube did not provide a visitor session")?
             .to_owned();
         let now = now_unix();
@@ -1393,6 +1405,7 @@ impl Resolver {
         let url = master_url.join(rendition)?;
         ensure!(url.scheme() == "https", "Invalid audio playlist URL");
         Ok(Stream {
+            source_id: None,
             active: None,
             url: Some(url),
             alternate: None,
@@ -1445,12 +1458,24 @@ impl Resolver {
             }
         }
 
-        let total = total_from_range.or(hint_len).unwrap_or(prefix.len() as u64);
-        ensure!(!prefix.is_empty() && total > 0, "Empty audio stream");
-
-        let initial_expected_end = initial_end.min(total - 1);
+        // A CDN can return an HTML error or an incomplete body with a 200 status.
+        // Fail here while other authorized formats are still available.
+        ensure!(
+            matches!(
+                prefix.get(4..8),
+                Some(b"ftyp" | b"moov" | b"free" | b"styp" | b"mdat")
+            ),
+            "Invalid MP4 audio header"
+        );
         let prefix_len = prefix.len() as u64;
-        let initial_done = eof || prefix_len > initial_expected_end;
+        let total = total_from_range
+            .or(hint_len)
+            .or(eof.then_some(prefix_len))
+            .context("Missing audio stream length")?;
+        ensure!(total >= prefix_len, "Invalid audio stream length");
+        let initial_expected_end = initial_end.min(total - 1);
+        let initial_done = prefix_len > initial_expected_end;
+        ensure!(!eof || initial_done, "Audio stream ended during startup");
         let tail = Arc::new((Mutex::new(TailState::Idle), Condvar::new()));
 
         let active = ActiveStream::new(
@@ -1501,6 +1526,7 @@ impl Resolver {
 
     fn materialize(&self, entry: &CachedTrack, from_cache: bool) -> Result<Stream> {
         Ok(Stream {
+            source_id: Some(entry.id.clone()),
             active: entry.stream.clone(),
             url: entry.hls_url.clone(),
             alternate: entry.alternate.clone(),
@@ -1522,11 +1548,19 @@ impl Resolver {
             cache.push_back(entry);
             Some(copy)
         } else {
-            if let Some(stream) = entry.stream
-                && stream.active_sessions.load(Ordering::Acquire) == 0
-            {
-                stream.aborted.store(true, Ordering::Relaxed);
-                stream.cvar.notify_all();
+            drop(cache);
+            // Do not immediately resurrect a rejected URL from the disk prefix.
+            if let Some(stream) = entry.stream {
+                if stream.url_expired.load(Ordering::Relaxed)
+                    && let Some(path) = self.startup_path(id)
+                {
+                    let _files = self.core.startup_files.lock().unwrap();
+                    let _ = fs::remove_file(path);
+                }
+                if stream.active_sessions.load(Ordering::Acquire) == 0 {
+                    stream.aborted.store(true, Ordering::Relaxed);
+                    stream.wake_waiters();
+                }
             }
             None
         }
@@ -1539,158 +1573,6 @@ impl Resolver {
         while cache.len() > MAX_CACHED_TRACKS {
             cache.pop_front();
         }
-    }
-
-    fn resolve_uncached(&self, id: &str, initial_fetch: usize) -> Result<CachedTrack> {
-        let visitor = self.ensure_visitor_data()?;
-        let mut reply = self.post_raw(
-            "player",
-            PLAYER_FIELDS,
-            "101",
-            self.core.base_client.clone(),
-            json!({"videoId": id}),
-            Some(&visitor),
-        )?;
-        let status = &reply["playabilityStatus"];
-        let status_code = status["status"].as_str();
-        let reason = status["reason"].as_str();
-        let age_restricted = matches!(
-            status_code,
-            Some("AGE_CHECK_REQUIRED" | "AGE_VERIFICATION_REQUIRED")
-        ) || reason.is_some_and(|reason| {
-            let reason = reason.to_ascii_lowercase();
-            reason.contains("confirm your age") || reason.contains("verify your age")
-        });
-        let login_required = status_code == Some("LOGIN_REQUIRED");
-        if (age_restricted || login_required || status_code == Some("UNPLAYABLE"))
-            && let Ok(fallback) = self.post_raw(
-                "player",
-                PLAYER_FIELDS,
-                "92",
-                json!({
-                    "clientName": "IOS_PRODUCER",
-                    "clientVersion": "0.147.945",
-                    "hl": "en",
-                    "deviceMake": "Apple",
-                    "deviceModel": "iPhone16,2",
-                    "osName": "iPhone",
-                    "osVersion": "18.3.2.22D82",
-                    "userAgent": "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
-                }),
-                json!({"videoId": id}),
-                Some(&visitor),
-            )
-            && fallback["playabilityStatus"]["status"] == "OK"
-            && fallback["videoDetails"]["videoId"] == id
-        {
-            reply = fallback;
-        } else if status_code != Some("OK") {
-            if age_restricted {
-                bail!("YouTube has age-restricted this upload");
-            }
-            if login_required {
-                bail!("YouTube requires an account to play this upload");
-            }
-            bail!(
-                "{}",
-                reason
-                    .or(status_code)
-                    .unwrap_or("YouTube could not play this track")
-            );
-        }
-        let details = &reply["videoDetails"];
-        ensure!(
-            details["videoId"] == id,
-            "YouTube returned a different track"
-        );
-        let data = &reply["streamingData"];
-        let alternate = https_url(&data["hlsManifestUrl"]);
-        let direct = data["adaptiveFormats"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|f| {
-                f["mimeType"]
-                    .as_str()
-                    .is_some_and(|s| s.starts_with("audio/mp4") && s.contains("mp4a"))
-                    && f["drmFamilies"].is_null()
-            })
-            .filter_map(|f| {
-                let url = https_url(&f["url"])?;
-                let clen = f["contentLength"]
-                    .as_str()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .or_else(|| f["contentLength"].as_u64());
-                Some((f, url, clen))
-            })
-            .max_by_key(|(f, _, _)| {
-                (
-                    f["audioTrack"]["audioIsDefault"].as_bool().unwrap_or(true),
-                    f["isDrc"] != true,
-                    f["bitrate"].as_u64().unwrap_or(0),
-                )
-            });
-
-        let title = details["title"].as_str().map(str::to_owned);
-        let artist = details["author"].as_str().map(str::to_owned);
-        let duration = details["lengthSeconds"]
-            .as_str()
-            .and_then(|s| s.parse::<u64>().ok())
-            .map(|s| s as f64);
-        let loudness_db = reply["playerConfig"]["audioConfig"]["loudnessDb"]
-            .as_f64()
-            .filter(|v| v.is_finite())
-            .map(|v| v as f32);
-
-        let entry = if let Some((_, url, clen)) = direct {
-            let expires_at = url_expire_unix(&url);
-            let startup = expires_at.and(self.startup_path(id)).map(|_| {
-                (
-                    id.to_owned(),
-                    StartupMetadata {
-                        url: url.clone(),
-                        alternate: alternate.clone(),
-                        title: title.clone(),
-                        artist: artist.clone(),
-                        duration,
-                        loudness_db,
-                        total: 0,
-                    },
-                )
-            });
-            let active = self.open_proxied(url, clen, initial_fetch, startup)?;
-            CachedTrack {
-                id: id.to_owned(),
-                stream: Some(active),
-                hls_url: None,
-                alternate,
-                title,
-                artist,
-                duration,
-                loudness_db,
-                expires_at,
-            }
-        } else {
-            let hls = self.audio_playlist(
-                alternate
-                    .clone()
-                    .context("YouTube offered no playable audio-only stream")?,
-            )?;
-            let hls_url = hls.url.context("Missing HLS URL")?;
-            let expires_at = url_expire_unix(&hls_url);
-            CachedTrack {
-                id: id.to_owned(),
-                stream: None,
-                hls_url: Some(hls_url),
-                alternate,
-                title,
-                artist,
-                duration,
-                loudness_db,
-                expires_at,
-            }
-        };
-        Ok(entry)
     }
 
     /// Resolve a track into cache using a small initial fetch (ideal for hover/preload warmup).
@@ -1727,10 +1609,7 @@ impl Resolver {
             while guard.is_none() {
                 guard = flight.cvar.wait(guard).unwrap();
             }
-            return match guard.as_ref().unwrap() {
-                Ok(entry) => Ok(entry.clone()),
-                Err(msg) => bail!("{msg}"),
-            };
+            return guard.as_ref().unwrap().clone().map_err(Into::into);
         }
 
         let disk = self.startup_get(id);
@@ -1741,7 +1620,7 @@ impl Resolver {
                 self.cache_put(entry.clone());
                 Ok(entry)
             }
-            Err(e) => Err(format!("{e:#}")),
+            Err(e) => Err(ResolveFailure::from_error(e)),
         };
         {
             let mut guard = flight.done.lock().unwrap();
@@ -1749,18 +1628,28 @@ impl Resolver {
             flight.cvar.notify_all();
         }
         self.core.in_flight.lock().unwrap().remove(id);
-        match cached_res {
-            Ok(entry) => Ok((entry, from_disk)),
-            Err(msg) => bail!("{msg}"),
-        }
+        cached_res
+            .map(|entry| (entry, from_disk))
+            .map_err(Into::into)
     }
 
     pub fn resolve(&self, request: Request) -> Result<Stream> {
-        let id = match request {
+        let track = match request {
             Request::AudioPlaylist(url) => return self.audio_playlist(url),
-            Request::Track(id) => id,
+            Request::Track(track) => track,
         };
-        let (entry, from_cache) = self.resolve_track_entry(&id, INITIAL_FETCH_SIZE)?;
+        let (entry, from_cache) = recording::resolve_playable(
+            track,
+            |id| self.resolve_track_entry(id, INITIAL_FETCH_SIZE),
+            |id| self.core.catalog.track_metadata(id),
+            |query, mixed| {
+                if mixed {
+                    self.core.catalog.mixed_tracks(query)
+                } else {
+                    self.core.catalog.search_songs(query)
+                }
+            },
+        )?;
         self.materialize(&entry, from_cache)
     }
 
@@ -1965,6 +1854,58 @@ mod tests {
         };
         resolver.cache_put(expired_entry);
         assert!(resolver.cache_get("track_old").is_none());
+    }
+
+    #[test]
+    fn an_html_success_is_rejected_before_it_reaches_the_decoder() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let remote =
+            Url::parse(&format!("http://{}/audio", listener.local_addr().unwrap())).unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            read_http_head(&mut socket).unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n<html></html>")
+                .unwrap();
+        });
+        let result = Resolver::new().open_proxied(remote, None, INITIAL_FETCH_SIZE, None);
+        server.join().unwrap();
+        assert!(result.err().unwrap().to_string().contains("MP4"));
+    }
+
+    #[test]
+    fn expired_in_memory_stream_cannot_resurrect_its_disk_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let resolver =
+            Resolver::new_with(NetClient::new(USER_AGENT).unwrap(), Some(dir.path().into()));
+        let id = "testtrack01";
+        let url = Url::parse("https://cdn.invalid/audio?expire=9999999999").unwrap();
+        let prefix = make_synthetic_mp4(1024);
+        let meta = StartupMetadata {
+            url,
+            total: prefix.len() as u64,
+            alternate: None,
+            duration: None,
+            title: None,
+            artist: None,
+            loudness_db: None,
+        };
+        let path = resolver.startup_path(id).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut bytes = serde_json::to_vec(&meta).unwrap();
+        bytes.push(b'\n');
+        bytes.extend(prefix);
+        fs::write(&path, bytes).unwrap();
+        let entry = resolver.startup_get(id).unwrap();
+        entry
+            .stream
+            .as_ref()
+            .unwrap()
+            .url_expired
+            .store(true, Ordering::Relaxed);
+        resolver.cache_put(entry);
+        assert!(resolver.cache_get(id).is_none());
+        assert!(resolver.startup_get(id).is_none());
     }
 
     #[test]

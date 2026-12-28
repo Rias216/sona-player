@@ -1,16 +1,14 @@
 use crate::core::network::NetClient;
-use crate::library::index::FollowedArtist;
+pub(crate) use crate::library::search::{SearchRequest, SearchResults, SearchSection};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
-    cmp::Reverse,
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     ops::{Deref, DerefMut},
     sync::{Arc, Mutex},
 };
-use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 use url::Url;
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
@@ -69,237 +67,6 @@ pub struct ArtistCredit {
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub browse_id: String,
-}
-
-#[derive(Default)]
-pub struct SearchResults {
-    pub tracks: Vec<Track>,
-    pub artists: Vec<RelatedArtist>,
-    pub albums: Vec<AlbumHit>,
-    rankable: bool,
-    order: Option<[SearchSection; 3]>,
-}
-
-pub(crate) struct SearchPreferences<'a> {
-    pub liked: &'a [Track],
-    pub recent: &'a [Track],
-    pub followed: &'a [FollowedArtist],
-    pub plays: &'a HashMap<String, u32>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SearchSection {
-    Songs,
-    Artists,
-    Albums,
-}
-
-impl SearchSection {
-    pub const ALL: [Self; 3] = [Self::Songs, Self::Artists, Self::Albums];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Songs => "Songs",
-            Self::Artists => "Artists",
-            Self::Albums => "Albums",
-        }
-    }
-}
-
-impl SearchResults {
-    pub fn sections(&self) -> [SearchSection; 3] {
-        self.order.unwrap_or(SearchSection::ALL)
-    }
-
-    pub fn count(&self, section: SearchSection) -> usize {
-        match section {
-            SearchSection::Songs => self.tracks.len(),
-            SearchSection::Artists => self.artists.len(),
-            SearchSection::Albums => self.albums.len(),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.tracks.is_empty() && self.artists.is_empty() && self.albums.is_empty()
-    }
-
-    pub(crate) fn rank(&mut self, query: &str, preferences: SearchPreferences<'_>) {
-        let query = search_text(query);
-        if !self.rankable || query.is_empty() {
-            return;
-        }
-        let liked_ids: HashSet<_> = preferences
-            .liked
-            .iter()
-            .map(|track| track.id.as_str())
-            .collect();
-        let liked_albums: HashSet<_> = preferences
-            .liked
-            .iter()
-            .map(|track| track.album_id.as_str())
-            .collect();
-        let recent_ids: HashSet<_> = preferences
-            .recent
-            .iter()
-            .map(|track| track.id.as_str())
-            .collect();
-        let mut artist_affinity = HashMap::<String, u32>::new();
-        for (tracks, weight) in [(preferences.liked, 2), (preferences.recent, 1)] {
-            for track in tracks {
-                for credit in track.credits_cow().iter() {
-                    let affinity = artist_affinity.entry(identity(&credit.name)).or_default();
-                    *affinity = (*affinity + weight).min(8);
-                }
-            }
-        }
-        for artist in preferences.followed {
-            *artist_affinity.entry(identity(&artist.name)).or_default() += 8;
-        }
-        let artist_score = |name: &str| {
-            artist_affinity
-                .get(&identity(name))
-                .copied()
-                .unwrap_or_default()
-        };
-        let songs = rank_search_matches(&mut self.tracks, |track| {
-            let mut relevance = search_relevance(&query, &track.title, &track.artist);
-            let mut affinity = artist_score(&track.artist);
-            for credit in track.credits_cow().iter() {
-                relevance = relevance.max(search_relevance(&query, &track.title, &credit.name));
-                affinity = affinity.max(artist_score(&credit.name));
-            }
-            affinity += u32::from(liked_ids.contains(track.id.as_str())) * 24;
-            affinity += u32::from(recent_ids.contains(track.id.as_str())) * 2;
-            affinity += preferences
-                .plays
-                .get(&track.id)
-                .copied()
-                .unwrap_or_default()
-                .min(8);
-            (relevance, affinity)
-        });
-        let artists = rank_search_matches(&mut self.artists, |artist| {
-            (
-                search_relevance(&query, &artist.name, ""),
-                artist_score(&artist.name),
-            )
-        });
-        let albums = rank_search_matches(&mut self.albums, |album| {
-            let affinity = artist_score(&album.artist)
-                + u32::from(liked_albums.contains(album.release.browse_id.as_str())) * 16;
-            (
-                search_relevance(&query, &album.release.title, &album.artist),
-                affinity,
-            )
-        });
-        let mut order = SearchSection::ALL;
-        order.sort_by_key(|section| {
-            let relevance = match section {
-                SearchSection::Songs => songs,
-                SearchSection::Artists => artists,
-                SearchSection::Albums => albums,
-            };
-            Reverse((self.count(*section) > 0, relevance))
-        });
-        self.order = Some(order);
-    }
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-enum SearchRelevance {
-    #[default]
-    Related,
-    Words,
-    Phrase,
-    Prefix,
-    WithArtistPrefix,
-    WithArtist,
-    Exact,
-}
-
-fn rank_search_matches<T>(
-    items: &mut [T],
-    score: impl Fn(&T) -> (SearchRelevance, u32),
-) -> (SearchRelevance, bool, u32) {
-    let score = |item: &T| {
-        let (relevance, affinity) = score(item);
-        (
-            relevance,
-            if relevance == SearchRelevance::Related {
-                0
-            } else {
-                affinity
-            },
-        )
-    };
-    let first = items.first().map(|item| score(item).0);
-    items.sort_by_cached_key(|item| Reverse(score(item)));
-    let (best, affinity) = items.first().map_or_else(Default::default, score);
-    (best, first == Some(best), affinity)
-}
-
-fn search_text(text: &str) -> String {
-    let mut result = String::with_capacity(text.len());
-    let mut space = false;
-    for ch in text.nfkd().flat_map(char::to_lowercase) {
-        if ch.is_alphanumeric() {
-            if space && !result.is_empty() {
-                result.push(' ');
-            }
-            result.push(ch);
-            space = false;
-        } else if !is_combining_mark(ch) && !matches!(ch, '\'' | '’') {
-            space = true;
-        }
-    }
-    result
-}
-
-fn search_relevance(query: &str, name: &str, artist: &str) -> SearchRelevance {
-    use SearchRelevance::*;
-
-    let name = search_text(name);
-    if name.is_empty() {
-        return Related;
-    }
-    if name == query {
-        return Exact;
-    }
-    let artist = search_text(artist);
-    if !artist.is_empty() {
-        let trailing_artist = query
-            .strip_prefix(name.as_str())
-            .and_then(|rest| rest.strip_prefix(" by ").or_else(|| rest.strip_prefix(' ')));
-        let trailing_title = query
-            .strip_prefix(artist.as_str())
-            .and_then(|rest| rest.strip_prefix(' '));
-        if trailing_artist == Some(artist.as_str()) || trailing_title == Some(name.as_str()) {
-            return WithArtist;
-        }
-        if trailing_artist.is_some_and(|rest| artist.starts_with(rest))
-            || trailing_title.is_some_and(|rest| name.starts_with(rest))
-        {
-            return WithArtistPrefix;
-        }
-    }
-    if name.starts_with(query) {
-        return Prefix;
-    }
-    if name
-        .match_indices(query)
-        .any(|(i, _)| name[..i].ends_with(' '))
-    {
-        return Phrase;
-    }
-    let title_has = |word| name.split_whitespace().any(|part| part == word);
-    if query.split_whitespace().any(title_has)
-        && query
-            .split_whitespace()
-            .all(|word| title_has(word) || artist.split_whitespace().any(|part| part == word))
-    {
-        return Words;
-    }
-    Related
 }
 
 #[derive(Clone, Debug, Default)]
@@ -571,6 +338,8 @@ fn parse_track_row(row: &Value) -> Option<(Track, String)> {
     let text = |i: usize| runs(col_text(i));
     let id = row
         .pointer("/playlistItemData/videoId")
+        .or_else(|| row.pointer("/navigationEndpoint/watchEndpoint/videoId"))
+        .or_else(|| col_text(0).pointer("/runs/0/navigationEndpoint/watchEndpoint/videoId"))
         .or_else(|| {
             row.pointer("/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId")
         })
@@ -697,7 +466,10 @@ fn walk(v: &Value, seen: &mut HashSet<String>, out: &mut Vec<Track>) {
     match v {
         Value::Object(obj) => {
             if let Some(row) = obj.get("musicResponsiveListItemRenderer") {
-                if let Some((track, _)) = parse_track_row(row)
+                if row["musicItemRendererDisplayPolicy"]
+                    != "MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT"
+                    && browse_id(row).is_none()
+                    && let Some((track, _)) = parse_track_row(row)
                     && seen.insert(track.id.clone())
                 {
                     out.push(track);
@@ -715,6 +487,43 @@ fn walk(v: &Value, seen: &mut HashSet<String>, out: &mut Vec<Track>) {
         }
         _ => {}
     }
+}
+
+fn merge_mixed_search(results: &mut SearchResults, response: &Value) {
+    let mut tracks: HashSet<_> = results.tracks.iter().map(|t| t.id.clone()).collect();
+    if let Some(card) = find_renderer(response, "musicCardShelfRenderer")
+        && let Some(id) = card
+            .pointer("/title/runs/0/navigationEndpoint/watchEndpoint/videoId")
+            .or_else(|| card.pointer("/navigationEndpoint/watchEndpoint/videoId"))
+            .and_then(Value::as_str)
+    {
+        // Reuse the song parser for a top card's title and byline.
+        let row = json!({
+            "playlistItemData":{"videoId":id},
+            "thumbnail":card["thumbnail"],
+            "flexColumns":[
+                {"musicResponsiveListItemFlexColumnRenderer":{"text":card["title"]}},
+                {"musicResponsiveListItemFlexColumnRenderer":{"text":card["subtitle"]}}
+            ]
+        });
+        if let Some((track, _)) = parse_track_row(&row)
+            && tracks.insert(track.id.clone())
+        {
+            results.tracks.push(track);
+        }
+    }
+    walk(response, &mut tracks, &mut results.tracks);
+    walk_artist_hits(response, &mut results.artists);
+    let mut artists = HashSet::new();
+    results
+        .artists
+        .retain(|a| artists.insert(a.browse_id.clone()));
+    let mut albums = results
+        .albums
+        .iter()
+        .map(|a| a.release.browse_id.clone())
+        .collect();
+    walk_album_hits(response, &mut albums, &mut results.albums);
 }
 
 fn walk_radio(value: &Value, seen: &mut HashSet<String>, tracks: &mut Vec<Track>) {
@@ -1298,12 +1107,11 @@ impl Catalog {
         Ok(res)
     }
 
-    pub fn search(&self, q: &str) -> Result<SearchResults> {
+    pub(crate) fn search(&self, request: SearchRequest) -> Result<SearchResults> {
+        // Links identify ordered content, never a free-text query.
+        let q = request.query.trim();
         if let Some(track) = Track::from_link(q) {
-            return Ok(SearchResults {
-                tracks: vec![track],
-                ..Default::default()
-            });
+            return Ok(SearchResults::from_tracks(vec![track]));
         }
         let playlist = Url::parse(q)
             .ok()
@@ -1318,59 +1126,64 @@ impl Catalog {
                     .find(|(k, _)| k == "list")
                     .map(|(_, id)| id.into_owned())
             });
-        let is_playlist = playlist.is_some();
-        let (songs, artists, mut albums) = if let Some(id) = playlist {
-            (
-                self.post_innertube("browse", json!({"browseId": format!("VL{id}")})),
-                Vec::new(),
-                Vec::new(),
-            )
-        } else {
-            std::thread::scope(|scope| {
-                let artists = scope.spawn(|| self.search_artists(q));
-                let albums = scope.spawn(|| self.search_albums(q));
-                let songs = self.song_search_response(q);
-                (
-                    songs,
-                    artists
-                        .join()
-                        .expect("artist search worker")
-                        .unwrap_or_default(),
-                    albums
-                        .join()
-                        .expect("album search worker")
-                        .unwrap_or_default(),
-                )
-            })
-        };
-        let mut tracks = Vec::new();
-        match songs {
-            Ok(songs) => walk(&songs, &mut HashSet::new(), &mut tracks),
-            Err(error) if artists.is_empty() && albums.is_empty() => return Err(error),
-            Err(_) => {}
+        if let Some(id) = playlist {
+            let response = self.post_innertube("browse", json!({"browseId": format!("VL{id}")}))?;
+            let mut tracks = Vec::new();
+            walk(&response, &mut HashSet::new(), &mut tracks);
+            return Ok(SearchResults::from_tracks(tracks));
         }
-        let mut seen: HashSet<_> = albums
-            .iter()
-            .map(|hit| hit.release.browse_id.clone())
-            .collect();
-        for track in &tracks {
-            if track.album.eq_ignore_ascii_case(q)
-                && let Some(release) = track.album_release()
-                && seen.insert(release.browse_id.clone())
+        // Avoid three sequential attempts under the version lock when offline.
+        if let Err(error) = self.ensure_version() {
+            return request.finish(Err(error));
+        }
+        let (query, filter) = request.target();
+        let remote = std::thread::scope(|scope| {
+            let artists = (filter.is_none() || filter == Some(SearchSection::Artists))
+                .then(|| scope.spawn(|| self.search_artists(query)));
+            let albums = (filter.is_none() || filter == Some(SearchSection::Albums))
+                .then(|| scope.spawn(|| self.search_albums(query)));
+            // Even an artist-only search can recover an artist from a song credit.
+            let songs = self.search_songs(query);
+            let artists = artists.map_or(Ok(Vec::new()), |job| {
+                job.join().expect("artist search worker")
+            });
+            let albums = albums.map_or(Ok(Vec::new()), |job| {
+                job.join().expect("album search worker")
+            });
+            let mut error = None;
+            let tracks = songs.unwrap_or_else(|e| {
+                error = Some(e);
+                Vec::new()
+            });
+            let artists = artists.unwrap_or_else(|e| {
+                error = Some(e);
+                Vec::new()
+            });
+            let albums = albums.unwrap_or_else(|e| {
+                error = Some(e);
+                Vec::new()
+            });
+            let mut results = SearchResults::from_catalog(tracks, artists, albums);
+            if results.is_empty()
+                && let Some(error) = error
             {
-                albums.push(AlbumHit {
-                    release,
-                    artist: track.artist.clone(),
-                });
+                return Err(error);
             }
-        }
-        Ok(SearchResults {
-            tracks,
-            artists,
-            albums,
-            rankable: !is_playlist,
-            ..Default::default()
-        })
+            if request.needs_mixed_search(&results)
+                && let Ok(mixed) = self.post_innertube("search", json!({"query":query}))
+            {
+                merge_mixed_search(&mut results, &mixed);
+            }
+            Ok(results)
+        });
+        request.finish(remote)
+    }
+
+    pub(crate) fn mixed_tracks(&self, query: &str) -> Result<Vec<Track>> {
+        let mut results = SearchResults::default();
+        let response = self.post_innertube("search", json!({"query":query}))?;
+        merge_mixed_search(&mut results, &response);
+        Ok(results.tracks)
     }
 
     fn song_search_response(&self, query: &str) -> Result<Value> {
@@ -1467,6 +1280,20 @@ impl Catalog {
             "This YouTube Music playlist has no available songs."
         );
         Ok((name, tracks, skipped))
+    }
+
+    pub(crate) fn track_metadata(&self, id: &str) -> Option<Track> {
+        let data = self
+            .post_innertube(
+                "next",
+                json!({
+                    "videoId": id, "isAudioOnly": true, "enablePersistentPlaylistPanel": true
+                }),
+            )
+            .ok()?;
+        let mut tracks = Vec::new();
+        walk_radio(&data, &mut HashSet::new(), &mut tracks);
+        tracks.into_iter().find(|track| track.id == id)
     }
 
     pub fn radio_for(&self, track: &Track) -> Result<Vec<Track>> {
@@ -1670,6 +1497,34 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_shelves_recover_top_cards_and_watch_links_once() {
+        let response = json!({"contents":[
+            {"musicCardShelfRenderer": {
+                "title":{"runs":[{"text":"Rivulet","navigationEndpoint":{"watchEndpoint":{"videoId":"top"}}}]},
+                "subtitle":{"runs":[{"text":"Song • "},{"text":"Aya","navigationEndpoint":{"browseEndpoint":{"browseId":"UCaya"}}},{"text":" • 3:21"}]}
+            }},
+            {"musicResponsiveListItemRenderer":{
+                "flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[
+                    {"text":"Stream","navigationEndpoint":{"watchEndpoint":{"videoId":"other"}}}
+                ]}}}]
+            }},
+            {"musicTwoRowItemRenderer":{
+                "title":{"runs":[{"text":"Aya"}]},
+                "navigationEndpoint":{"browseEndpoint":{"browseId":"UCaya"}}
+            }}
+        ]});
+        let mut results = SearchResults::default();
+        for _ in 0..2 {
+            merge_mixed_search(&mut results, &response);
+        }
+        assert_eq!(results.tracks.len(), 2);
+        assert_eq!(results.tracks[0].artist_id, "UCaya");
+        assert_eq!(results.tracks[0].duration, 201);
+        assert_eq!(results.tracks[1].id, "other");
+        assert_eq!(results.artists.len(), 1);
+    }
 
     #[test]
     fn track_from_link_parses_supported_urls_and_rejects_invalid() {

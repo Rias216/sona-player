@@ -6,7 +6,7 @@ use crate::{
         self, Collection, FollowedArtist, Library, PlaybackPreferences, Repeat, ResumePoint,
         SearchHistoryEntry, ShuffleMode,
         catalog::{
-            self, AlbumDetails, AlbumHit, ArtistProfile, ArtistRelease, Catalog, SearchPreferences,
+            self, AlbumDetails, AlbumHit, ArtistProfile, ArtistRelease, Catalog, SearchRequest,
             SearchResults, SearchSection, Track,
         },
         downloads, playlist_import,
@@ -75,6 +75,17 @@ pub(crate) struct NavigationEntry {
 }
 
 pub(crate) use catalog::key_hash;
+
+pub(crate) fn artist_page_key(name: &str, browse_id: Option<&str>) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let Some(id) = browse_id.filter(|id| !id.is_empty()) else {
+        return key_hash(name);
+    };
+    // Two artists can share a name. Provider IDs are case sensitive.
+    let mut hasher = DefaultHasher::new();
+    id.hash(&mut hasher);
+    hasher.finish()
+}
 
 #[derive(Default)]
 pub(crate) struct ArtistPageState {
@@ -323,7 +334,7 @@ pub(crate) struct Desk {
     session_taste: mixes::SessionTaste,
     pub(crate) volume: f64,
     pub(crate) audible_volume: f64,
-    search: async_channel::Sender<Option<(u64, String)>>,
+    search: async_channel::Sender<Option<(u64, SearchRequest)>>,
     pub(crate) search_query: String,
     search_debounce: Option<Task<()>>,
     pub(crate) search_pending: bool,
@@ -903,12 +914,7 @@ impl Desk {
         if trimmed.is_empty() && browse_id.as_deref().unwrap_or_default().is_empty() {
             return None;
         }
-        let key_src = if trimmed.is_empty() {
-            browse_id.clone().unwrap_or_default()
-        } else {
-            trimmed.clone()
-        };
-        let key = key_hash(&key_src);
+        let key = artist_page_key(&trimmed, browse_id.as_deref());
         let needs_fetch = {
             let entry = self.artists.entry(key).or_insert_with(|| ArtistPageState {
                 name: trimmed.clone(),
@@ -939,13 +945,14 @@ impl Desk {
                     .chain(&self.starters)
                     .chain(&self.featured)
                 {
-                    if track.credits_cow().iter().any(|credit| {
-                        credit.name.eq_ignore_ascii_case(&entry.name)
-                            || entry
-                                .browse_id
-                                .as_ref()
-                                .is_some_and(|id| id == &credit.browse_id)
-                    }) && seen.insert(track.id.clone())
+                    if track
+                        .credits_cow()
+                        .iter()
+                        .any(|credit| match &entry.browse_id {
+                            Some(id) if !credit.browse_id.is_empty() => id == &credit.browse_id,
+                            _ => credit.name.eq_ignore_ascii_case(&entry.name),
+                        })
+                        && seen.insert(track.id.clone())
                     {
                         entry.tracks.push(track.clone());
                     }
@@ -2245,6 +2252,9 @@ impl Desk {
         removed
     }
     fn warm_search_results(&mut self) {
+        if self.search_results.library_only {
+            return;
+        }
         let ids = self
             .search_results
             .tracks
@@ -2334,9 +2344,21 @@ impl Desk {
     fn dispatch_search(&mut self) {
         self.search_debounce = None;
         self.notice = "Searching…".into();
-        let _ = self
-            .search
-            .force_send(Some((self.request, self.search_query.clone())));
+        let library = &self.library.data;
+        let request = SearchRequest {
+            query: self.search_query.clone(),
+            liked: library.liked.clone(),
+            recent: library.recent.clone(),
+            downloads: self.offline_tracks.clone(),
+            followed: library.followed_artists.clone(),
+            playlists: library
+                .playlists
+                .iter()
+                .map(|list| list.tracks.clone())
+                .collect(),
+            plays: library.taste.plays.clone(),
+        };
+        let _ = self.search.force_send(Some((self.request, request)));
     }
     pub(crate) fn record_search_entry(&mut self, entry: SearchHistoryEntry) {
         self.edit(move |library| {
@@ -2518,17 +2540,7 @@ impl Desk {
         self.search_scroll.set_offset(point(px(0.), px(0.)));
         self.hover_warm = None;
         match result {
-            Ok(mut results) => {
-                let library = &self.library.data;
-                results.rank(
-                    &self.search_query,
-                    SearchPreferences {
-                        liked: &library.liked,
-                        recent: &library.recent,
-                        followed: &library.followed_artists,
-                        plays: &library.taste.plays,
-                    },
-                );
+            Ok(results) => {
                 let (tracks, artists, albums) =
                     (&results.tracks, &results.artists, &results.albums);
                 self.notice = format!(
@@ -2546,6 +2558,9 @@ impl Desk {
                     let label = if albums.len() == 1 { "album" } else { "albums" };
                     self.notice
                         .push_str(&format!(" · {} {label}", albums.len()));
+                }
+                if results.library_only {
+                    self.notice.push_str(" · Library only");
                 }
                 self.search_results = results;
                 if self.editing_search || self.page == Page::Search {
@@ -2909,5 +2924,25 @@ impl Desk {
             return;
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::artist_page_key;
+    #[test]
+    fn artist_page_keys_preserve_distinct_catalog_identities() {
+        assert_ne!(
+            artist_page_key("Noon", Some("UCx")),
+            artist_page_key("Noon", Some("UCX"))
+        );
+        assert_eq!(
+            artist_page_key("Noon", Some("UCx")),
+            artist_page_key("NOON", Some("UCx"))
+        );
+        assert_eq!(
+            artist_page_key("Noon", None),
+            artist_page_key("noon", Some(""))
+        );
     }
 }

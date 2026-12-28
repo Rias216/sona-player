@@ -154,7 +154,7 @@ public final class PlaybackService extends MediaSessionService {
         super.onDestroy();
     }
 
-    static native String nativeResolve(String directory, String id);
+    static native String nativeResolve(String directory, String id, String track);
     static native void nativeRelease(long token);
     private static native void nativeRestore(Player player, String directory, String legacy, int index, long position);
     private static native boolean nativeSample(Player player, boolean dirty, boolean transition,
@@ -284,7 +284,9 @@ public final class PlaybackService extends MediaSessionService {
             String directory = getFilesDir().getAbsolutePath();
             resolver.execute(() -> {
                 try {
-                    String json = nativeResolve(directory, original.mediaId);
+                    String track = original.mediaMetadata.extras == null ? ""
+                            : original.mediaMetadata.extras.getString(SonaActivity.TRACK_JSON, "");
+                    String json = nativeResolve(directory, original.mediaId, track);
                     if (json == null) throw new IOException("Could not open this track");
                     JSONObject result = new JSONObject(json);
                     if (result.has("error")) throw new IOException(result.getString("error"));

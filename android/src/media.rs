@@ -139,7 +139,7 @@ pub(crate) struct MediaUri {
 }
 
 #[cfg(target_os = "android")]
-pub(crate) fn resolve(directory: PathBuf, id: String) -> Result<MediaUri> {
+pub(crate) fn resolve(directory: PathBuf, id: String, metadata: &str) -> Result<MediaUri> {
     ensure!(
         id.len() == 11
             && id
@@ -156,7 +156,18 @@ pub(crate) fn resolve(directory: PathBuf, id: String) -> Result<MediaUri> {
         });
     }
     let resolver = resolver(&directory)?;
-    let stream = resolver.resolve(crate::stream::Request::Track(id.clone()))?;
+    let track = serde_json::from_str::<Track>(metadata)
+        .ok()
+        .filter(|track| track.id == id)
+        .unwrap_or_else(|| {
+            crate::catalog::TrackData {
+                title: id.clone(),
+                id: id.clone(),
+                ..Default::default()
+            }
+            .into()
+        });
+    let stream = resolver.resolve(crate::stream::Request::Track(track))?;
     crate::audio::resolved(&id, stream.loudness_db);
     if let Some(active) = stream.active {
         let (token, url) = resolver.register_fallback(&active)?;

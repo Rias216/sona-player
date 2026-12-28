@@ -869,7 +869,8 @@ impl Desk {
                         .child(if self.search_pending || self.search_failed {
                             self.notice.clone()
                         } else {
-                            "No results. Try a different song or artist.".into()
+                            "No results. Try adding artist:, song: or album: before the name."
+                                .into()
                         }),
                 )
                 .when(self.search_failed, |el| {

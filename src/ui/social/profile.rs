@@ -3347,8 +3347,11 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> (Div, Option<String>, Option<String>) {
         let followed = self.library.data.followed_artists.iter().find(|entry| {
-            (!artist.browse_id.is_empty() && entry.browse_id == artist.browse_id)
-                || entry.name.eq_ignore_ascii_case(&artist.name)
+            if !artist.browse_id.is_empty() && !entry.browse_id.is_empty() {
+                entry.browse_id == artist.browse_id
+            } else {
+                entry.name.eq_ignore_ascii_case(&artist.name)
+            }
         });
         let browse_id = (!artist.browse_id.is_empty())
             .then(|| artist.browse_id.clone())
@@ -3360,7 +3363,7 @@ impl Desk {
         let thumbnail = followed
             .filter(|entry| !entry.thumbnail.is_empty())
             .map(|entry| entry.thumbnail.clone());
-        let key = key_hash(artist.name.trim());
+        let key = crate::core::app::artist_page_key(&artist.name, browse_id.as_deref());
         let cached = self.artists.get(&key).and_then(|entry| {
             entry
                 .profile

@@ -32,6 +32,16 @@ to create a playlist or import a public Spotify or YouTube Music playlist.
 The track menu lets you queue a song or save it in **Downloads** for offline
 playback.
 
+Search by name, by song and artist in either order, or by a guest artist.
+Use `artist: Nala Sinephro`, `song: Soft Orbit`, or `album: Indigo Snow`
+to narrow the results. Search also checks likes, recent plays, playlists,
+downloads, and followed artists. During a catalog outage, library matches
+can still appear. Offline playback still requires a downloaded copy.
+
+If an upload needs sign-in or age verification, Sona automatically looks for
+a matching public upload. The original song stays in your queue and history.
+If Sona cannot find a confident playable match, it reports the failure.
+
 On Android, use the Search and Library tabs to find music, follow artists, or
 review and save an imported playlist. Open Now Playing to manage the queue or
 cycle into Endless Shuffle.
@@ -201,6 +211,9 @@ Offline audio files stay on your device.
 Public Nostr relays can see connection and recipient metadata.
 
 </details>
+
+See the [architecture map](ARCHITECTURE.md) for the shared Rust modules,
+platform adapters, search ranking, playback recovery, and test commands.
 
 <details>
 <summary>Building and packaging from source</summary>

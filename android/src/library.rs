@@ -9,6 +9,8 @@ mod appearance;
 #[path = "../../src/library/playback_preferences.rs"]
 #[allow(dead_code)]
 mod playback_preferences;
+#[path = "../../src/library/search.rs"]
+pub(crate) mod search;
 #[path = "../../src/library/search_history.rs"]
 #[allow(dead_code)]
 pub(crate) mod search_history;

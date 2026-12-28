@@ -3,7 +3,7 @@ use crate::{
     core::{compatibility, network},
     library::{
         self, Collection, ShuffleMode,
-        catalog::{Catalog, Track},
+        catalog::{Catalog, SearchRequest, Track},
         downloads,
     },
     mixes,
@@ -242,7 +242,7 @@ fn run() -> Result<()> {
         let _ = player.send(Message::Equalizer(playback.equalizer));
     }
     let finish = player.clone();
-    let (search, requests) = async_channel::bounded::<Option<(u64, String)>>(1);
+    let (search, requests) = async_channel::bounded::<Option<(u64, SearchRequest)>>(1);
     let catalog = Catalog::new(net);
     let warm_catalog = catalog.clone();
     thread::spawn(move || warm_catalog.warm_up());
@@ -254,7 +254,7 @@ fn run() -> Result<()> {
             while let Ok(job) = requests.recv_blocking() {
                 if let Some((id, query)) = job
                     && updates
-                        .send_blocking(Event::Search(id, catalog.search(&query)))
+                        .send_blocking(Event::Search(id, catalog.search(query)))
                         .is_err()
                 {
                     break;
@@ -552,6 +552,7 @@ fn run() -> Result<()> {
                                         }
                                         Event::AppUpdate(event) => desk.receive_update(event, cx),
                                         Event::PlaybackFailed(message) => {
+                                            desk.show_action_notice(message.clone(), cx);
                                             desk.add_notification_as(
                                                 NotificationKind::Playback,
                                                 message,

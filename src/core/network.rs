@@ -630,7 +630,7 @@ impl NetClient {
             .context("HTTP request timeout")??;
 
             if !status.is_success() {
-                bail!("HTTP status {status}");
+                return Err(StreamStatusError(status).into());
             }
             Ok((resp_headers, raw))
         }

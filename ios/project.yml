@@ -24,8 +24,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.sona.player
-        MARKETING_VERSION: 1.0.8
-        CURRENT_PROJECT_VERSION: 10008
+        MARKETING_VERSION: 1.0.9
+        CURRENT_PROJECT_VERSION: 10009
         SWIFT_OBJC_BRIDGING_HEADER: Sona.h
         INFOPLIST_FILE: Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

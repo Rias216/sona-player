@@ -21,8 +21,7 @@ mod social;
 
 use crate::{
     catalog::{
-        AlbumDetails, ArtistProfile, Catalog, SearchPreferences, SearchResults, SearchSection,
-        Track,
+        AlbumDetails, ArtistProfile, Catalog, SearchRequest, SearchResults, SearchSection, Track,
     },
     downloads::Downloads,
     library::{PlaybackPreferences, ThemePreset},
@@ -527,7 +526,7 @@ pub(crate) struct Sona {
     playlist_seed: Option<Track>,
     query: u64,
     search_debounce: Option<Task<()>>,
-    search_jobs: Option<async_channel::Sender<(u64, String)>>,
+    search_jobs: Option<async_channel::Sender<(u64, SearchRequest)>>,
     import_review: Option<playlist_import::ImportedPlaylist>,
     import_status: Option<String>,
     last_local_track: Option<String>,
@@ -653,11 +652,11 @@ impl Sona {
             this.submit_library_import(cx);
         });
         let search_jobs = catalog.clone().map(|catalog| {
-            let (send, jobs) = async_channel::bounded::<(u64, String)>(1);
+            let (send, jobs) = async_channel::bounded::<(u64, SearchRequest)>(1);
             let (updates, receive) = async_channel::bounded(2);
             std::thread::spawn(move || {
                 while let Ok((id, query)) = jobs.recv_blocking() {
-                    if updates.send_blocking((id, catalog.search(&query))).is_err() {
+                    if updates.send_blocking((id, catalog.search(query))).is_err() {
                         break;
                     }
                 }
@@ -1467,7 +1466,21 @@ impl Sona {
     fn dispatch_search(&mut self, request: u64, query: String) {
         if let Some(jobs) = &self.search_jobs {
             self.search_status = Some("Searching…".into());
-            let _ = jobs.force_send((request, query));
+            let job = SearchRequest {
+                query,
+                liked: self.saved.liked.clone().into(),
+                recent: self.saved.recent.clone().into(),
+                downloads: self.downloads.clone(),
+                followed: self.saved.followed_artists.clone().into(),
+                playlists: self
+                    .saved
+                    .playlists
+                    .iter()
+                    .map(|list| list.tracks.clone())
+                    .collect(),
+                plays: self.saved.taste.plays.clone(),
+            };
+            let _ = jobs.force_send((request, job));
         } else {
             self.search_status = Some("Search is unavailable. Try again in a moment.".into());
         }
@@ -1483,20 +1496,15 @@ impl Sona {
             return;
         }
         match result {
-            Ok(mut results) => {
+            Ok(results) => {
                 let query = self.search.read(cx).value().trim();
-                results.rank(
-                    query,
-                    SearchPreferences {
-                        liked: &self.saved.liked,
-                        recent: &self.saved.recent,
-                        followed: &self.saved.followed_artists,
-                        plays: &self.saved.taste.plays,
-                    },
-                );
-                self.search_status = results
-                    .is_empty()
-                    .then(|| format!("No matches for “{query}”"));
+                self.search_status = if results.library_only {
+                    Some("Catalog unavailable. Showing library matches.".into())
+                } else {
+                    results
+                        .is_empty()
+                        .then(|| format!("No matches for “{query}”"))
+                };
                 self.results = results;
             }
             Err(error) => {
