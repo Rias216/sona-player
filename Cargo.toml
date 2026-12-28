@@ -1,10 +1,10 @@
 [package]
 name = "sona"
-version = "1.0.8"
+version = "1.0.9"
 edition = "2024"
 
 [package.metadata]
-release-version = "1.0.5"
+release-version = "1.0.6"
 
 [dependencies]
 anyhow = "1"

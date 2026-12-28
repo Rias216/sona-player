@@ -219,7 +219,9 @@ vendored GPUI, embeds its interface assets, and links the Visual C++
 runtime statically. `build-and-run.bat` builds and launches Sona from
 the checkout.
 
-Install Inno Setup 6 to package the per-user installer and portable ZIP.
+Run `build-installer-and-zip.bat` to build the installer and portable ZIP.
+If Inno Setup 6 is missing, the launcher uses WinGet to install it for the
+current user. Without WinGet, install Inno Setup 6 manually.
 Set `ISCC_PATH` to point to a custom Inno Setup compiler. To package a
 local build with the updater disabled, run `& .\scripts\package.ps1 -UpdateUrl ''`.
 These packages go in `dist\unsigned`. [Third-party notices](THIRD_PARTY_NOTICES.md)

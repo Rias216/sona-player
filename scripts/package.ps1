@@ -7,6 +7,7 @@ param(
     }),
     [string]$OutDir,
     [switch]$CreateUpdateKey,
+    [switch]$InstallCompiler,
     [string]$ReleaseTag
 )
 
@@ -54,7 +55,21 @@ if (-not $compiler) {
         (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe')
         (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
         (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
+        foreach ($uninstall in @(
+            'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
+            'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
+            'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
+        )) {
+            $installed = Get-ItemPropertyValue -LiteralPath "$uninstall\Inno Setup 6_is1" -Name InstallLocation -ErrorAction SilentlyContinue
+            if ($installed) { Join-Path $installed 'ISCC.exe' }
+        }
     )
+    $compiler = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+}
+if (-not $compiler -and $InstallCompiler -and (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
+    Write-Host 'Installing Inno Setup 6.7.1 for the current user...'
+    & winget.exe install --exact --id JRSoftware.InnoSetup --version 6.7.1 --source winget --scope user --force --location (Join-Path $targetDir 'packaging-tools\inno') --silent --accept-source-agreements --accept-package-agreements
+    if ($LASTEXITCODE -ne 0) { throw "WinGet could not install Inno Setup (exit $LASTEXITCODE). Install Inno Setup 6 or set ISCC_PATH." }
     $compiler = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 }
 if (-not $compiler -or -not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
